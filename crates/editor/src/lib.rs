@@ -140,6 +140,9 @@ impl SourceEngine {
         let view = sourceview5::View::with_buffer(&buffer);
         view.set_monospace(true);
         view.set_show_line_numbers(true);
+        // T029: bracket matching and whitespace markers start off (visual
+        // only; never touches text, dirty state or undo history).
+        markers::install_defaults(&buffer, &view);
         let revision = Rc::new(Cell::new(0_u64));
         let counter = revision.clone();
         buffer.connect_changed(move |_| counter.set(counter.get() + 1));

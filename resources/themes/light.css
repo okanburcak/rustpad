@@ -1,0 +1,209 @@
+/* RustPad Light Theme
+ *
+ * A clean, high-contrast light scheme for the window, editor, syntax
+ * highlighting, selection, gutter, line numbers, diagnostics and search
+ * matches.  Only properties supported by the GTK 4.8 CSS parser are used.
+ *
+ * Applied as a GTK CSS provider at APPLICATION priority, so theme colours
+ * override the Adwaita defaults without affecting other applications.
+ */
+
+/* ── Editor text area (sourceview5) ─────────────────────────── */
+textview text {
+  background-color: #ffffff;
+  color: #1a1a2e;
+  caret-color: #1a1a2e;
+  font-feature-settings: "tnum";
+}
+
+/* ── Gutter (line numbers) ──────────────────────────────────── */
+textview textview:not(:selected) {
+  background-color: transparent;
+}
+
+textview gutter text {
+  background-color: #f5f5f7;
+  color: #8e8e93;
+  font-feature-settings: "tnum";
+}
+
+/* The line-number area itself */
+textview .gutter {
+  background-color: #f5f5f7;
+  border-right: 1px solid #d2d2d7;
+}
+
+/* Current line highlight in the gutter */
+textview .gutter .current-line {
+  background-color: #e8e8ed;
+}
+
+/* ── Selection ────────────────────────────────────────────────── */
+textview text selection {
+  background-color: #007aff;
+  color: #ffffff;
+}
+
+/* SourceView selection (fallback for sourceview5 selections) */
+textview text selection:focus {
+  background-color: #007aff;
+  color: #ffffff;
+}
+
+/* Inactive window selection (lighter blue) */
+textview text selection:not(:focus) {
+  background-color: #b3d7ff;
+  color: #1a1a2e;
+}
+
+/* ── Cursor / caret ───────────────────────────────────────────── */
+textview text {
+  caret-color: #1a1a2e;
+}
+
+/* ── Syntax highlighting (sourceview5 tokens) ───────────────── */
+/* Comments */
+textview text .source .comment,
+textview text .comment {
+  color: #6c7986;
+  font-style: italic;
+}
+
+/* Strings */
+textview text .string {
+  color: #c41a16;
+}
+
+/* Keywords */
+textview text .keyword {
+  color: #9b2393;
+  font-weight: bold;
+}
+
+/* Types / classes */
+textview text .type,
+textview text .class {
+  color: #267f99;
+}
+
+/* Functions / methods / built-ins */
+textview text .function,
+textview text .builtin {
+  color: #59873a;
+}
+
+/* Numbers */
+textview text .number {
+  color: #1c00cf;
+}
+
+/* Constants */
+textview text .constant {
+  color: #990000;
+}
+
+/* Operators */
+textview text .operator {
+  color: #1a1a2e;
+}
+
+/* Preprocessor / macros */
+textview text .preprocessor,
+textview text .macro {
+  color: #643820;
+}
+
+/* Tags (XML/HTML) */
+textview text .tag {
+  color: #881280;
+}
+
+/* Attributes (XML/HTML) */
+textview text .attribute-name {
+  color: #994500;
+}
+
+/* Attribute values */
+textview text .attribute-value {
+  color: #c41a16;
+}
+
+/* Identifiers / variables */
+textview text .variable {
+  color: #1a1a2e;
+}
+
+/* ── Brace matching ──────────────────────────────────────────── */
+textview text .bracket-match {
+  background-color: #d4e8d4;
+  outline: 1px solid #4caf50;
+}
+
+/* ── Search matches ──────────────────────────────────────────── */
+textview text .search-match {
+  background-color: #ffeb3b;
+  color: #1a1a2e;
+  border-radius: 2px;
+}
+
+/* Current search match (what the user is navigating to) */
+textview text .search-match.current-match {
+  background-color: #ff9800;
+  color: #ffffff;
+  border-radius: 2px;
+}
+
+/* ── Diagnostics (underlines and squiggles) ─────────────────── */
+/* Error squiggle */
+textview text .diagnostic-error {
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: #e53935;
+}
+
+/* Warning squiggle */
+textview text .diagnostic-warning {
+  text-decoration-line: underline;
+  text-decoration-style: wavy;
+  text-decoration-color: #fb8c00;
+}
+
+/* Info / hint underline */
+textview text .diagnostic-info {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: #43a047;
+}
+
+/* ── Theme preview card (for the preferences dialog) ─────────── */
+.rustpad-theme-preview.light {
+  border: 1px solid #d2d2d7;
+  background-color: #ffffff;
+  color: #1a1a2e;
+}
+
+.rustpad-theme-preview.light .preview-syntax {
+  color: #9b2393;
+}
+
+.rustpad-theme-preview.light .preview-string {
+  color: #c41a16;
+}
+
+.rustpad-theme-preview.light .preview-comment {
+  color: #6c7986;
+}
+
+/* ── Status bar ─────────────────────────────────────────────── */
+.rustpad-status label {
+  color: #555;
+}
+
+.rustpad-status label.error {
+  color: #c01c28;
+}
+
+/* ── Toolbar ────────────────────────────────────────────────── */
+.rustpad-toolbar {
+  border-bottom: 1px solid #d2d2d7;
+}

@@ -18,9 +18,51 @@ pub struct Tab {
     label: gtk::Label,
     untitled_name: String,
     file: RefCell<FileState>,
+    /// True while this (inactive) tab's buffer is detached from the display's
+    /// PRIMARY selection clipboard. See [`Tab::release_primary`].
+    primary_released: Cell<bool>,
 }
 
 impl Tab {
+    /// Keep an inactive tab's selection when another tab selects text.
+    ///
+    /// GTK attaches the buffer of every realized text view to the display's
+    /// PRIMARY clipboard, and a buffer that loses PRIMARY ownership collapses
+    /// its selection. With several tabs open, selecting in one tab would then
+    /// clear the selection of every other tab. Only the current tab takes
+    /// part in PRIMARY; the others are detached here, with their caret and
+    /// selection restored exactly. Visual-only: no text, undo or dirty change.
+    fn release_primary(&self) {
+        if self.primary_released.get() {
+            return;
+        }
+        let view = self.engine.view();
+        if !view.is_realized() {
+            // Not attached yet; the realize hook handles it later.
+            return;
+        }
+        let buffer = self.engine.buffer();
+        let insert = buffer.iter_at_mark(&buffer.get_insert()).offset();
+        let bound = buffer.iter_at_mark(&buffer.selection_bound()).offset();
+        buffer.remove_selection_clipboard(&view.primary_clipboard());
+        self.primary_released.set(true);
+        buffer.select_range(
+            &buffer.iter_at_offset(insert),
+            &buffer.iter_at_offset(bound),
+        );
+    }
+
+    /// Re-attach the buffer to PRIMARY (tab became current or the view is
+    /// being unrealized, which removes the attachment GTK added itself).
+    fn reclaim_primary(&self) {
+        if self.primary_released.replace(false) {
+            let view = self.engine.view();
+            self.engine
+                .buffer()
+                .add_selection_clipboard(&view.primary_clipboard());
+        }
+    }
+
     pub fn id(&self) -> DocumentId {
         self.engine.version().document
     }
@@ -142,7 +184,32 @@ impl TabHost {
                 }
             }
         });
+        // Only the current tab owns the PRIMARY selection, so inactive tabs
+        // keep their selections (see `Tab::release_primary`).
+        let weak = Rc::downgrade(&host);
+        host.notebook.connect_switch_page(move |notebook, page, _| {
+            let Some(host) = weak.upgrade() else {
+                return;
+            };
+            let incoming = host.tab_for_page(page);
+            let outgoing = notebook
+                .nth_page(notebook.current_page())
+                .and_then(|old| host.tab_for_page(&old));
+            if let Some(old) = outgoing {
+                if incoming.as_ref().map(|t| t.id()) != Some(old.id()) {
+                    old.release_primary();
+                }
+            }
+            if let Some(new) = incoming {
+                new.reclaim_primary();
+            }
+        });
         host
+    }
+
+    fn is_current(&self, tab: &Tab) -> bool {
+        self.notebook.current_page().is_some()
+            && self.notebook.page_num(&tab.page) == self.notebook.current_page()
     }
 
     pub fn notebook(&self) -> &gtk::Notebook {
@@ -217,6 +284,27 @@ impl TabHost {
             label,
             untitled_name,
             file: RefCell::new(FileState::untitled()),
+            primary_released: Cell::new(false),
+        });
+        // GtkTextView attaches PRIMARY in its realize handler; detach again
+        // right after when the tab is not current.
+        let weak_tab = Rc::downgrade(&tab);
+        let weak_host: Weak<Self> = Rc::downgrade(self);
+        tab.engine.view().connect_local("realize", true, move |_| {
+            if let (Some(tab), Some(host)) = (weak_tab.upgrade(), weak_host.upgrade()) {
+                if !host.is_current(&tab) {
+                    tab.release_primary();
+                }
+            }
+            None
+        });
+        // GtkTextView removes its PRIMARY attachment in its (run-last)
+        // unrealize handler; restore it first so the counts stay balanced.
+        let weak_tab = Rc::downgrade(&tab);
+        tab.engine.view().connect_unrealize(move |_| {
+            if let Some(tab) = weak_tab.upgrade() {
+                tab.reclaim_primary();
+            }
         });
         let weak_tab = Rc::downgrade(&tab);
         let weak_host: Weak<Self> = Rc::downgrade(self);
