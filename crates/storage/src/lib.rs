@@ -59,12 +59,11 @@ impl Encoding {
                 .map(str::to_owned)
                 .map_err(|e| invalid(e.valid_up_to())),
             Encoding::Utf16LeBom | Encoding::Utf16BeBom => {
-                let pairs = body.chunks_exact(2);
-                if !pairs.remainder().is_empty() {
+                let (pairs, remainder) = body.as_chunks::<2>();
+                if !remainder.is_empty() {
                     return Err(invalid(body.len() - 1));
                 }
-                let units = pairs.map(|pair| {
-                    let pair = [pair[0], pair[1]];
+                let units = pairs.iter().map(|&pair| {
                     if self == Encoding::Utf16LeBom {
                         u16::from_le_bytes(pair)
                     } else {

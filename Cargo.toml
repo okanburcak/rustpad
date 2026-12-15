@@ -16,7 +16,7 @@ publish = false
 #   everything <- app (binary `rustpad`)
 [workspace.dependencies]
 rustpad-contracts = { path = "crates/contracts" }
-rustpad-document = { path = "crates/document" }
+
 rustpad-format-json = { path = "crates/format-json" }
 rustpad-format-xml = { path = "crates/format-xml" }
 rustpad-storage = { path = "crates/storage" }

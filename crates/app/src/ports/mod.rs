@@ -86,6 +86,8 @@ pub trait StatusSink {
 impl StatusSink for gtk::Label {
     fn show(&self, message: StatusMessage) {
         self.set_text(&message.text);
+        // Long partial-save reports can be wider than the status bar.
+        self.set_tooltip_text(Some(&message.text));
         if message.kind == StatusKind::Error {
             self.add_css_class("error");
         } else {
@@ -119,11 +121,6 @@ pub(crate) fn execute_in_tab(engine: &dyn EditorEngine, command: Command, status
     use rustpad_contracts::Snapshot;
     use rustpad_tools::format_router::{route, RouteOutcome, RouteRequest};
 
-    if engine.language().is_some() {
-        let _ = execute(engine, command, status);
-        return;
-    }
-
     let text = engine.text();
     let version = engine.version();
     let snapshot = Snapshot {
@@ -131,18 +128,26 @@ pub(crate) fn execute_in_tab(engine: &dyn EditorEngine, command: Command, status
         version,
         selection: engine.selection(),
     };
-    let result = route(&RouteRequest::new(snapshot, command)).and_then(|outcome| {
-        let message = StatusMessage {
-            kind: if matches!(outcome, RouteOutcome::Applied { .. }) {
-                StatusKind::Info
-            } else {
-                StatusKind::Error
-            },
-            text: outcome.status_message(),
+    // Route named and untitled tabs through the same range and newline handling.
+    let mut request = RouteRequest::new(snapshot, command);
+    if let Some(language) = engine.language() {
+        request = request.with_override(language);
+    }
+    let result = route(&request).and_then(|outcome| {
+        let message = if let RouteOutcome::Applied { route, .. } = &outcome {
+            let language = route.language;
+            let change = match outcome.into_edit(engine.version())? {
+                Some(edit) => Outcome::Edited(engine.replace(version, &edit)?),
+                None if command == Command::Validate => Outcome::Valid,
+                None => Outcome::Unchanged,
+            };
+            status_for(command, Some(language), &Ok(change))
+        } else {
+            StatusMessage {
+                kind: StatusKind::Error,
+                text: outcome.status_message(),
+            }
         };
-        if let Some(edit) = outcome.into_edit(engine.version())? {
-            engine.replace(version, &edit)?;
-        }
         Ok(message)
     });
     status.show(result.unwrap_or_else(|error| StatusMessage {

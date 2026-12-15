@@ -16,6 +16,9 @@
 //! - Any gio::File that has no local path (e.g. remote URIs) is also reported
 //!   as an error, without losing the other tabs.
 
+mod verification;
+pub use verification::self_test;
+
 use gtk::gio;
 use gtk::prelude::*;
 
@@ -58,34 +61,46 @@ fn open_files(app: &gtk::Application, files: &[gio::File]) {
     // We always create exactly one window per `activate` / `open`, because the
     // GTK application is NON_UNIQUE and each invocation targets a new window.
     let window = gtk::Window::builder().application(app).build();
-    let shell = Shell::new(&window);
-    crate::wiring::core::install_wiring(&shell);
+    let shell = main_window(&window);
     shell.keep_alive();
+    open_into(&shell, files);
+    shell.present();
+}
 
-    if files.is_empty() {
-        // One untitled, focused buffer.
-        shell.present();
-        return;
-    }
+fn main_window(window: &gtk::Window) -> std::rc::Rc<Shell> {
+    let shell = Shell::new(window);
+    crate::wiring::core::install_wiring(&shell);
+    let target = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::COPY,
+    );
+    let weak = std::rc::Rc::downgrade(&shell);
+    target.connect_drop(move |_, value, _, _| {
+        let (Some(shell), Ok(list)) = (weak.upgrade(), value.get::<gtk::gdk::FileList>()) else {
+            return false;
+        };
+        open_into(&shell, &list.files());
+        true
+    });
+    shell.tabs().notebook().add_controller(target);
+    shell
+}
 
-    // Open each file in a tab.  Errors are reported as status messages.
+fn open_into(shell: &Shell, files: &[gio::File]) {
+    let mut failures = Vec::new();
     for file in files {
         match file.path() {
             Some(path) => {
-                // `open_path` already handles the status message and the
-                // pristine‑tab optimisation internally.
-                let _ = shell.open_path(&path);
+                if let Err(message) = shell.open_path(&path) {
+                    failures.push(message);
+                }
             }
-            None => {
-                shell.show_status(
-                    StatusKind::Error,
-                    format!("Only local files can be opened: {}", file.uri()),
-                );
-            }
+            None => failures.push(format!("Only local files can be opened: {}", file.uri())),
         }
     }
-
-    shell.present();
+    if !failures.is_empty() {
+        shell.show_status(StatusKind::Error, failures.join(" · "));
+    }
 }
 
 // ---------------------------------------------------------------------------

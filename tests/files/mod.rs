@@ -326,10 +326,8 @@ fn t021_save_all_with_failures_keeps_dirty_markers() {
     let failing = FailingStore::new(2);
     let mut saved_indices = Vec::new();
     for (i, tab) in tabs.iter_mut().enumerate() {
-        if tab.is_dirty(&texts[i]) {
-            if tab.save(&failing, &texts[i]).is_ok() {
-                saved_indices.push(i);
-            }
+        if tab.is_dirty(&texts[i]) && tab.save(&failing, &texts[i]).is_ok() {
+            saved_indices.push(i);
         }
     }
     // With fail_until=2, the first two saves (tab_a, tab_b) fail, tab_c succeeds.
@@ -358,10 +356,8 @@ fn t021_save_all_with_failures_keeps_dirty_markers() {
     // Now retry with the real store - all succeed.
     let mut saved_indices = Vec::new();
     for (i, tab) in tabs.iter_mut().enumerate() {
-        if tab.is_dirty(&texts[i]) {
-            if tab.save(&LocalFiles, &texts[i]).is_ok() {
-                saved_indices.push(i);
-            }
+        if tab.is_dirty(&texts[i]) && tab.save(&LocalFiles, &texts[i]).is_ok() {
+            saved_indices.push(i);
         }
     }
     assert_eq!(

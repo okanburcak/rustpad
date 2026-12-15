@@ -85,6 +85,13 @@ fn register_language_actions(shell: &Rc<Shell>) {
             if let Some(shell) = weak.upgrade() {
                 if let Some(tab) = shell.tabs().tab_for_page(page) {
                     update_language_state(&shell, tab.engine().language());
+                    if let Some(enabled) = shell
+                        .actions()
+                        .action_state("syntax-highlighting")
+                        .and_then(|state| state.get::<bool>())
+                    {
+                        tab.engine().buffer().set_highlight_syntax(enabled);
+                    }
                 }
             }
         });
@@ -93,7 +100,7 @@ fn register_language_actions(shell: &Rc<Shell>) {
 }
 
 /// Update the set-language action state to reflect the current tab's language.
-fn update_language_state(shell: &Shell, language: Option<Language>) {
+pub(crate) fn update_language_state(shell: &Shell, language: Option<Language>) {
     let lid = language.map_or("", Language::source_id);
     if let Some(action) = shell.actions().lookup_action("set-language") {
         action.change_state(&lid.to_variant());
@@ -140,7 +147,7 @@ fn wire_view_preferences(shell: &Rc<Shell>) {
         let state: bool = action.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
         let new_state = !state;
         action.set_state(&new_state.to_variant());
-        if let Some(tab) = shell.current() {
+        for tab in shell.tabs().tabs() {
             tab.engine().buffer().set_highlight_syntax(new_state);
         }
         shell.show_status(
@@ -568,20 +575,19 @@ mod tests {
             cb.insert(&mut cb.end_iter(), "unsaved");
             cb.end_user_action();
             pump();
-            // First close warns.
             shell.close_current();
+            let prompt = shell.prompt.borrow().clone().unwrap();
+            prompt.response(gtk::ResponseType::Cancel);
             pump();
-            assert!(
-                shell.tabs().tab(close_tab.id()).is_some(),
-                "first close warns, tab stays"
-            );
-            assert!(shell.status_label().text().contains("unsaved"));
-            // Second close discards.
+            assert!(shell.tabs().tab(close_tab.id()).is_some());
+            assert!(close_tab.is_dirty());
             shell.close_current();
+            let prompt = shell.prompt.borrow().clone().unwrap();
+            prompt.response(gtk::ResponseType::Reject);
             pump();
             assert!(
                 shell.tabs().tab(close_tab.id()).is_none(),
-                "second close removes tab"
+                "Discard removes tab"
             );
             assert_eq!(shell.tabs().len(), 2);
 

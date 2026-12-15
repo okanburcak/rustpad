@@ -183,6 +183,7 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("open", "_Open…", File, 0, Shell(shell_accel("open")), Some("document-open-symbolic")),
         spec("save", "_Save", File, 1, Shell(shell_accel("save")), Some("document-save-symbolic")),
         spec("save-as", "Save _As…", File, 1, Shell(shell_accel("save-as")), None),
+        spec("save-all", "Save A_ll", File, 1, Binding::None, None),
         spec("close-tab", "_Close Tab", File, 2, Shell("<Control>w"), None),
         spec("quit", "_Quit", File, 3, Shell("<Control>q"), None),
         spec("undo", "_Undo", Edit, 0, Native("<Control>z"), Some("edit-undo-symbolic")),
@@ -190,6 +191,10 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("cut", "Cu_t", Edit, 1, Native("<Control>x"), None),
         spec("copy", "_Copy", Edit, 1, Native("<Control>c"), None),
         spec("paste", "_Paste", Edit, 1, Native("<Control>v"), None),
+        spec("wrap", "_Word Wrap", View, 0, Binding::None, None),
+        spec("zoom-in", "Zoom _In", View, 1, Shell("<Control>plus"), None),
+        spec("zoom-out", "Zoom _Out", View, 1, Shell("<Control>minus"), None),
+        spec("zoom-reset", "_Reset Zoom", View, 1, Shell("<Control>0"), None),
         spec("select-all", "Select _All", Edit, 2, Native("<Control>a"), None),
     ];
     for command in Command::ALL {

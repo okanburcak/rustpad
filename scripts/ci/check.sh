@@ -76,6 +76,13 @@ EOF
 fi
 
 # ────────────────────────────────────────────────────────────────────────
+# Isolate desktop settings without hiding the offline Rust toolchain.
+PROFILE=$(mktemp -d)
+trap 'rm -rf -- "$PROFILE"' EXIT
+export XDG_CONFIG_HOME="$PROFILE/config" XDG_DATA_HOME="$PROFILE/data"
+export XDG_CACHE_HOME="$PROFILE/cache" XDG_STATE_HOME="$PROFILE/state"
+export GSETTINGS_BACKEND=memory
+
 # 1. Formatting check (cargo fmt --check)
 # ────────────────────────────────────────────────────────────────────────
 echo "=== cargo fmt --all --check ==="
@@ -127,12 +134,17 @@ fi
 echo "=== cargo run --release -- --self-test ==="
 if [[ -n "${RUSTPAD_SKIP_SLOW:-}" ]]; then
     echo "SKIP: Self-test skipped (RUSTPAD_SKIP_SLOW=1)"
-elif SELF_TEST_OUT=$(with_display env HOME="$(mktemp -d)" XDG_CONFIG_HOME="" \
+elif SELF_TEST_OUT=$(with_display env HOME="$PROFILE" XDG_CONFIG_HOME="$PROFILE/self-test-config" \
             target/release/rustpad --self-test 2>&1); then
     echo "$SELF_TEST_OUT"
     # The final line is a JSON object; every reported check must be true.
     LAST_LINE=$(tail -n 1 <<<"$SELF_TEST_OUT")
-    if [[ "$LAST_LINE" == \{*\} && "$LAST_LINE" != *false* ]]; then
+    if python3 -c '
+import json, sys
+required = set("json_highlight xml_highlight rust_highlight language_override selection_undo xml_mixed_content error_location two_tabs save_reopen dirty_cancel".split())
+results = json.load(sys.stdin)
+sys.exit(0 if isinstance(results, dict) and required <= results.keys() and all(v is True for v in results.values()) else 1)
+' <<<"$LAST_LINE"; then
         pass "Self-test passed"
     else
         fail "Self-test reported a failing check: $LAST_LINE"

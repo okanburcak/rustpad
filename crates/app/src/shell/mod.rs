@@ -244,6 +244,45 @@ mod tests {
         });
     }
 
+    #[test]
+    fn t025_paste_and_format_unnamed_tabs_with_shortcuts() {
+        gtk_thread::run(|| {
+            let window = gtk::Window::new();
+            let shell = Shell::new(&window);
+            crate::wiring::core::install_wiring(&shell);
+            shell.present();
+            pump();
+            for (input, pretty) in [
+                ("[1,2]", "[\n  1,\n  2\n]"),
+                ("<r><a/></r>", "<r>\n  <a/>\n</r>"),
+            ] {
+                assert!(press(&shell, "<Control>n"));
+                let tab = shell.current().unwrap();
+                let engine = tab.engine();
+                engine.view().clipboard().set_text(input);
+                window.activate_action("win.paste", None).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while engine.text() != input && std::time::Instant::now() < deadline {
+                    glib::MainContext::default().iteration(false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(engine.text(), input);
+                assert!(press(&shell, "<Control><Alt>f"));
+                assert_eq!(engine.text(), pretty);
+                assert!(press(&shell, "<Control><Alt>m"));
+                assert_eq!(engine.text(), input);
+                let before = engine.version();
+                assert!(press(&shell, "<Control><Alt>v"));
+                assert_eq!(before, engine.version());
+                assert!(shell.status_label().text().starts_with("Valid "));
+                window.activate_action("win.undo", None).unwrap();
+                assert_eq!(engine.text(), pretty);
+                assert!(engine.view().is_focus());
+            }
+            window.destroy();
+        });
+    }
+
     #[derive(Default)]
     struct MemoryStore {
         files: RefCell<HashMap<PathBuf, Vec<u8>>>,
@@ -296,13 +335,14 @@ mod tests {
             assert!(tab.is_dirty());
             assert_eq!(window.title().unwrap().as_str(), "*data.json - RustPad");
 
-            // Closing with unsaved text is refused once, without a dialog.
+            // Cancel the actual unsaved changes dialog.
             shell.close_current();
             assert_eq!(shell.tabs().len(), 1);
             assert_eq!(shell.current().unwrap().id(), tab.id());
-            let warning = shell.status_label().text();
-            assert!(warning.contains("unsaved"), "{warning}");
-            assert!(shell.status_label().has_css_class("error"));
+            let dialog = shell.prompt.borrow().clone().unwrap();
+            dialog.response(gtk::ResponseType::Cancel);
+            assert!(tab.is_dirty());
+            assert_eq!(text(&tab), " {\"a\":1}\r\n");
 
             // Ctrl+S saves with the original BOM and line ending.
             assert!(press(&shell, "<Control>s"));

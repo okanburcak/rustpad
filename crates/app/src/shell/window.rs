@@ -37,10 +37,23 @@ pub struct Shell {
     panel_slot: gtk::Box,
     status: gtk::Label,
     store: Rc<dyn FileStore>,
+    detector: rustpad_editor::languages::LanguageDetector,
     chooser: RefCell<Option<gtk::FileChooserNative>>,
-    /// Document whose unsaved changes the user was warned about on close.
-    discard_armed: Cell<Option<DocumentId>>,
-    quit_armed: Cell<bool>,
+    pub(crate) prompt: RefCell<Option<gtk::MessageDialog>>,
+}
+
+#[derive(Clone, Copy)]
+enum AfterSave {
+    Stay,
+    Close(DocumentId),
+    Quit,
+}
+
+struct Batch {
+    pending: std::collections::VecDeque<Rc<Tab>>,
+    saved: usize,
+    failures: Vec<String>,
+    after: AfterSave,
 }
 
 impl Shell {
@@ -135,9 +148,9 @@ impl Shell {
             panel_slot,
             status,
             store,
+            detector: rustpad_editor::languages::LanguageDetector::new(),
             chooser: RefCell::default(),
-            discard_armed: Cell::new(None),
-            quit_armed: Cell::new(false),
+            prompt: RefCell::default(),
         });
         shell.connect_signals();
         shell.install_default_handlers();
@@ -255,6 +268,17 @@ impl Shell {
                     None => self.tabs.add_untitled(),
                 };
                 tab.load_file(state, &text);
+                let language = self
+                    .detector
+                    .detect_tab_language(
+                        None,
+                        path.file_name().and_then(|n| n.to_str()),
+                        Some(&text),
+                    )
+                    .as_deref()
+                    .and_then(crate::ports::Language::from_source_id);
+                tab.engine().set_language(language);
+                crate::wiring::core::update_language_state(self, tab.engine().language());
                 self.tabs.changed();
                 self.show_status(StatusKind::Info, format!("Opened {}", path.display()));
                 self.focus_editor();
@@ -302,25 +326,128 @@ impl Shell {
         ok
     }
 
-    /// Close the current tab. Unsaved changes need a second Close.
-    pub fn close_current(&self) {
-        let Some(tab) = self.current() else {
+    fn busy(&self) -> bool {
+        self.prompt.borrow().is_some() || self.chooser.borrow().is_some()
+    }
+
+    pub fn close_current(self: &Rc<Self>) {
+        if self.busy() {
             return;
+        }
+        if let Some(tab) = self.current() {
+            if tab.is_dirty() {
+                self.confirm(
+                    AfterSave::Close(tab.id()),
+                    format!("Save changes to {}?", tab.title()),
+                );
+            } else {
+                self.finish(AfterSave::Close(tab.id()));
+            }
+        }
+    }
+
+    fn finish(&self, after: AfterSave) {
+        match after {
+            AfterSave::Stay => (),
+            AfterSave::Close(id) => {
+                self.tabs.close(id);
+            }
+            AfterSave::Quit => {
+                self.window.destroy();
+                return;
+            }
+        }
+        self.focus_editor();
+    }
+
+    fn confirm(self: &Rc<Self>, after: AfterSave, question: String) {
+        use gtk::ResponseType;
+        let dialog = gtk::MessageDialog::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .destroy_with_parent(true)
+            .text(question)
+            .secondary_text("Discarding will lose unsaved changes.")
+            .build();
+        dialog.add_buttons(&[
+            ("_Cancel", ResponseType::Cancel),
+            ("_Discard", ResponseType::Reject),
+            ("_Save", ResponseType::Accept),
+        ]);
+        dialog.set_default_response(ResponseType::Cancel);
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(move |dialog, response| {
+            let Some(shell) = weak.upgrade() else { return };
+            if shell.prompt.borrow().as_ref() != Some(dialog) {
+                return;
+            }
+            shell.prompt.borrow_mut().take();
+            dialog.destroy();
+            match response {
+                ResponseType::Accept => shell.save_batch(after),
+                ResponseType::Reject => shell.finish(after),
+                _ => shell.focus_editor(),
+            }
+        });
+        *self.prompt.borrow_mut() = Some(dialog.clone());
+        dialog.present();
+    }
+
+    fn save_batch(self: &Rc<Self>, after: AfterSave) {
+        if self.busy() {
+            return;
+        }
+        let tabs = match after {
+            AfterSave::Close(id) => self.tabs.tab(id).into_iter().collect(),
+            _ => self.tabs.tabs(),
         };
-        if tab.is_dirty() && self.discard_armed.get() != Some(tab.id()) {
-            self.discard_armed.set(Some(tab.id()));
+        self.resume_batch(Batch {
+            pending: tabs.into(),
+            saved: 0,
+            failures: Vec::new(),
+            after,
+        });
+    }
+
+    // Only one native chooser may be outstanding. Keep the remaining tabs
+    // and the outcome of earlier writes across each asynchronous response.
+    fn resume_batch(self: &Rc<Self>, mut batch: Batch) {
+        while let Some(tab) = batch.pending.pop_front() {
+            if !tab.is_dirty() {
+                continue;
+            }
+            if tab.path().is_none() {
+                self.ask_path(tab, Some(batch));
+                return;
+            }
+            if self.save_tab(&tab, None) {
+                batch.saved += 1;
+            } else {
+                batch
+                    .failures
+                    .push(format!("{} ({})", tab.title(), self.status.text()));
+            }
+        }
+        if !batch.failures.is_empty() {
             self.show_status(
                 StatusKind::Error,
                 format!(
-                    "{} has unsaved changes. Close again to discard them.",
-                    tab.title()
+                    "Saved {}. Not saved: {}",
+                    batch.saved,
+                    batch.failures.join(", ")
                 ),
             );
+            self.focus_editor();
             return;
         }
-        self.discard_armed.set(None);
-        self.tabs.close(tab.id());
-        self.focus_editor();
+        self.show_status(
+            StatusKind::Info,
+            format!("Saved {} document(s)", batch.saved),
+        );
+        if matches!(batch.after, AfterSave::Quit) && self.any_dirty() {
+            return;
+        }
+        self.finish(batch.after);
     }
 
     fn any_dirty(&self) -> bool {
@@ -362,13 +489,14 @@ impl Shell {
             let Some(shell) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if shell.any_dirty() && !shell.quit_armed.get() {
-                shell.quit_armed.set(true);
-                shell.show_status(
-                    StatusKind::Error,
-                    "Unsaved changes. Close the window again to discard them.",
+            if shell.busy() {
+                return glib::Propagation::Stop;
+            }
+            if shell.any_dirty() {
+                shell.confirm(
+                    AfterSave::Quit,
+                    "Save changes to all modified tabs before quitting?".into(),
                 );
-                shell.focus_editor();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
@@ -403,10 +531,35 @@ impl Shell {
             ),
             ("open", self.handler(|s| s.choose_open_path())),
             ("save", self.handler(|s| s.save_current())),
+            ("save-all", self.handler(|s| s.save_batch(AfterSave::Stay))),
             ("save-as", self.handler(|s| s.choose_save_path())),
             ("close-tab", self.handler(|s| s.close_current())),
             ("quit", self.handler(|s| s.window.close())),
             ("about", self.handler(|s| s.show_about())),
+            (
+                "wrap",
+                self.with_buffer(|_, view| {
+                    rustpad_editor::display::toggle_wrap(view);
+                }),
+            ),
+            (
+                "zoom-in",
+                self.with_buffer(|_, view| {
+                    rustpad_editor::display::zoom_in(view);
+                }),
+            ),
+            (
+                "zoom-out",
+                self.with_buffer(|_, view| {
+                    rustpad_editor::display::zoom_out(view);
+                }),
+            ),
+            (
+                "zoom-reset",
+                self.with_buffer(|_, view| {
+                    rustpad_editor::display::zoom_reset(view);
+                }),
+            ),
             (
                 "undo",
                 self.with_buffer(|_, view| {
@@ -483,6 +636,9 @@ impl Shell {
     }
 
     fn choose_open_path(self: &Rc<Self>) {
+        if self.busy() {
+            return;
+        }
         let chooser = gtk::FileChooserNative::new(
             Some("Open"),
             Some(&self.window),
@@ -507,14 +663,21 @@ impl Shell {
             shell.chooser.borrow_mut().take();
             shell.focus_editor();
         });
+        *self.chooser.borrow_mut() = Some(chooser.clone());
         chooser.show();
-        *self.chooser.borrow_mut() = Some(chooser);
     }
 
     fn choose_save_path(self: &Rc<Self>) {
         let Some(tab) = self.current() else {
             return;
         };
+        if !self.busy() {
+            self.ask_path(tab, None);
+        }
+    }
+
+    fn ask_path(self: &Rc<Self>, tab: Rc<Tab>, batch: Option<Batch>) {
+        let pending = RefCell::new(batch);
         let chooser = gtk::FileChooserNative::new(
             Some("Save As"),
             Some(&self.window),
@@ -530,21 +693,40 @@ impl Shell {
             let Some(shell) = weak.upgrade() else {
                 return;
             };
-            if response == gtk::ResponseType::Accept {
-                let path = chooser.file().and_then(|file| file.path());
-                match (shell.tabs.tab(target), path) {
-                    (Some(tab), Some(path)) => {
-                        shell.save_tab(&tab, Some(&path));
-                    }
-                    (None, _) => shell.show_status(StatusKind::Error, "The tab was closed"),
-                    (_, None) => shell.show_status(StatusKind::Error, "Choose a local file"),
-                }
-            }
             shell.chooser.borrow_mut().take();
-            shell.focus_editor();
+            let batch = pending.borrow_mut().take();
+            let saved = if response == gtk::ResponseType::Accept {
+                match (
+                    shell.tabs.tab(target),
+                    chooser.file().and_then(|file| file.path()),
+                ) {
+                    (Some(tab), Some(path)) => shell.save_tab(&tab, Some(&path)),
+                    _ => {
+                        shell.show_status(StatusKind::Error, "Choose a local file for an open tab");
+                        false
+                    }
+                }
+            } else {
+                shell.show_status(StatusKind::Info, "Save cancelled");
+                false
+            };
+            if let Some(mut work) = batch {
+                if saved {
+                    work.saved += 1;
+                } else {
+                    work.failures
+                        .push(format!("{} ({})", tab.title(), shell.status.text()));
+                }
+                if response != gtk::ResponseType::Accept {
+                    work.pending.clear();
+                }
+                shell.resume_batch(work);
+            } else {
+                shell.focus_editor();
+            }
         });
+        *self.chooser.borrow_mut() = Some(chooser.clone());
         chooser.show();
-        *self.chooser.borrow_mut() = Some(chooser);
     }
 
     fn show_about(&self) {
@@ -601,7 +783,7 @@ pub fn build_menu(
         for spec in registry.in_menu(slot) {
             sections
                 .entry(spec.group)
-                .or_insert_with(gio::Menu::new)
+                .or_default()
                 .append_item(&menu_item(spec));
         }
         for section in sections.values() {
