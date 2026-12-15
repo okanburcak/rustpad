@@ -531,10 +531,6 @@ version = "0.1.0"
 [[package]]
 name = "rustpad-storage"
 version = "0.1.0"
-dependencies = [
- "rustpad-contracts",
- "rustpad-document",
-]
 
 [[package]]
 name = "rustpad-tools"

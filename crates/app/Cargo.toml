@@ -11,7 +11,9 @@ rustpad-document.workspace = true
 rustpad-storage.workspace = true
 rustpad-tools.workspace = true
 rustpad-editor.workspace = true
-gtk.workspace = true
+# `v4_6` exposes `gdk::FileList` (used for multi-file drops on the tab bar).
+# The target runtime is GTK 4.8, so 4.6 APIs are available.
+gtk = { workspace = true, features = ["v4_6"] }
 sourceview5.workspace = true
 
 [[bin]]

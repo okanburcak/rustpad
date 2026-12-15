@@ -1,0 +1,582 @@
+//! Command registry shared by menus, the toolbar and keyboard shortcuts.
+//!
+//! Every user command has exactly one entry and one handler. Menus and toolbar
+//! buttons both refer to the same `win.<action>`, which dispatches through
+//! [`CommandRegistry::dispatch`], so each activation runs the handler once.
+//!
+//! Shortcut ownership is explicit. A [`Binding::Shell`] accelerator is
+//! registered by the shell. A [`Binding::Native`] accelerator (Ctrl+Z, Ctrl+A,
+//! Ctrl+C, ...) belongs to the GtkTextView key bindings: menus display it, but
+//! the shell never registers it, so the key cannot fire twice. Two commands can
+//! never claim the same normalized accelerator.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::rc::Rc;
+
+use crate::ports::{Command, SHELL_ACTIONS};
+
+/// Top-level menu a command lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MenuSlot {
+    File,
+    Edit,
+    View,
+    Tools,
+    Help,
+}
+
+impl MenuSlot {
+    pub const ALL: [MenuSlot; 5] = [
+        MenuSlot::File,
+        MenuSlot::Edit,
+        MenuSlot::View,
+        MenuSlot::Tools,
+        MenuSlot::Help,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MenuSlot::File => "_File",
+            MenuSlot::Edit => "_Edit",
+            MenuSlot::View => "_View",
+            MenuSlot::Tools => "_Tools",
+            MenuSlot::Help => "_Help",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// No keyboard shortcut.
+    None,
+    /// Registered by the shell's shortcut controller.
+    Shell(&'static str),
+    /// Handled by the focused text view; shown in menus only.
+    Native(&'static str),
+}
+
+impl Binding {
+    pub fn accelerator(self) -> Option<&'static str> {
+        match self {
+            Binding::None => None,
+            Binding::Shell(accel) | Binding::Native(accel) => Some(accel),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// Action name without the `win.` prefix.
+    pub action: &'static str,
+    pub label: &'static str,
+    pub menu: MenuSlot,
+    /// Commands with the same group share a menu section and toolbar cluster.
+    pub group: u8,
+    pub binding: Binding,
+    /// Symbolic icon. Commands with an icon get a toolbar button.
+    pub toolbar_icon: Option<&'static str>,
+}
+
+impl CommandSpec {
+    pub fn detailed_action(&self) -> String {
+        format!("win.{}", self.action)
+    }
+
+    /// Tooltip with a human-readable shortcut, e.g. "Save (Ctrl+S)".
+    pub fn tooltip(&self) -> String {
+        let label = self.label.replace('_', "");
+        match self.binding.accelerator().map(display_accel) {
+            Some(keys) => format!("{label} ({keys})"),
+            None => label,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    DuplicateAction(&'static str),
+    UnknownAction(String),
+    InvalidAccelerator(&'static str),
+    ShortcutConflict(Conflict),
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegistryError::DuplicateAction(action) => write!(f, "duplicate action {action}"),
+            RegistryError::UnknownAction(action) => write!(f, "unknown action {action}"),
+            RegistryError::InvalidAccelerator(accel) => write!(f, "invalid accelerator {accel}"),
+            RegistryError::ShortcutConflict(c) => write!(
+                f,
+                "{} is already used by {}; {} has no shortcut",
+                c.accelerator, c.owner, c.rejected
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// A shortcut that two commands wanted. The first owner keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    pub accelerator: String,
+    pub owner: &'static str,
+    pub rejected: &'static str,
+}
+
+pub type Handler = Rc<dyn Fn()>;
+
+#[derive(Default)]
+pub struct CommandRegistry {
+    specs: Vec<CommandSpec>,
+    handlers: RefCell<HashMap<&'static str, Handler>>,
+    conflicts: Vec<Conflict>,
+}
+
+impl fmt::Debug for CommandRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandRegistry")
+            .field("specs", &self.specs)
+            .field("handlers", &self.handlers.borrow().len())
+            .field("conflicts", &self.conflicts)
+            .finish()
+    }
+}
+
+const fn spec(
+    action: &'static str,
+    label: &'static str,
+    menu: MenuSlot,
+    group: u8,
+    binding: Binding,
+    toolbar_icon: Option<&'static str>,
+) -> CommandSpec {
+    CommandSpec {
+        action,
+        label,
+        menu,
+        group,
+        binding,
+        toolbar_icon,
+    }
+}
+
+fn shell_accel(action: &str) -> &'static str {
+    SHELL_ACTIONS
+        .iter()
+        .find(|a| a.action == action)
+        .map(|a| a.accelerator)
+        .unwrap_or_else(|| panic!("{action} missing from ports::SHELL_ACTIONS"))
+}
+
+/// The classic command set. Ports' `SHELL_ACTIONS` and `Command` descriptors
+/// stay the source of their names and accelerators.
+#[rustfmt::skip]
+pub fn builtin_specs() -> Vec<CommandSpec> {
+    use Binding::{Native, Shell};
+    use MenuSlot::*;
+    let mut specs = vec![
+        spec("new-tab", "_New", File, 0, Shell(shell_accel("new-tab")), Some("document-new-symbolic")),
+        spec("open", "_Open…", File, 0, Shell(shell_accel("open")), Some("document-open-symbolic")),
+        spec("save", "_Save", File, 1, Shell(shell_accel("save")), Some("document-save-symbolic")),
+        spec("save-as", "Save _As…", File, 1, Shell(shell_accel("save-as")), None),
+        spec("close-tab", "_Close Tab", File, 2, Shell("<Control>w"), None),
+        spec("quit", "_Quit", File, 3, Shell("<Control>q"), None),
+        spec("undo", "_Undo", Edit, 0, Native("<Control>z"), Some("edit-undo-symbolic")),
+        spec("redo", "_Redo", Edit, 0, Native("<Control><Shift>z"), Some("edit-redo-symbolic")),
+        spec("cut", "Cu_t", Edit, 1, Native("<Control>x"), None),
+        spec("copy", "_Copy", Edit, 1, Native("<Control>c"), None),
+        spec("paste", "_Paste", Edit, 1, Native("<Control>v"), None),
+        spec("select-all", "Select _All", Edit, 2, Native("<Control>a"), None),
+    ];
+    for command in Command::ALL {
+        let d = command.descriptor();
+        let icon = match command {
+            Command::PrettyPrint => Some("format-justify-left-symbolic"),
+            Command::Minify => None,
+            Command::Validate => Some("emblem-ok-symbolic"),
+        };
+        specs.push(spec(d.action, d.label, Tools, 0, Shell(d.accelerator), icon));
+    }
+    specs.push(spec("about", "_About RustPad", Help, 0, Binding::None, None));
+    specs
+}
+
+impl CommandRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The built-in command set. Panics only if the built-in table is
+    /// inconsistent, which the tests rule out.
+    pub fn with_builtin() -> Self {
+        let mut registry = Self::new();
+        for spec in builtin_specs() {
+            registry
+                .register(spec)
+                .unwrap_or_else(|e| panic!("built-in command table: {e}"));
+        }
+        registry
+    }
+
+    /// Strict registration: rejects duplicate actions and shortcut conflicts.
+    pub fn register(&mut self, spec: CommandSpec) -> Result<(), RegistryError> {
+        self.check_action(&spec)?;
+        if let Some(conflict) = self.conflict_for(&spec)? {
+            return Err(RegistryError::ShortcutConflict(conflict));
+        }
+        self.specs.push(spec);
+        Ok(())
+    }
+
+    /// Registration for later slots (language, formatter, panels): on a
+    /// shortcut conflict the existing owner keeps the key and the newcomer is
+    /// registered without one. The conflict is returned and remembered.
+    pub fn register_resolving(
+        &mut self,
+        mut spec: CommandSpec,
+    ) -> Result<Option<Conflict>, RegistryError> {
+        self.check_action(&spec)?;
+        let conflict = self.conflict_for(&spec)?;
+        if let Some(conflict) = &conflict {
+            spec.binding = Binding::None;
+            self.conflicts.push(conflict.clone());
+        }
+        self.specs.push(spec);
+        Ok(conflict)
+    }
+
+    fn check_action(&self, spec: &CommandSpec) -> Result<(), RegistryError> {
+        if spec.action.is_empty() || self.spec(spec.action).is_some() {
+            return Err(RegistryError::DuplicateAction(spec.action));
+        }
+        Ok(())
+    }
+
+    fn conflict_for(&self, spec: &CommandSpec) -> Result<Option<Conflict>, RegistryError> {
+        let Some(accel) = spec.binding.accelerator() else {
+            return Ok(None);
+        };
+        let wanted = normalize_accel(accel).ok_or(RegistryError::InvalidAccelerator(accel))?;
+        Ok(self
+            .specs
+            .iter()
+            .find(|existing| {
+                existing
+                    .binding
+                    .accelerator()
+                    .and_then(normalize_accel)
+                    .is_some_and(|have| have == wanted)
+            })
+            .map(|owner| Conflict {
+                accelerator: wanted,
+                owner: owner.action,
+                rejected: spec.action,
+            }))
+    }
+
+    pub fn conflicts(&self) -> &[Conflict] {
+        &self.conflicts
+    }
+
+    pub fn specs(&self) -> &[CommandSpec] {
+        &self.specs
+    }
+
+    pub fn spec(&self, action: &str) -> Option<&CommandSpec> {
+        self.specs.iter().find(|s| s.action == action)
+    }
+
+    pub fn in_menu(&self, slot: MenuSlot) -> impl Iterator<Item = &CommandSpec> {
+        self.specs.iter().filter(move |s| s.menu == slot)
+    }
+
+    pub fn toolbar(&self) -> impl Iterator<Item = &CommandSpec> {
+        self.specs.iter().filter(|s| s.toolbar_icon.is_some())
+    }
+
+    /// Accelerators the shell must register itself, never native ones.
+    pub fn shell_accelerators(&self) -> Vec<(&'static str, &'static str)> {
+        self.specs
+            .iter()
+            .filter_map(|s| match s.binding {
+                Binding::Shell(accel) => Some((s.action, accel)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Which command a key combination belongs to, in any accepted spelling.
+    pub fn resolve(&self, accel: &str) -> Option<&CommandSpec> {
+        let wanted = normalize_accel(accel)?;
+        self.specs.iter().find(|s| {
+            s.binding
+                .accelerator()
+                .and_then(normalize_accel)
+                .is_some_and(|have| have == wanted)
+        })
+    }
+
+    /// Install or replace the single handler for a command.
+    pub fn set_handler(&self, action: &str, handler: Handler) -> Result<(), RegistryError> {
+        let spec = self
+            .spec(action)
+            .ok_or_else(|| RegistryError::UnknownAction(action.to_owned()))?;
+        self.handlers.borrow_mut().insert(spec.action, handler);
+        Ok(())
+    }
+
+    pub fn has_handler(&self, action: &str) -> bool {
+        self.handlers.borrow().contains_key(action)
+    }
+
+    /// Run the handler once. Returns false when the command has no handler.
+    /// The handler is cloned out first so it may itself use the registry.
+    pub fn dispatch(&self, action: &str) -> bool {
+        let handler = self.handlers.borrow().get(action).cloned();
+        match handler {
+            Some(handler) => {
+                handler();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Canonical form `<Control><Shift><Alt><Super>key` with a lowercase key.
+/// Accepts GTK spellings such as `<Primary>`, `<Ctrl>` and `<Control>N`.
+pub fn normalize_accel(accel: &str) -> Option<String> {
+    let mut rest = accel.trim();
+    let (mut control, mut shift, mut alt, mut sup) = (false, false, false, false);
+    while let Some(stripped) = rest.strip_prefix('<') {
+        let end = stripped.find('>')?;
+        match stripped[..end].to_ascii_lowercase().as_str() {
+            "control" | "ctrl" | "ctl" | "primary" => control = true,
+            "shift" | "shft" => shift = true,
+            "alt" | "mod1" => alt = true,
+            "super" | "meta" => sup = true,
+            _ => return None,
+        }
+        rest = &stripped[end + 1..];
+    }
+    if rest.is_empty() || rest.contains(['<', '>']) {
+        return None;
+    }
+    let mut out = String::new();
+    for (on, name) in [
+        (control, "<Control>"),
+        (shift, "<Shift>"),
+        (alt, "<Alt>"),
+        (sup, "<Super>"),
+    ] {
+        if on {
+            out.push_str(name);
+        }
+    }
+    out.push_str(&rest.to_lowercase());
+    Some(out)
+}
+
+/// "Ctrl+Shift+S" style text for tooltips and documentation.
+pub fn display_accel(accel: &str) -> String {
+    let Some(normal) = normalize_accel(accel) else {
+        return accel.to_owned();
+    };
+    let mut parts = Vec::new();
+    let mut rest = normal.as_str();
+    while let Some(stripped) = rest.strip_prefix('<') {
+        let end = stripped.find('>').unwrap_or(stripped.len());
+        parts.push(match &stripped[..end] {
+            "Control" => "Ctrl".to_owned(),
+            other => other.to_owned(),
+        });
+        rest = stripped.get(end + 1..).unwrap_or("");
+    }
+    parts.push(if rest.chars().count() == 1 {
+        rest.to_uppercase()
+    } else {
+        rest.to_owned()
+    });
+    parts.join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn counting(registry: &CommandRegistry, actions: &[&str]) -> Rc<RefCell<Vec<String>>> {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        for action in actions {
+            let log = log.clone();
+            let name = (*action).to_owned();
+            registry
+                .set_handler(action, Rc::new(move || log.borrow_mut().push(name.clone())))
+                .unwrap();
+        }
+        log
+    }
+
+    #[test]
+    fn t013_shortcuts_route_to_one_mock_action_each() {
+        let registry = CommandRegistry::with_builtin();
+        let log = counting(&registry, &["new-tab", "open", "save", "undo", "redo"]);
+        for (keys, action) in [
+            ("<Control>n", "new-tab"),
+            ("<Primary>o", "open"),
+            ("<Ctrl>s", "save"),
+            ("<Control>z", "undo"),
+            ("<Shift><Control>Z", "redo"),
+        ] {
+            let spec = registry.resolve(keys).unwrap_or_else(|| panic!("{keys}"));
+            assert_eq!(spec.action, action);
+            assert!(registry.dispatch(spec.action));
+        }
+        assert_eq!(
+            *log.borrow(),
+            ["new-tab", "open", "save", "undo", "redo"].map(String::from)
+        );
+        // Unhandled commands report it instead of silently succeeding.
+        assert!(!registry.dispatch("save-as"));
+        assert!(!registry.dispatch("no-such-action"));
+        assert_eq!(log.borrow().len(), 5);
+    }
+
+    #[test]
+    fn t013_native_text_keys_are_never_registered_by_the_shell() {
+        let registry = CommandRegistry::with_builtin();
+        let registered = registry.shell_accelerators();
+        for native in ["undo", "redo", "cut", "copy", "paste", "select-all"] {
+            let spec = registry.spec(native).unwrap();
+            assert!(matches!(spec.binding, Binding::Native(_)), "{native}");
+            assert!(!registered.iter().any(|(a, _)| *a == native), "{native}");
+        }
+        // The shell set is a superset of the ports contract, with identical keys.
+        for (action, accel) in crate::ports::accelerators() {
+            assert!(registered.contains(&(action, accel)), "{action}");
+        }
+        // No two commands share a key, however it is spelled.
+        let mut seen = std::collections::HashSet::new();
+        for spec in registry.specs() {
+            if let Some(accel) = spec.binding.accelerator() {
+                assert!(seen.insert(normalize_accel(accel).unwrap()), "{accel}");
+            }
+        }
+        assert!(registry.conflicts().is_empty());
+    }
+
+    #[test]
+    fn t013_duplicate_shortcuts_are_resolved_first_owner_wins() {
+        let mut registry = CommandRegistry::with_builtin();
+        let late = CommandSpec {
+            action: "language-json",
+            label: "JSON",
+            menu: MenuSlot::View,
+            group: 0,
+            binding: Binding::Shell("<Primary>N"),
+            toolbar_icon: None,
+        };
+        assert!(matches!(
+            registry.register(late),
+            Err(RegistryError::ShortcutConflict(Conflict {
+                owner: "new-tab",
+                ..
+            }))
+        ));
+        let conflict = registry.register_resolving(late).unwrap().unwrap();
+        assert_eq!(conflict.accelerator, "<Control>n");
+        assert_eq!(conflict.rejected, "language-json");
+        assert_eq!(
+            registry.spec("language-json").unwrap().binding,
+            Binding::None
+        );
+        assert_eq!(registry.resolve("<Control>n").unwrap().action, "new-tab");
+        assert_eq!(registry.conflicts(), &[conflict]);
+        // A conflicting native key is protected too: Ctrl+Z stays Undo.
+        let shadow = CommandSpec {
+            action: "panel-toggle",
+            binding: Binding::Shell("<Control>z"),
+            ..late
+        };
+        assert!(registry.register_resolving(shadow).unwrap().is_some());
+        assert_eq!(registry.resolve("<Control>z").unwrap().action, "undo");
+        assert_eq!(
+            registry.register(late),
+            Err(RegistryError::DuplicateAction("language-json"))
+        );
+        let broken = CommandSpec {
+            action: "broken",
+            binding: Binding::Shell("<Hyper"),
+            ..late
+        };
+        assert_eq!(
+            registry.register(broken),
+            Err(RegistryError::InvalidAccelerator("<Hyper"))
+        );
+    }
+
+    #[test]
+    fn t013_handler_replacement_keeps_single_dispatch() {
+        let registry = CommandRegistry::with_builtin();
+        let first = Rc::new(Cell::new(0));
+        let second = Rc::new(Cell::new(0));
+        let f = first.clone();
+        registry
+            .set_handler("save", Rc::new(move || f.set(f.get() + 1)))
+            .unwrap();
+        let s = second.clone();
+        registry
+            .set_handler("save", Rc::new(move || s.set(s.get() + 1)))
+            .unwrap();
+        assert!(registry.dispatch("save"));
+        assert_eq!((first.get(), second.get()), (0, 1));
+        assert!(matches!(
+            registry.set_handler("missing", Rc::new(|| {})),
+            Err(RegistryError::UnknownAction(_))
+        ));
+    }
+
+    #[test]
+    fn t013_accelerator_text_and_menu_layout() {
+        assert_eq!(
+            normalize_accel("<Shift><Primary>s").unwrap(),
+            "<Control><Shift>s"
+        );
+        assert_eq!(
+            normalize_accel("<Control><Alt>F").unwrap(),
+            "<Control><Alt>f"
+        );
+        assert_eq!(normalize_accel("<Control>"), None);
+        assert_eq!(normalize_accel("<Bogus>x"), None);
+        assert_eq!(display_accel("<Control><Shift>s"), "Ctrl+Shift+S");
+        assert_eq!(display_accel("<Control><Alt>v"), "Ctrl+Alt+V");
+        let registry = CommandRegistry::with_builtin();
+        assert_eq!(registry.spec("save").unwrap().tooltip(), "Save (Ctrl+S)");
+        assert_eq!(registry.spec("about").unwrap().tooltip(), "About RustPad");
+        let toolbar: Vec<_> = registry.toolbar().map(|s| s.action).collect();
+        assert_eq!(
+            toolbar,
+            [
+                "new-tab",
+                "open",
+                "save",
+                "undo",
+                "redo",
+                "pretty-print",
+                "validate"
+            ]
+        );
+        let tools: Vec<_> = registry
+            .in_menu(MenuSlot::Tools)
+            .map(|s| s.action)
+            .collect();
+        assert_eq!(tools, ["pretty-print", "minify", "validate"]);
+        for slot in MenuSlot::ALL {
+            assert!(slot.label().starts_with('_'));
+        }
+    }
+}

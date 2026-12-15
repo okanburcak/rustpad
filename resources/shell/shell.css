@@ -1,0 +1,28 @@
+/* RustPad classic shell: compact toolbar and a thin status area. */
+
+.rustpad-toolbar {
+  padding: 2px 4px;
+  border-bottom: 1px solid alpha(currentColor, 0.15);
+}
+
+.rustpad-toolbar button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+}
+
+.rustpad-toolbar separator {
+  margin: 4px 3px;
+}
+
+.rustpad-status {
+  padding: 2px 8px;
+}
+
+.rustpad-status label {
+  font-size: smaller;
+}
+
+.rustpad-status label.error {
+  color: #c01c28;
+}

@@ -20,10 +20,16 @@ pub struct DocumentId(u64);
 impl DocumentId {
     fn fresh() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .expect("document IDs exhausted"),
-        )
+        // Explicit compare-exchange loop: `fetch_update` is deprecated on new
+        // toolchains and its replacement is missing on older ones.
+        let mut current = NEXT.load(Ordering::Relaxed);
+        loop {
+            let next = current.checked_add(1).expect("document IDs exhausted");
+            match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(previous) => return Self(previous),
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 

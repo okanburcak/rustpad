@@ -6,5 +6,3 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-rustpad-contracts.workspace = true
-rustpad-document.workspace = true
