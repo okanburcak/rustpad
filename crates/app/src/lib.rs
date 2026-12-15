@@ -7,3 +7,5 @@ pub mod ports;
 pub mod shell;
 pub mod tabs;
 pub mod wiring;
+
+pub mod appearance;

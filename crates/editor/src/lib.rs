@@ -529,3 +529,11 @@ mod tests {
         assert_eq!(selection_after(&whole, 6), None);
     }
 }
+
+pub mod bookmarks;
+pub mod columns;
+pub mod folding;
+pub mod indent;
+pub mod lines;
+pub mod markers;
+pub mod multicaret;
