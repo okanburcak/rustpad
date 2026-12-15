@@ -1,0 +1,6 @@
+Line 1: LF ending
+Line 2: LF ending
+Line 3: CRLF ending
+Line 4: CRLF ending
+Line 5: LF ending
+Line 6: LF ending

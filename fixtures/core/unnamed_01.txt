@@ -1,0 +1,1 @@
+{"şehir": "İzmir", "amount": 1.20e+03, "escape": "\u0041"}

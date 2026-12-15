@@ -1,0 +1,332 @@
+{
+  "version": "1.0.0",
+  "description": "Encode input_bytes and expected.output using encoding without adding a BOM. Initial U+FEFF is explicit. same_as_input means byte identity. Outputs cover the entire document. Selections are zero-based half-open UTF-8 byte ranges. Errors use one-based document lines and Unicode scalar columns at the unexpected token (opening angle bracket for mismatched end tags). Pretty printing uses two spaces. For untitled cases paste into a new tab and choose language manually. Highlighting maps sample text to visual roles. Round trip checks encoding and decoding independently of UI encoding support.",
+  "fixtures": [
+    {
+      "id": "valid_json_01",
+      "path": "valid_json_01.json",
+      "category": "json/valid",
+      "language": "json",
+      "encoding": "utf-8",
+      "input_bytes": "{\n  \"name\": \"RustPad\",\n  \"version\": \"0.1.0\",\n  \"features\": [\"highlighting\", \"formatting\", \"validation\", \"minification\"],\n  \"settings\": {\n    \"tab_size\": 4,\n    \"wrap_width\": 120,\n    \"show_line_numbers\": true\n  },\n  \"empty_array\": [],\n  \"null_value\": null,\n  \"boolean_true\": true,\n  \"boolean_false\": false,\n  \"unicode_key\": \"üñîçödé\"\n}",
+      "operation": "minify",
+      "expected": {
+        "output": "{\"name\":\"RustPad\",\"version\":\"0.1.0\",\"features\":[\"highlighting\",\"formatting\",\"validation\",\"minification\"],\"settings\":{\"tab_size\":4,\"wrap_width\":120,\"show_line_numbers\":true},\"empty_array\":[],\"null_value\":null,\"boolean_true\":true,\"boolean_false\":false,\"unicode_key\":\"üñîçödé\"}"
+      },
+      "preservation_checks": [
+        "One undo restores input",
+        "Keep key order and literal spelling"
+      ]
+    },
+    {
+      "id": "invalid_json_01",
+      "path": "invalid_json_01.json",
+      "category": "json/invalid",
+      "language": "json",
+      "encoding": "utf-8",
+      "input_bytes": "{\n  \"name\": \"RustPad\",\n  \"version\": \"0.1.0\",\n  \"features\": [\"highlighting\", \"formatting\", \"validation\"],\n  \"settings\": {\n    \"tab_size\": 4,\n    \"wrap_width\": 120,\n  },\n}",
+      "operation": "validate",
+      "expected": {
+        "valid": false,
+        "error": {
+          "line": 8,
+          "column": 3
+        },
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Text, dirty flag and undo history unchanged"
+      ]
+    },
+    {
+      "id": "valid_xml_01",
+      "path": "valid_xml_01.xml",
+      "category": "xml/valid",
+      "language": "xml",
+      "encoding": "utf-8",
+      "input_bytes": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<document>\n  <metadata>\n    <title>RustPad Sample</title>\n    <language>XML</language>\n    <version>0.1.0</version>\n  </metadata>\n  <content>\n    <paragraph>This is <bold>mixed</bold> content with <italic>formatting</italic>.</paragraph>\n    <paragraph>Another paragraph with <link href=\"https://example.com\">a reference</link>.</paragraph>\n  </content>\n  <empty_element/>\n  <self_closing tag=\"example\" />\n</document>",
+      "operation": "minify",
+      "expected": {
+        "output": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><document><metadata><title>RustPad Sample</title><language>XML</language><version>0.1.0</version></metadata><content><paragraph>This is <bold>mixed</bold> content with <italic>formatting</italic>.</paragraph><paragraph>Another paragraph with <link href=\"https://example.com\">a reference</link>.</paragraph></content><empty_element/><self_closing tag=\"example\" /></document>"
+      },
+      "preservation_checks": [
+        "One undo restores input",
+        "Keep mixed paragraph text, inline spaces and tag spelling"
+      ]
+    },
+    {
+      "id": "invalid_xml_01",
+      "path": "invalid_xml_01.xml",
+      "category": "xml/invalid",
+      "language": "xml",
+      "encoding": "utf-8",
+      "input_bytes": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<document>\n  <metadata>\n    <title>Unclosed Example</title>\n  </metadata>\n  <content>\n    <paragraph>This paragraph is never closed\n  </content>\n</document>",
+      "operation": "validate",
+      "expected": {
+        "valid": false,
+        "error": {
+          "line": 8,
+          "column": 3
+        },
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Text, dirty flag and undo history unchanged"
+      ]
+    },
+    {
+      "id": "turkish_01",
+      "path": "turkish_01.txt",
+      "category": "text/turkish",
+      "language": "text",
+      "encoding": "utf-8",
+      "input_bytes": "Türkçe Metin Örneği — RustPad Düzenleyici Testi\n\nİçindekiler:\n- İstanbul ve Ankara şehirleri\n- ılık bir ilkbahar günü\n- Şemsiye, gözlük ve çanta\n- Öğrenci sayısı 1.234.567\n- Üzgünüm, bu bir örnek metindir\n- Çalışma masası üzerinde kitap\n- Ğ harfi sadece Türkçede bulunur\n\nUYARI: Metin içinde geçen tüm Türkçe karakterler korunmalıdır.\nBoyut: 1 KiB'den küçük. Satır sonları: LF.",
+      "operation": "round_trip",
+      "expected": {
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Keep dotted and dotless I and original case",
+        "Preserve final newline presence"
+      ]
+    },
+    {
+      "id": "emoji_01",
+      "path": "emoji_01.txt",
+      "category": "text/emoji",
+      "language": "text",
+      "encoding": "utf-8",
+      "input_bytes": "RustPad Emoji Test Fixture\n\nBasic emoji: 😀😂🤣😊😎🤩😍🥰😜🤪😇🥳😡😱🤯😴🥺😢😭😤😠💀☠️👻🙈🙉🙊💖💝💘💗💓💞🖤🤍🤎💜💙💚💛🧡❤️\n\nSmileys & People: 👋🤚🖐️✋🖖👌🤌🤏🤞🫰🫵🤟🤘🤙🫶🫱🫲🫳🫴👈👉👆👇☝️👍👎✊👊🤛🤜👏🙌🫸🫷🤲🙏\n\nGestures: 🫂✍️💅🤳💃🕺🫃🫄\n\nAnimals: 🐶🐱🐭🐹🐰🦊🐻🐼🐻‍❄️🐨🐯🦁🐮🐷🐸🐵🐔🐧🐦🐤🐣🦆🦅🦉🦇🐺🐗🐴🦄🐝🐛🦋🐌🐞🐜🪰🪱🪲🦟🦗🪳🦂🪰🦠\n\nNature: 🌵🎄🌲🌳🌴🪵🌱🌿☘️🍀🎍🪴🎋🍃🍂🍁🍄🐚🪸🪨🌾💐🌷🌹🥀🌺🌸🌼🌻🌞🌝🌛🌜🌚🌕🌖🌗🌘🌑🌒🌓🌔🌙🌎🌍🌏🪐💫⭐🌟✨⚡☄️💥🔥🌪️🌈☀️🌤️⛅🌥️☁️🌦️🌧️☔💧💦🌊\n\nFood: 🍏🍎🍐🍊🍋🍌🍉🍇🍓🫐🍈🍒🍑🥭🍍🥥🥝🍅🍆🥑🥦🥬🥒🌶️🫑🌽🥕🫒🧄🧅🥔🍠🫚🥐🍞🥖🥨🧀🥚🍳🧈🥞🧇🥓🥩🍗🍖🦴🌭🍔🍟🍕🫓🥪🥙🧆🌮🌯🫔🥗🥘🫕🥫🍝🍜🍲🍛🍣🍱🥟🦪🍤🍙🍚🍘🍥🥠🥮🍢🍡🍧🍨🍦🥧🧁🍰🎂🍮🍭🍬🍫🍿🍩🍪🌰🥜🍯🥛☕🍵🍶🍾🍷🍸🍹🍺🍻🥂🥃🫗🧊\n\nFlags: 🇹🇷🇺🇸🇬🇧🇫🇷🇩🇪🇯🇵🇨🇳🇷🇺🇧🇷🇮🇳🏴‍☠️🏳️‍🌈🏳️‍⚧️🇺🇳\n\nKey sequence test — ZWJ: 👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 🧑‍🧑‍🧒‍🧒\nKey sequence test — skin tones: 👍🏻👍🏼👍🏽👍🏾👍🏿 👋🏻👋🏼👋🏽👋🏾👋🏿\nKey sequence test — flags: 🏴󐁧󐁢󐁥󐁮󐁿 🏴󐁧󐁢󐁳󐁣󐁴󐁿\n\nEdge cases:\n- Regional indicator pair: 🇪🇺\n- Keycap sequence: #️⃣ *️⃣ 0️⃣ 1️⃣ 9️⃣ 🔟\n- Tag sequence: 🏴󐁧󐁢󐁥󐁮󐁿 (England flag via tag sequence)\n- Variation selector-16: ☠️ ❤️ ☝️ ✌️\n- Variation selector-15: ☠︎ ❤︎ ☝︎ ✌︎\n\nThis file must preserve exact byte sequences across all operations.\nLine endings: LF. No BOM.",
+      "operation": "round_trip",
+      "expected": {
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Keep joiners, modifiers and variation selectors",
+        "Preserve final newline presence"
+      ]
+    },
+    {
+      "id": "bom_utf8_01",
+      "path": "bom_utf8_01.json",
+      "category": "encoding/bom",
+      "language": "json",
+      "encoding": "utf-8",
+      "input_bytes": "\ufeff{\n  \"encoding\": \"UTF-8 with BOM\",\n  \"bom_hex\": \"EFBBBF\",\n  \"description\": \"This file starts with a UTF-8 BOM (U+FEFF).\",\n  \"valid\": true\n}",
+      "operation": "round_trip",
+      "expected": {
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Retain exactly one original BOM and original encoding",
+        "Preserve final newline presence"
+      ]
+    },
+    {
+      "id": "bom_utf16le_01",
+      "path": "bom_utf16le_01.json",
+      "category": "encoding/bom",
+      "language": "json",
+      "encoding": "utf-16le",
+      "input_bytes": "\ufeff{\"city\":\"İzmir 😀\"}\r\n",
+      "operation": "round_trip",
+      "expected": {
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Retain exactly one original BOM and original encoding",
+        "Preserve final newline presence"
+      ]
+    },
+    {
+      "id": "lf_01",
+      "path": "lf_01.txt",
+      "category": "endings/lf",
+      "language": "text",
+      "encoding": "utf-8",
+      "input_bytes": "Line 1: RustPad fixture with LF line endings.\nLine 2: Each line ends with 0x0A only.\nLine 3: Preservation check: no CR (0x0D) before LF.\nLine 4: UTF-8 content without BOM.\nLine 5: Trail.",
+      "operation": "round_trip",
+      "expected": {
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Keep each individual line ending in order",
+        "Preserve final newline presence"
+      ]
+    },
+    {
+      "id": "crlf_01",
+      "path": "crlf_01.txt",
+      "category": "endings/crlf",
+      "language": "text",
+      "encoding": "utf-8",
+      "input_bytes": "Line 1: RustPad fixture with CRLF line endings.\r\nLine 2: Each line ends with 0x0D 0x0A.\r\nLine 3: Preservation check: CR+LF must survive reformatting.\r\nLine 4: UTF-8 content without BOM.\r\nLine 5: Trail.",
+      "operation": "round_trip",
+      "expected": {
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Keep each individual line ending in order",
+        "Preserve final newline presence"
+      ]
+    },
+    {
+      "id": "mixed_endings_01",
+      "path": "mixed_endings_01.txt",
+      "category": "endings/mixed",
+      "language": "text",
+      "encoding": "utf-8",
+      "input_bytes": "Line 1: LF ending\nLine 2: LF ending\nLine 3: CRLF ending\r\nLine 4: CRLF ending\r\nLine 5: LF ending\nLine 6: LF ending",
+      "operation": "round_trip",
+      "expected": {
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Keep each individual line ending in order",
+        "Preserve final newline presence"
+      ]
+    },
+    {
+      "id": "unnamed_01",
+      "path": "unnamed_01.txt",
+      "category": "ui/unnamed-tab",
+      "language": "json",
+      "encoding": "utf-8",
+      "input_bytes": "{\"şehir\": \"İzmir\", \"amount\": 1.20e+03, \"escape\": \"\\u0041\"}",
+      "operation": "minify",
+      "expected": {
+        "output": "{\"şehir\":\"İzmir\",\"amount\":1.20e+03,\"escape\":\"\\u0041\"}"
+      },
+      "preservation_checks": [
+        "Keep path unset and tab dirty",
+        "One undo restores input",
+        "Keep exponent and escape spelling"
+      ],
+      "untitled": true
+    },
+    {
+      "id": "invalid_selection_01",
+      "path": "invalid_selection_01.txt",
+      "category": "selection/valid-within-invalid",
+      "language": "json",
+      "encoding": "utf-8",
+      "input_bytes": "Başlık 😀\nThe quick brown {fox jumps over the lazy dog.\n\n{\"name\": \"selected\", \"value\": 42}\n\nSon.",
+      "operation": "pretty_print",
+      "expected": {
+        "output": "Başlık 😀\nThe quick brown {fox jumps over the lazy dog.\n\n{\n  \"name\": \"selected\",\n  \"value\": 42\n}\n\nSon."
+      },
+      "preservation_checks": [
+        "Whole document fails JSON validation at 1,1",
+        "Preserve prefix and suffix byte for byte",
+        "One undo restores input"
+      ],
+      "selection": [
+        61,
+        94
+      ]
+    },
+    {
+      "id": "highlight_json_01",
+      "path": "highlight_json_01.json",
+      "category": "highlighting/json",
+      "language": "json",
+      "encoding": "utf-8",
+      "input_bytes": "{\n  \"comment\": \"This JSON fixture demonstrates syntax highlighting features\",\n  \"string_key\": \"string value with \\\"escaped quotes\\\" and \\\\u0041 unicode\",\n  \"number_types\": {\n    \"integer\": 42,\n    \"negative\": -17,\n    \"float\": 3.14159,\n    \"scientific\": 6.022e23,\n    \"negative_sci\": -1.602e-19\n  },\n  \"special_values\": [true, false, null],\n  \"nested\": {\n    \"level2\": {\n      \"level3\": {\n        \"leaf\": \"deep\"\n      },\n      \"sibling\": true\n    }\n  },\n  \"array_of_objects\": [\n    {\"id\": 1, \"label\": \"first\"},\n    {\"id\": 2, \"label\": \"second\"},\n    {\"id\": 3, \"label\": \"third\"}\n  ],\n  \"empty_structures\": {\n    \"empty_object\": {},\n    \"empty_array\": []\n  },\n  \"special_escapes\": \"\\n\\t\\r\\b\\f\\\\\\/\\\"\"\n}",
+      "operation": "highlight",
+      "expected": {
+        "highlighting": {
+          "\"string_key\"": "key",
+          "6.022e23": "number",
+          "true": "boolean"
+        },
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Inspect styled tokens with highlighting enabled",
+        "Disabling removes syntax styling without editing text"
+      ]
+    },
+    {
+      "id": "highlight_xml_01",
+      "path": "highlight_xml_01.xml",
+      "category": "highlighting/xml",
+      "language": "xml",
+      "encoding": "utf-8",
+      "input_bytes": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- This is a XML comment for highlighting verification -->\n<!DOCTYPE catalog [\n  <!ENTITY publisher \"RustPad Project\">\n  <!ENTITY copyright \"2026\">\n]>\n<catalog xmlns=\"http://example.com/catalog\"\n         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n         xsi:schemaLocation=\"http://example.com/catalog catalog.xsd\">\n  <!-- CDATA section for highlighting -->\n  <book id=\"bk001\">\n    <author>Gambardella, Matthew</author>\n    <title>XML Developer's Guide</title>\n    <genre>Computer</genre>\n    <price>44.95</price>\n    <publish_date>2000-10-01</publish_date>\n    <description>An in-depth look at creating applications\n      with XML. <strong>Mixed content</strong> is preserved\n      with <em>inline elements</em>.</description>\n    <metadata>\n      <pages count=\"384\"/>\n      <language>English</language>\n      <isbn type=\"hardcover\">1-861001-57-6</isbn>\n      &publisher; &copyright;\n    </metadata>\n  </book>\n  <book id=\"bk002\" lang=\"en\">\n    <author>Harold, Elliotte Rusty</author>\n    <title>XML Bible</title>\n    <genre>Computer</genre>\n    <price>39.95</price>\n    <publish_date>2001-04-15</publish_date>\n    <description>Comprehensive coverage of XML\n      standards and <bold>best practices</bold>.\n      <![CDATA[\n        <raw>This content is <not-parsed>as XML</not-parsed></raw>\n      ]]>\n    </description>\n  </book>\n  <!-- Processing instruction example -->\n  <?xml-stylesheet type=\"text/xsl\" href=\"catalog.xsl\"?>\n  <!-- Entity reference: &publisher; &copyright; -->\n  <special_chars>&lt; &gt; &amp; &apos; &quot;</special_chars>\n</catalog>",
+      "operation": "highlight",
+      "expected": {
+        "highlighting": {
+          "<!-- This": "comment",
+          "\"UTF-8\"": "string",
+          "<catalog": "element"
+        },
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Inspect styled tokens with highlighting enabled",
+        "Disabling removes syntax styling without editing text"
+      ]
+    },
+    {
+      "id": "highlight_rust_01",
+      "path": "highlight_rust_01.rs",
+      "category": "highlighting/rust",
+      "language": "rust",
+      "encoding": "utf-8",
+      "input_bytes": "// RustPad highlighting example — Rust source file\n// This fixture demonstrates syntax highlighting for Rust.\n\n/// Documentation comment for a struct\n#[derive(Debug, Clone, PartialEq)]\npub struct Position {\n    pub line: usize,\n    pub column: usize,\n    pub message: String,\n}\n\nimpl Position {\n    /// Create a new diagnostic position.\n    pub fn new(line: usize, column: usize, message: &str) -> Self {\n        Self {\n            line,\n            column,\n            message: message.to_string(),\n        }\n    }\n\n    /// Check if this position is valid (1-based).\n    pub fn is_valid(&self) -> bool {\n        self.line > 0 && self.column > 0\n    }\n}\n\n/// Format JSON with proper indentation.\npub fn pretty_print(input: &str) -> Result<String, Position> {\n    let value: serde_json::Value = serde_json::from_str(input)\n        .map_err(|e| {\n            let line = e.line();\n            let column = e.column();\n            Position::new(line, column, e.to_string())\n        })?;\n    serde_json::to_string_pretty(&value)\n        .map_err(|e| Position::new(0, 0, e.to_string()))\n}\n\n/// Validate JSON input.\npub fn validate(input: &str) -> Result<(), Position> {\n    serde_json::from_str::<serde_json::Value>(input)\n        .map(|_| ())\n        .map_err(|e| {\n            let line = e.line();\n            let column = e.column();\n            Position::new(line, column, e.to_string())\n        })\n}\n\n// Generic function with trait bounds\nfn process<T: AsRef<str>>(items: &[T]) -> Vec<String> {\n    items\n        .iter()\n        .map(|item| item.as_ref().to_uppercase())\n        .collect()\n}\n\n// Lifetimes and references\nfn longest<'a>(x: &'a str, y: &'a str) -> &'a str {\n    if x.len() > y.len() { x } else { y }\n}\n\n// Enum with variants\n#[repr(u8)]\nenum Status {\n    Active = 0,\n    Inactive = 1,\n    Error(String),\n    Unknown,\n}\n\n// Async function\nasync fn read_file(path: &str) -> Result<String, std::io::Error> {\n    std::fs::read_to_string(path)\n}\n\n// Constant and static declarations\nconst MAX_SIZE: usize = 1024 * 1024;\nstatic APP_NAME: &str = \"RustPad\";\n\n// Macro invocation\nmacro_rules! measure {\n    ($expr:expr) => {\n        {\n            let start = std::time::Instant::now();\n            let result = $expr;\n            let elapsed = start.elapsed();\n            println!(\"Elapsed: {:?}\", elapsed);\n            result\n        }\n    };\n}\n\nfn main() {\n    let items = vec![\"hello\", \"world\", \"from\", \"RustPad\"];\n    let processed = process(&items);\n    for item in processed {\n        match item {\n            ref s if s.starts_with(\"H\") => println!(\"Found: {}\", s),\n            _ => println!(\"Other: {}\", item),\n        }\n    }\n\n    // Closure with type annotations\n    let add = |a: i32, b: i32| -> i32 { a + b };\n    let sum = add(40, 2);\n    assert_eq!(sum, 42);\n\n    // Pattern matching\n    let status = Status::Active;\n    match status {\n        Status::Active => println!(\"Active\"),\n        Status::Inactive => println!(\"Inactive\"),\n        Status::Error(msg) => eprintln!(\"Error: {}\", msg),\n        Status::Unknown => println!(\"Unknown\"),\n    }\n}",
+      "operation": "highlight",
+      "expected": {
+        "highlighting": {
+          "// RustPad": "comment",
+          "struct": "keyword",
+          "fn": "keyword"
+        },
+        "output": "same_as_input"
+      },
+      "preservation_checks": [
+        "Inspect styled tokens with highlighting enabled",
+        "Disabling removes syntax styling without editing text"
+      ]
+    },
+    {
+      "id": "invalid_fragment",
+      "path": "invalid_fragment.txt",
+      "category": "selection/invalid",
+      "language": "json",
+      "encoding": "utf-8",
+      "input_bytes": "önce\n  {\"İ😀\": 1,}\nsonra",
+      "operation": "pretty_print",
+      "expected": {
+        "output": "same_as_input",
+        "error": {
+          "line": 2,
+          "column": 12
+        }
+      },
+      "preservation_checks": [
+        "Preserve entire buffer, selection, dirty flag and undo history"
+      ],
+      "selection": [
+        8,
+        22
+      ]
+    },
+    {
+      "id": "unnamed_xml",
+      "path": "unnamed_xml.txt",
+      "category": "ui/unnamed-tab",
+      "language": "xml",
+      "encoding": "utf-8",
+      "input_bytes": "<root><a/><b>Türkçe</b></root>",
+      "operation": "pretty_print",
+      "expected": {
+        "output": "<root>\n  <a/>\n  <b>Türkçe</b>\n</root>"
+      },
+      "preservation_checks": [
+        "Keep tab dirty and path unset",
+        "One undo restores input"
+      ],
+      "untitled": true
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document>
+  <metadata>
+    <title>RustPad Sample</title>
+    <language>XML</language>
+    <version>0.1.0</version>
+  </metadata>
+  <content>
+    <paragraph>This is <bold>mixed</bold> content with <italic>formatting</italic>.</paragraph>
+    <paragraph>Another paragraph with <link href="https://example.com">a reference</link>.</paragraph>
+  </content>
+  <empty_element/>
+  <self_closing tag="example" />
+</document>

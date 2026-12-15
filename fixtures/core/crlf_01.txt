@@ -1,0 +1,5 @@
+Line 1: RustPad fixture with CRLF line endings.
+Line 2: Each line ends with 0x0D 0x0A.
+Line 3: Preservation check: CR+LF must survive reformatting.
+Line 4: UTF-8 content without BOM.
+Line 5: Trail.

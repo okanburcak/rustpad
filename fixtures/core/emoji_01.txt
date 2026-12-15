@@ -1,0 +1,29 @@
+RustPad Emoji Test Fixture
+
+Basic emoji: 😀😂🤣😊😎🤩😍🥰😜🤪😇🥳😡😱🤯😴🥺😢😭😤😠💀☠️👻🙈🙉🙊💖💝💘💗💓💞🖤🤍🤎💜💙💚💛🧡❤️
+
+Smileys & People: 👋🤚🖐️✋🖖👌🤌🤏🤞🫰🫵🤟🤘🤙🫶🫱🫲🫳🫴👈👉👆👇☝️👍👎✊👊🤛🤜👏🙌🫸🫷🤲🙏
+
+Gestures: 🫂✍️💅🤳💃🕺🫃🫄
+
+Animals: 🐶🐱🐭🐹🐰🦊🐻🐼🐻‍❄️🐨🐯🦁🐮🐷🐸🐵🐔🐧🐦🐤🐣🦆🦅🦉🦇🐺🐗🐴🦄🐝🐛🦋🐌🐞🐜🪰🪱🪲🦟🦗🪳🦂🪰🦠
+
+Nature: 🌵🎄🌲🌳🌴🪵🌱🌿☘️🍀🎍🪴🎋🍃🍂🍁🍄🐚🪸🪨🌾💐🌷🌹🥀🌺🌸🌼🌻🌞🌝🌛🌜🌚🌕🌖🌗🌘🌑🌒🌓🌔🌙🌎🌍🌏🪐💫⭐🌟✨⚡☄️💥🔥🌪️🌈☀️🌤️⛅🌥️☁️🌦️🌧️☔💧💦🌊
+
+Food: 🍏🍎🍐🍊🍋🍌🍉🍇🍓🫐🍈🍒🍑🥭🍍🥥🥝🍅🍆🥑🥦🥬🥒🌶️🫑🌽🥕🫒🧄🧅🥔🍠🫚🥐🍞🥖🥨🧀🥚🍳🧈🥞🧇🥓🥩🍗🍖🦴🌭🍔🍟🍕🫓🥪🥙🧆🌮🌯🫔🥗🥘🫕🥫🍝🍜🍲🍛🍣🍱🥟🦪🍤🍙🍚🍘🍥🥠🥮🍢🍡🍧🍨🍦🥧🧁🍰🎂🍮🍭🍬🍫🍿🍩🍪🌰🥜🍯🥛☕🍵🍶🍾🍷🍸🍹🍺🍻🥂🥃🫗🧊
+
+Flags: 🇹🇷🇺🇸🇬🇧🇫🇷🇩🇪🇯🇵🇨🇳🇷🇺🇧🇷🇮🇳🏴‍☠️🏳️‍🌈🏳️‍⚧️🇺🇳
+
+Key sequence test — ZWJ: 👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 🧑‍🧑‍🧒‍🧒
+Key sequence test — skin tones: 👍🏻👍🏼👍🏽👍🏾👍🏿 👋🏻👋🏼👋🏽👋🏾👋🏿
+Key sequence test — flags: 🏴󐁧󐁢󐁥󐁮󐁿 🏴󐁧󐁢󐁳󐁣󐁴󐁿
+
+Edge cases:
+- Regional indicator pair: 🇪🇺
+- Keycap sequence: #️⃣ *️⃣ 0️⃣ 1️⃣ 9️⃣ 🔟
+- Tag sequence: 🏴󐁧󐁢󐁥󐁮󐁿 (England flag via tag sequence)
+- Variation selector-16: ☠️ ❤️ ☝️ ✌️
+- Variation selector-15: ☠︎ ❤︎ ☝︎ ✌︎
+
+This file must preserve exact byte sequences across all operations.
+Line endings: LF. No BOM.

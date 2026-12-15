@@ -1,0 +1,9 @@
+{
+  "name": "RustPad",
+  "version": "0.1.0",
+  "features": ["highlighting", "formatting", "validation"],
+  "settings": {
+    "tab_size": 4,
+    "wrap_width": 120,
+  },
+}

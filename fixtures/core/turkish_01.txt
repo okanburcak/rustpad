@@ -1,0 +1,13 @@
+Türkçe Metin Örneği — RustPad Düzenleyici Testi
+
+İçindekiler:
+- İstanbul ve Ankara şehirleri
+- ılık bir ilkbahar günü
+- Şemsiye, gözlük ve çanta
+- Öğrenci sayısı 1.234.567
+- Üzgünüm, bu bir örnek metindir
+- Çalışma masası üzerinde kitap
+- Ğ harfi sadece Türkçede bulunur
+
+UYARI: Metin içinde geçen tüm Türkçe karakterler korunmalıdır.
+Boyut: 1 KiB'den küçük. Satır sonları: LF.

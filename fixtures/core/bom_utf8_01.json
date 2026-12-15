@@ -1,0 +1,6 @@
+﻿{
+  "encoding": "UTF-8 with BOM",
+  "bom_hex": "EFBBBF",
+  "description": "This file starts with a UTF-8 BOM (U+FEFF).",
+  "valid": true
+}

@@ -1,0 +1,30 @@
+{
+  "comment": "This JSON fixture demonstrates syntax highlighting features",
+  "string_key": "string value with \"escaped quotes\" and \\u0041 unicode",
+  "number_types": {
+    "integer": 42,
+    "negative": -17,
+    "float": 3.14159,
+    "scientific": 6.022e23,
+    "negative_sci": -1.602e-19
+  },
+  "special_values": [true, false, null],
+  "nested": {
+    "level2": {
+      "level3": {
+        "leaf": "deep"
+      },
+      "sibling": true
+    }
+  },
+  "array_of_objects": [
+    {"id": 1, "label": "first"},
+    {"id": 2, "label": "second"},
+    {"id": 3, "label": "third"}
+  ],
+  "empty_structures": {
+    "empty_object": {},
+    "empty_array": []
+  },
+  "special_escapes": "\n\t\r\b\f\\\/\""
+}

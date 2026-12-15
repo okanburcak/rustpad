@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document>
+  <metadata>
+    <title>Unclosed Example</title>
+  </metadata>
+  <content>
+    <paragraph>This paragraph is never closed
+  </content>
+</document>

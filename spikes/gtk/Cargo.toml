@@ -1,0 +1,10 @@
+[package]
+name = "rustpad-gtk-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9" }
+sourceview5 = "0.9"
+regex = "1"
