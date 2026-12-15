@@ -114,6 +114,44 @@ impl StatusSink for RecordingStatus {
     }
 }
 
+/// A plain tab can format a recognized fragment without changing highlighting.
+pub(crate) fn execute_in_tab(engine: &dyn EditorEngine, command: Command, status: &dyn StatusSink) {
+    use rustpad_contracts::Snapshot;
+    use rustpad_tools::format_router::{route, RouteOutcome, RouteRequest};
+
+    if engine.language().is_some() {
+        let _ = execute(engine, command, status);
+        return;
+    }
+
+    let text = engine.text();
+    let version = engine.version();
+    let snapshot = Snapshot {
+        text: &text,
+        version,
+        selection: engine.selection(),
+    };
+    let result = route(&RouteRequest::new(snapshot, command)).and_then(|outcome| {
+        let message = StatusMessage {
+            kind: if matches!(outcome, RouteOutcome::Applied { .. }) {
+                StatusKind::Info
+            } else {
+                StatusKind::Error
+            },
+            text: outcome.status_message(),
+        };
+        if let Some(edit) = outcome.into_edit(engine.version())? {
+            engine.replace(version, &edit)?;
+        }
+        Ok(message)
+    });
+    status.show(result.unwrap_or_else(|error| StatusMessage {
+        kind: StatusKind::Error,
+        text: error.to_string(),
+    }));
+    engine.focus();
+}
+
 /// Run a formatting command with the formatter for the engine's manually
 /// selected language, report the result as a status and refocus the editor.
 pub fn execute(

@@ -123,12 +123,26 @@ impl TabHost {
             .hexpand(true)
             .vexpand(true)
             .build();
-        Rc::new(Self {
+        let host = Rc::new(Self {
             notebook,
             tabs: RefCell::default(),
             untitled: Cell::new(0),
             listener: RefCell::default(),
-        })
+        });
+        let weak = Rc::downgrade(&host);
+        host.notebook.connect_page_reordered(move |_, page, index| {
+            if let Some(host) = weak.upgrade() {
+                let mut tabs = host.tabs.borrow_mut();
+                if let Some(old) = tabs
+                    .iter()
+                    .position(|tab| tab.page.upcast_ref::<gtk::Widget>() == page)
+                {
+                    let moved = tabs.remove(old);
+                    tabs.insert(index as usize, moved);
+                }
+            }
+        });
+        host
     }
 
     pub fn notebook(&self) -> &gtk::Notebook {
@@ -161,6 +175,11 @@ impl TabHost {
 
     pub fn tab(&self, id: DocumentId) -> Option<Rc<Tab>> {
         self.tabs.borrow().iter().find(|t| t.id() == id).cloned()
+    }
+
+    /// Iterate over all tabs.
+    pub fn iter(&self) -> Vec<Rc<Tab>> {
+        self.tabs.borrow().iter().cloned().collect()
     }
 
     pub fn tab_for_page(&self, page: &gtk::Widget) -> Option<Rc<Tab>> {

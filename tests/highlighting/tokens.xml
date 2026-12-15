@@ -1,0 +1,12 @@
+<style-scheme id="rustpad-tokens" name="RustPad token tests" version="1.0">
+  <style name="json:boolean" foreground="#ff0000"/>
+  <style name="json:decimal" foreground="#00ff00"/>
+  <style name="json:keyname" foreground="#0000ff"/>
+  <style name="xml:attribute-value" foreground="#0000ff"/>
+  <style name="xml:comment" foreground="#00ffff"/>
+  <style name="rust:comment" foreground="#00ffff"/>
+  <style name="xml:element-name" foreground="#ff00ff"/>
+  <style name="rust:keyword" foreground="#ffff00"/>
+  <style name="xml:tag" foreground="#ff0080"/>
+  <style name="rust:type" foreground="#0080ff"/>
+</style-scheme>

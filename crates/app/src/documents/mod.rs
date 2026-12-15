@@ -250,7 +250,7 @@ pub fn save_dirty_tab(
     Ok(())
 }
 
-/// Save every tab that has a path. Untitled tabs are silently skipped — the
+/// Save every dirty tab that has a path. Untitled tabs are silently skipped — the
 /// caller must resolve Save As first. Returns the list of indices that were
 /// successfully saved.
 ///
@@ -267,8 +267,7 @@ pub fn save_all_dirty(
         let Some(text) = texts.get(i) else {
             continue;
         };
-        if tab.path().is_none() {
-            // Untitled tab — caller must resolve Save As.
+        if tab.path().is_none() || !tab.is_dirty(text) {
             continue;
         }
         if tab.save(store, text).is_ok() {
@@ -528,13 +527,16 @@ mod tests {
             "tab_b clean after successful save"
         );
 
-        // Now retry with a working store.
+        assert_eq!(fs::read_to_string(&path_b).unwrap(), "b-edited");
+        fs::write(&path_b, b"b-external").unwrap();
+
+        // Retry the failed save without overwriting an external edit to the clean tab.
         let saved = save_all_dirty(&mut tabs, &texts, &store);
-        assert_eq!(saved.len(), 2, "both tabs should save on retry");
+        assert_eq!(saved, vec![0], "only the failed save should be retried");
         assert!(!tabs[0].is_dirty("a-edited"), "tab_a clean after retry");
         assert!(!tabs[1].is_dirty("b-edited"), "tab_b clean after retry");
         assert_eq!(fs::read_to_string(&path_a).unwrap(), "a-edited");
-        assert_eq!(fs::read_to_string(&path_b).unwrap(), "b-edited");
+        assert_eq!(fs::read_to_string(&path_b).unwrap(), "b-external");
     }
 
     #[test]
@@ -678,9 +680,9 @@ mod tests {
         // No unsaved tab disappeared.
         assert_eq!(tabs.len(), 3, "all three tabs still present");
 
-        // Retry with working store — all succeed and become clean.
+        // Retry only the failed save; all three tabs should now be clean.
         let saved2 = save_all_dirty(&mut tabs, &texts, &store);
-        assert_eq!(saved2.len(), 3, "all three saved on retry");
+        assert_eq!(saved2, vec![0], "only the failed save should be retried");
         assert!(!tabs[0].is_dirty(&texts[0]), "tab_a clean after retry save");
         assert!(!tabs[1].is_dirty(&texts[1]), "tab_b clean after retry save");
         assert!(!tabs[2].is_dirty(&texts[2]), "tab_c clean after retry save");

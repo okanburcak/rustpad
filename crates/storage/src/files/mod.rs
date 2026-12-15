@@ -214,7 +214,7 @@ fn sync_dir(dir: &Path) {
 }
 
 /// Atomically replace (or create) `path` with bytes written by `fill`.
-fn replace<W>(path: &Path, bytes: &[u8], fill: W) -> Result<(), StorageError>
+pub fn replace<W>(path: &Path, bytes: &[u8], fill: W) -> Result<(), StorageError>
 where
     W: FnOnce(&mut File, &[u8]) -> io::Result<()>,
 {

@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 rustpad-contracts.workspace = true
-rustpad-document.workspace = true
 rustpad-storage.workspace = true
 rustpad-tools.workspace = true
 rustpad-editor.workspace = true

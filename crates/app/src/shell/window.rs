@@ -18,8 +18,8 @@ use rustpad_storage::files::{FileState, LocalFiles};
 use super::registry::{CommandRegistry, CommandSpec, Handler, MenuSlot};
 use super::tab_host::{Tab, TabHost};
 use crate::ports::{
-    execute, Command, DocumentId, EditorEngine, FileStore, StatusKind, StatusMessage, StatusSink,
-    APP_NAME,
+    execute_in_tab, Command, DocumentId, EditorEngine, FileStore, StatusKind, StatusMessage,
+    StatusSink, APP_NAME,
 };
 
 const SHELL_CSS: &str = include_str!("../../../../resources/shell/shell.css");
@@ -456,8 +456,7 @@ impl Shell {
                 command.descriptor().action,
                 self.handler(move |shell| {
                     if let Some(tab) = shell.current() {
-                        // Status and refocus are handled by `execute`.
-                        let _ = execute(tab.engine(), command, &shell.status);
+                        execute_in_tab(tab.engine(), command, &shell.status);
                     }
                 }),
             ));

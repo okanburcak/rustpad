@@ -65,6 +65,7 @@ struct TabEntry {
     widget: gtk::Box,
     label: gtk::Label,
     dirty_dot: gtk::Label,
+    #[allow(dead_code)] // accessed in tests
     close_btn: gtk::Button,
 }
 

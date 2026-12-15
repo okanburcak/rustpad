@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RustPad
+Comment=A GTK text editor with JSON and XML tools
+Exec=rustpad %F
+Icon=io.github.rustpad.RustPad
+Terminal=false
+Categories=GTK;TextEditor;Development;
+MimeType=text/plain;application/json;text/xml;
+Keywords=editor;text;json;xml;

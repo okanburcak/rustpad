@@ -494,7 +494,6 @@ version = "0.1.0"
 dependencies = [
  "gtk4",
  "rustpad-contracts",
- "rustpad-document",
  "rustpad-editor",
  "rustpad-storage",
  "rustpad-tools",
@@ -515,7 +514,6 @@ version = "0.1.0"
 dependencies = [
  "gtk4",
  "rustpad-contracts",
- "rustpad-document",
  "rustpad-tools",
  "sourceview5",
 ]

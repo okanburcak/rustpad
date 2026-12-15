@@ -184,6 +184,8 @@ pub fn recognize(text: &str) -> Recognition {
         (true, true, _, _) => Recognition::Format(Language::Json),
         (_, _, true, true) => Recognition::Format(Language::Xml),
         (true, _, _, true) | (_, true, true, _) => Recognition::Ambiguous,
+        (true, false, false, _) => Recognition::Format(Language::Json),
+        (false, _, true, false) => Recognition::Format(Language::Xml),
         _ => Recognition::Unrecognized,
     }
 }
@@ -193,7 +195,7 @@ fn json_start(content: &str) -> bool {
     let open = chars.next();
     let next = chars.as_str().trim_start_matches(WS).chars().next();
     match open {
-        Some('{') => matches!(next, Some('"' | '}')),
+        Some('{') => matches!(next, Some('"' | ',' | '}')),
         Some('[') => matches!(
             next,
             Some('{' | '[' | '"' | '-' | '0'..='9' | 't' | 'f' | 'n' | ']')
@@ -684,10 +686,10 @@ mod tests {
             ("\u{feff} [true] \n", Recognition::Format(Json)),
             ("\"just a string\"", Recognition::Format(Json)),
             ("{\"a\": }", Recognition::Format(Json)),
-            ("[1, 2", Recognition::Unrecognized),
+            ("[1, 2", Recognition::Format(Json)),
             ("<?xml version=\"1.0\"?><r/>", Recognition::Format(Xml)),
             ("<!-- c --><r>", Recognition::Format(Xml)),
-            ("<a> 1", Recognition::Unrecognized),
+            ("<a> 1", Recognition::Format(Xml)),
             ("<r><a></r>", Recognition::Format(Xml)),
             ("", Recognition::Ambiguous),
             (" \r\n\t", Recognition::Ambiguous),
@@ -695,6 +697,8 @@ mod tests {
             ("[\"x\"] <b>", Recognition::Ambiguous),
             ("[INFO] ok", Recognition::Unrecognized),
             ("{ not json }", Recognition::Unrecognized),
+            ("{,}", Recognition::Format(Json)),
+            ("{,\n}", Recognition::Format(Json)),
             ("a < b > c", Recognition::Unrecognized),
             ("42 apples", Recognition::Unrecognized),
         ];
