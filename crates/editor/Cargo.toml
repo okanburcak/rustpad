@@ -1,0 +1,11 @@
+[package]
+name = "rustpad-editor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustpad-contracts = { path = "../contracts" }
+rustpad-document = { path = "../document" }
+rustpad-tools = { path = "../tools" }
+gtk.workspace = true
+sourceview5.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "rustpad-storage"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustpad-contracts = { path = "../contracts" }
+rustpad-document = { path = "../document" }

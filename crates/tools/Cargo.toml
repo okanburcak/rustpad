@@ -1,0 +1,9 @@
+[package]
+name = "rustpad-tools"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustpad-contracts = { path = "../contracts" }
+rustpad-format-json = { path = "../format-json" }
+rustpad-format-xml = { path = "../format-xml" }

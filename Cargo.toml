@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+exclude = ["spikes/gtk"]
+
+[workspace.dependencies]
+gtk = { package = "gtk4", version = "0.9" }
+sourceview5 = "0.9"
