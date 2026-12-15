@@ -58,10 +58,9 @@ No open blocker prevents merging the v0.1 interfaces.
   (GtkSourceView ids `json`, `xml`, `rust`), `Diagnostic::shifted`, and
   `doubles::ScriptedFormatter`.
 - `rustpad-tools`: `JsonFormatter`, `XmlFormatter` and `formatter_for(Language)`
-  form the single formatter registration point. JSON minify is an interim
-  validated whitespace stripper (`minify_json`) until
-  `rustpad_format_json::minify::minify` exists. Then switch
-  `JsonFormatter::minify` to it.
+  form the single formatter registration point. `JsonFormatter::minify`
+  (via `minify_json`) delegates to `rustpad_format_json::minify::minify`, and
+  `XmlFormatter::minify` to `rustpad_format_xml::minify::minify`.
 - `rustpad-storage`: `Encoding` (BOM detect/decode/encode), `LineEnding`
   (detected, never converted), `FileFormat`, `LoadedText`, `StorageError` and
   the `FileStore` trait for `files`. Editor text excludes the file BOM, which

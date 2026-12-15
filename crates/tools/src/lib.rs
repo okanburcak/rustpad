@@ -42,31 +42,12 @@ impl Formatter for JsonFormatter {
     }
 }
 
-/// Interim JSON minifier until `rustpad_format_json::minify::minify` lands.
-/// The input is validated first, so every JSON token is delimited by
-/// punctuation and dropping inter-token whitespace cannot merge tokens.
-/// Strings, numbers and literals are copied byte for byte; a BOM is kept.
+/// JSON minification through the format crate's parser-driven minifier
+/// (`rustpad_format_json::minify::minify`). Strings, numbers and literals are
+/// copied byte for byte and a BOM is kept. Invalid input yields a diagnostic
+/// and no output.
 pub fn minify_json(input: &str) -> Result<String, Diagnostic> {
-    rustpad_format_json::validate(input).map_err(from_json)?;
-    let mut output = String::with_capacity(input.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    for ch in input.chars() {
-        if in_string {
-            output.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-        } else if !matches!(ch, ' ' | '\t' | '\n' | '\r') {
-            in_string = ch == '"';
-            output.push(ch);
-        }
-    }
-    Ok(output)
+    rustpad_format_json::minify::minify(input).map_err(from_json)
 }
 
 /// XML adapter. Mixed content is preserved and external entities are never resolved.
@@ -199,5 +180,20 @@ mod tests {
             "\u{feff}[\"a \\\" b\\\\\",-0.10E+2,null]"
         );
         assert_eq!(minify_json("[1 2]").unwrap_err().column, 4);
+    }
+
+    /// The JSON adapter is wired to the T010 minifier and agrees with it on
+    /// output and diagnostics, including multi-element containers.
+    #[test]
+    fn t010_json_adapter_uses_format_crate_minifier() {
+        let input = "{\n  \"a\": [1, 2, {\"b\": null}],\n  \"c\": \"x y\"\n}";
+        let expected = rustpad_format_json::minify::minify(input).unwrap();
+        assert_eq!(expected, "{\"a\":[1,2,{\"b\":null}],\"c\":\"x y\"}");
+        assert_eq!(JsonFormatter.minify(input), Ok(expected));
+        let bad = "[1,\n 2,,]";
+        let direct = rustpad_format_json::minify::minify(bad).unwrap_err();
+        let adapted = JsonFormatter.minify(bad).unwrap_err();
+        assert_eq!((adapted.line, adapted.column), (direct.line, direct.column));
+        assert_eq!((adapted.line, adapted.column), (2, 4));
     }
 }

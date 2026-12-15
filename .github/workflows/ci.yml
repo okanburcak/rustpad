@@ -1,0 +1,69 @@
+# RustPad v0.1 CI — Ubuntu 24.04 with Xvfb for headless GTK tests
+#
+# Run on every push to main and every PR. Fails on:
+#   - Cargo fmt exit code != 0
+#   - cargo clippy (warnings denied across workspace)
+#   - cargo build --release failure
+#   - cargo test --workspace failure (under xvfb-run, one thread)
+#   - GUI self-test and clipboard check failures
+#
+# A deliberate failure fixture is included in scripts/ci/check.sh
+# to verify CI fails when a test breaks.
+
+name: RustPad CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential pkg-config \
+            libgtk-4-dev libgtksourceview-5-dev \
+            xvfb xauth \
+            xdotool wmctrl
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Run CI check script (format, clippy, test, self-test, GUI)
+        run: |
+          xvfb-run -a bash scripts/ci/check.sh
+
+      - name: Verify deliberate failure fixture fails the job
+        run: |
+          # Introduce a deliberate test failure and verify CI would catch it.
+          if bash scripts/ci/check.sh --test-failure-fixture 2>&1; then
+            echo "ERROR: Deliberate failure fixture did NOT fail. CI would miss regressions."
+            exit 1
+          else
+            echo "OK: Deliberate failure fixture correctly fails the job."
+          fi
