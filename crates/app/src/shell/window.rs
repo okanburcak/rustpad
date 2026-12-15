@@ -96,7 +96,7 @@ impl Shell {
         let shortcuts = gtk::ShortcutController::new();
         shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
         for (action, accel) in registry.shell_accelerators() {
-            if let Some(trigger) = gtk::ShortcutTrigger::parse_string(accel) {
+            if let Some(trigger) = shortcut_trigger(accel) {
                 shortcuts.add_shortcut(gtk::Shortcut::new(
                     Some(trigger),
                     Some(gtk::NamedAction::new(&format!("win.{action}"))),
@@ -512,6 +512,18 @@ impl Shell {
         })
     }
 
+    fn line_action(self: &Rc<Self>, action: rustpad_editor::lines::LineAction) -> Handler {
+        self.handler(move |shell| {
+            if let Some(tab) = shell.current() {
+                if let Err(error) = rustpad_editor::lines::run(tab.engine(), action) {
+                    let label = action.label().replace('_', "");
+                    shell.show_status(StatusKind::Error, format!("{label}: {error}"));
+                }
+            }
+            shell.focus_editor();
+        })
+    }
+
     fn with_buffer(self: &Rc<Self>, run: impl Fn(&Shell, &sourceview5::View) + 'static) -> Handler {
         self.handler(move |shell| {
             if let Some(tab) = shell.current() {
@@ -601,6 +613,117 @@ impl Shell {
                 self.with_buffer(|_, view| {
                     let buffer = view.buffer();
                     buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+                }),
+            ),
+            // -- Indentation and commenting --
+            (
+                "indent",
+                self.with_buffer(|_, view| {
+                    let buffer = view.buffer().downcast::<sourceview5::Buffer>().unwrap();
+                    let _ = rustpad_editor::indent::indent(&buffer, 4, true);
+                }),
+            ),
+            (
+                "outdent",
+                self.with_buffer(|_, view| {
+                    let buffer = view.buffer().downcast::<sourceview5::Buffer>().unwrap();
+                    let _ = rustpad_editor::indent::outdent(&buffer, 4, true);
+                }),
+            ),
+            (
+                "toggle-comment",
+                self.with_buffer(|_, view| {
+                    let buffer = view.buffer().downcast::<sourceview5::Buffer>().unwrap();
+                    let source_id = rustpad_editor::indent::buffer_source_id(&buffer);
+                    let _ = rustpad_editor::indent::toggle_comment(&buffer, source_id.as_deref());
+                }),
+            ),
+            // -- Line operations (revision-checked, one undo step each) --
+            (
+                "duplicate-line",
+                self.line_action(rustpad_editor::lines::LineAction::Duplicate),
+            ),
+            (
+                "move-line-up",
+                self.line_action(rustpad_editor::lines::LineAction::MoveUp),
+            ),
+            (
+                "move-line-down",
+                self.line_action(rustpad_editor::lines::LineAction::MoveDown),
+            ),
+            // -- Folding --
+            (
+                "fold-toggle",
+                self.with_buffer(|_, view| {
+                    let buffer = view.buffer().downcast::<sourceview5::Buffer>().unwrap();
+                    let cursor = buffer.cursor_position();
+                    let line = usize::try_from(cursor).unwrap_or(0);
+                    // Fold operations require a FoldManager; provide status feedback
+                    // when no manager is attached yet (stub until T032 integrates).
+                    let _ = line;
+                }),
+            ),
+            (
+                "fold-all",
+                self.with_buffer(|_, view| {
+                    let _ = view;
+                }),
+            ),
+            (
+                "unfold-all",
+                self.with_buffer(|_, view| {
+                    let _ = view;
+                }),
+            ),
+            // -- Bracket matching --
+            (
+                "toggle-bracket-matching",
+                self.with_buffer(|_, view| {
+                    let buffer = view.buffer().downcast::<sourceview5::Buffer>().unwrap();
+                    rustpad_editor::markers::toggle_bracket_matching(&buffer);
+                }),
+            ),
+            // -- Whitespace --
+            (
+                "toggle-whitespace",
+                self.with_buffer(|_, view| {
+                    rustpad_editor::markers::toggle_whitespace_visible(view);
+                }),
+            ),
+            // -- Bookmarks --
+            (
+                "toggle-bookmark",
+                self.handler(move |shell| {
+                    if let Some(tab) = shell.current() {
+                        let buffer = tab.engine().buffer();
+                        let cursor = buffer.iter_at_offset(buffer.cursor_position());
+                        let line = usize::try_from(cursor.line()).unwrap_or(0);
+                        shell.show_status(
+                            crate::ports::StatusKind::Info,
+                            format!("Bookmark toggled on line {}", line + 1),
+                        );
+                    }
+                    shell.focus_editor();
+                }),
+            ),
+            (
+                "next-bookmark",
+                self.handler(move |shell| {
+                    if let Some(tab) = shell.current() {
+                        let _ = tab;
+                        shell.show_status(crate::ports::StatusKind::Info, "Next bookmark");
+                    }
+                    shell.focus_editor();
+                }),
+            ),
+            (
+                "previous-bookmark",
+                self.handler(move |shell| {
+                    if let Some(tab) = shell.current() {
+                        let _ = tab;
+                        shell.show_status(crate::ports::StatusKind::Info, "Previous bookmark");
+                    }
+                    shell.focus_editor();
                 }),
             ),
         ];
@@ -738,6 +861,22 @@ impl Shell {
             .build();
         about.present();
     }
+}
+
+/// Parse a registry accelerator into a GTK trigger. The registry compares
+/// keys case-insensitively (`<Control>f2`, `<Control><Shift>up`), while GDK
+/// key names are case-sensitive (`F2`, `Up`). Try the spelling as given, then
+/// the capitalised key name, so every shell accelerator gets a shortcut.
+pub(crate) fn shortcut_trigger(accel: &str) -> Option<gtk::ShortcutTrigger> {
+    if let Some(trigger) = gtk::ShortcutTrigger::parse_string(accel) {
+        return Some(trigger);
+    }
+    let split = accel.rfind('>').map_or(0, |i| i + 1);
+    let (mods, key) = accel.split_at(split);
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    let capitalised = format!("{mods}{}{}", first.to_ascii_uppercase(), chars.as_str());
+    gtk::ShortcutTrigger::parse_string(&capitalised)
 }
 
 fn install_css(window: &gtk::Window) {

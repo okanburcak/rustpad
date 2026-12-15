@@ -32,6 +32,12 @@ pub trait EditorEngine {
     /// The non-empty selected byte range, if any.
     fn selection(&self) -> Option<Range<usize>>;
     fn select(&self, range: Range<usize>) -> Result<(), CommandError>;
+    /// Byte offset of the insertion caret, when the engine tracks one
+    /// separately from the selection. Line actions use it to find the
+    /// current line when nothing is selected.
+    fn caret(&self) -> Option<usize> {
+        None
+    }
     /// Apply an edit as exactly one undo unit, only if `expected` is current.
     fn replace(&self, expected: Version, edit: &Edit) -> Result<Version, CommandError>;
     /// Undo one unit. Returns false when nothing can be undone.
@@ -212,6 +218,12 @@ impl EditorEngine for SourceEngine {
         let end = self.buffer.iter_at_offset(Self::offset(&text, range.end)?);
         self.buffer.select_range(&start, &end);
         Ok(())
+    }
+
+    fn caret(&self) -> Option<usize> {
+        let text = self.text();
+        let insert = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        Self::byte(&text, &insert)
     }
 
     fn replace(&self, expected: Version, edit: &Edit) -> Result<Version, CommandError> {

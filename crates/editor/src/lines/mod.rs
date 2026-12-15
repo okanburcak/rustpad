@@ -5,11 +5,10 @@
 //! is exposed as a single undo step through the `EditorEngine::replace`
 //! contract, and the caller must manage version checks as usual.
 //!
-//! When there is no non-empty selection the "current line" is determined from
-//! the supplied cursor offset.  Because `EditorEngine::selection` returns
-//! `None` for collapsed cursors, callers should pass the cursor offset
-//! explicitly – the convenience wrappers below default to `0` when no
-//! selection is available, which is a reasonable fall-back for the first line.
+//! When there is no non-empty selection the "current line" is the line of
+//! `EditorEngine::caret` (the live GtkSourceView insert mark). Engines that do
+//! not track a caret separately (the headless double) fall back to offset 0,
+//! the first line.
 
 use std::ops::Range;
 
@@ -71,10 +70,16 @@ fn selected_lines_range(text: &str, selection: &Range<usize>) -> Range<usize> {
     start..end
 }
 
-/// Return the cursor position to use when there is no non-empty selection.
-/// The default is 0 (first line).
+/// Return the cursor position to use when there is no non-empty selection:
+/// the engine's caret when it tracks one, otherwise 0 (first line).
 fn cursor_offset(engine: &dyn EditorEngine) -> usize {
-    engine.selection().map_or(0, |s| s.start)
+    let text_len = engine.text().len();
+    engine
+        .selection()
+        .map(|s| s.start)
+        .or_else(|| engine.caret())
+        .filter(|&offset| offset <= text_len)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -652,6 +657,35 @@ mod tests {
         assert!(engine.undo());
         assert_eq!(engine.text(), "aaa\nbbb\nccc");
         assert!(!engine.undo());
+    }
+
+    /// With no selection, the live engine's caret picks the current line.
+    #[test]
+    fn t034_source_caret_line_actions_use_current_line() {
+        crate::gtk_thread::run(|| {
+            use crate::SourceEngine;
+            let original = "aaa\nbğb\nccc";
+            let engine = SourceEngine::new();
+            engine.load(original);
+            // Collapsed caret inside the second line, after the "ğ".
+            let at = "aaa\nbğ".len();
+            engine.select(at..at).unwrap();
+            assert_eq!(engine.selection(), None);
+            assert_eq!(engine.caret(), Some(at));
+
+            run(&engine, LineAction::MoveUp).unwrap().unwrap();
+            assert_eq!(engine.text(), "bğb\naaa\nccc");
+            assert!(engine.undo());
+            assert_eq!(engine.text(), original);
+            assert!(!engine.undo(), "exactly one undo step");
+
+            engine.select(at..at).unwrap();
+            run(&engine, LineAction::Duplicate).unwrap().unwrap();
+            assert_eq!(engine.text(), "aaa\nbğb\nbğb\nccc");
+            assert!(engine.undo());
+            assert_eq!(engine.text(), original);
+            assert!(!engine.undo());
+        });
     }
 
     #[test]

@@ -191,11 +191,31 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("cut", "Cu_t", Edit, 1, Native("<Control>x"), None),
         spec("copy", "_Copy", Edit, 1, Native("<Control>c"), None),
         spec("paste", "_Paste", Edit, 1, Native("<Control>v"), None),
-        spec("wrap", "_Word Wrap", View, 0, Binding::None, None),
-        spec("zoom-in", "Zoom _In", View, 1, Shell("<Control>plus"), None),
-        spec("zoom-out", "Zoom _Out", View, 1, Shell("<Control>minus"), None),
-        spec("zoom-reset", "_Reset Zoom", View, 1, Shell("<Control>0"), None),
         spec("select-all", "Select _All", Edit, 2, Native("<Control>a"), None),
+        // -- Indentation and commenting --
+        spec("indent", "_Indent", Edit, 3, Shell("<Control>bracketright"), None),
+        spec("outdent", "O_utdent", Edit, 3, Shell("<Control>bracketleft"), None),
+        spec("toggle-comment", "_Toggle Comment", Edit, 3, Shell("<Control>slash"), None),
+        // -- Line operations --
+        spec("duplicate-line", "_Duplicate Line", Edit, 4, Shell("<Control><Shift>d"), None),
+        spec("move-line-up", "Move Line _Up", Edit, 4, Shell("<Control><Shift>up"), None),
+        spec("move-line-down", "Move Line _Down", Edit, 4, Shell("<Control><Shift>down"), None),
+        // -- Folding --
+        spec("fold-toggle", "Toggle _Fold", View, 1, Shell("<Control>period"), None),
+        spec("fold-all", "Fold _All", View, 1, Binding::None, None),
+        spec("unfold-all", "_Unfold All", View, 1, Binding::None, None),
+        // -- View markers --
+        spec("toggle-bracket-matching", "Toggle Bracket _Matching", View, 2, Shell("<Control><Alt>b"), None),
+        spec("toggle-whitespace", "Toggle _Whitespace", View, 2, Shell("<Control><Alt>w"), None),
+        // -- Bookmarks --
+        spec("toggle-bookmark", "Toggle _Bookmark", View, 3, Shell("<Control>f2"), None),
+        spec("next-bookmark", "Next _Bookmark", View, 3, Shell("<Control>f3"), None),
+        spec("previous-bookmark", "Previous _Bookmark", View, 3, Shell("<Control><Shift>f3"), None),
+        // -- Wrap and zoom --
+        spec("wrap", "_Word Wrap", View, 4, Binding::None, None),
+        spec("zoom-in", "Zoom _In", View, 5, Shell("<Control>plus"), None),
+        spec("zoom-out", "Zoom _Out", View, 5, Shell("<Control>minus"), None),
+        spec("zoom-reset", "_Reset Zoom", View, 5, Shell("<Control>0"), None),
     ];
     for command in Command::ALL {
         let d = command.descriptor();

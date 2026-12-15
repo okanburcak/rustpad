@@ -30,6 +30,9 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     // The shell's own `install_default_handlers` already wires file and edit
     // commands (new-tab, open, save, save-as, close-tab, quit, undo, redo,
     // cut, copy, paste, select-all, pretty-print, minify, validate).
+    // Install T034 developer editing actions (indent, outdent, comment,
+    // line ops, folding, markers, bookmarks).
+    crate::wiring::editing::install_editing(shell);
 }
 
 // ---------------------------------------------------------------------------

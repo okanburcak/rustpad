@@ -52,7 +52,99 @@ pub const SHELL_ACTIONS: [ActionDescriptor; 4] = [
     },
 ];
 
-/// Every registered `(action, accelerator)` pair, shell actions first.
+/// Editing action descriptors registered by the shell.
+/// These are the T034 developer editing actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditingActionDescriptor {
+    pub action: &'static str,
+    pub label: &'static str,
+    pub accelerator: &'static str,
+}
+
+pub const EDITING_ACTIONS: [EditingActionDescriptor; 15] = [
+    EditingActionDescriptor {
+        action: "indent",
+        label: "Indent",
+        accelerator: "<Control>bracketright",
+    },
+    EditingActionDescriptor {
+        action: "outdent",
+        label: "Outdent",
+        accelerator: "<Control>bracketleft",
+    },
+    EditingActionDescriptor {
+        action: "toggle-comment",
+        label: "Toggle Comment",
+        accelerator: "<Control>slash",
+    },
+    EditingActionDescriptor {
+        action: "duplicate-line",
+        label: "Duplicate Line",
+        accelerator: "<Control><Shift>d",
+    },
+    EditingActionDescriptor {
+        action: "move-line-up",
+        label: "Move Line Up",
+        accelerator: "<Control><Shift>up",
+    },
+    EditingActionDescriptor {
+        action: "move-line-down",
+        label: "Move Line Down",
+        accelerator: "<Control><Shift>down",
+    },
+    EditingActionDescriptor {
+        action: "fold-toggle",
+        label: "Toggle Fold",
+        accelerator: "<Control>period",
+    },
+    EditingActionDescriptor {
+        action: "fold-all",
+        label: "Fold All",
+        accelerator: "",
+    },
+    EditingActionDescriptor {
+        action: "unfold-all",
+        label: "Unfold All",
+        accelerator: "",
+    },
+    EditingActionDescriptor {
+        action: "toggle-bracket-matching",
+        label: "Toggle Bracket Matching",
+        accelerator: "<Control><Alt>b",
+    },
+    EditingActionDescriptor {
+        action: "toggle-whitespace",
+        label: "Toggle Whitespace",
+        accelerator: "<Control><Alt>w",
+    },
+    EditingActionDescriptor {
+        action: "toggle-bookmark",
+        label: "Toggle Bookmark",
+        accelerator: "<Control>f2",
+    },
+    EditingActionDescriptor {
+        action: "next-bookmark",
+        label: "Next Bookmark",
+        accelerator: "<Control>f3",
+    },
+    EditingActionDescriptor {
+        action: "previous-bookmark",
+        label: "Previous Bookmark",
+        accelerator: "<Control><Shift>f3",
+    },
+    EditingActionDescriptor {
+        action: "smart-newline",
+        label: "Smart Newline",
+        accelerator: "Return",
+    },
+];
+
+/// Editing actions whose key belongs to the native text view (Return must
+/// keep typing newlines, IME commits and undo grouping), so the shell never
+/// registers a shortcut for them.
+pub const NATIVE_EDITING_ACTIONS: [&str; 1] = ["smart-newline"];
+
+/// Every shell-registered `(action, accelerator)` pair, shell actions first.
 pub fn accelerators() -> Vec<(&'static str, &'static str)> {
     SHELL_ACTIONS
         .iter()
@@ -61,6 +153,14 @@ pub fn accelerators() -> Vec<(&'static str, &'static str)> {
             Command::ALL
                 .map(Command::descriptor)
                 .into_iter()
+                .map(|d| (d.action, d.accelerator)),
+        )
+        .chain(
+            EDITING_ACTIONS
+                .iter()
+                .filter(|d| {
+                    !d.accelerator.is_empty() && !NATIVE_EDITING_ACTIONS.contains(&d.action)
+                })
                 .map(|d| (d.action, d.accelerator)),
         )
         .collect()
@@ -272,11 +372,26 @@ mod tests {
             "<Control><Alt>f",
             "<Control><Alt>m",
             "<Control><Alt>v",
+            "<Control>bracketright",
+            "<Control>bracketleft",
+            "<Control>slash",
+            "<Control><Shift>d",
+            "<Control><Shift>up",
+            "<Control><Shift>down",
+            "<Control>period",
+            "<Control><Alt>b",
+            "<Control><Alt>w",
+            "<Control>f2",
+            "<Control>f3",
         ] {
             assert!(all.iter().any(|(_, a)| *a == required), "{required}");
         }
         assert!(!all
             .iter()
             .any(|(_, a)| *a == "<Control>z" || *a == "<Control>a"));
+        // Return stays a native text key; smart newline is not a shortcut.
+        assert!(!all
+            .iter()
+            .any(|(a, k)| *a == "smart-newline" || *k == "Return"));
     }
 }
