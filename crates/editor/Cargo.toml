@@ -1,11 +1,13 @@
 [package]
 name = "rustpad-editor"
-version = "0.1.0"
-edition = "2021"
+description = "EditorEngine interface with the GtkSourceView adapter and a headless double"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
-rustpad-contracts = { path = "../contracts" }
-rustpad-document = { path = "../document" }
-rustpad-tools = { path = "../tools" }
+rustpad-contracts.workspace = true
+rustpad-document.workspace = true
+rustpad-tools.workspace = true
 gtk.workspace = true
 sourceview5.workspace = true

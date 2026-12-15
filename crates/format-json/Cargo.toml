@@ -1,6 +1,8 @@
 [package]
 name = "rustpad-format-json"
-version = "0.1.0"
-edition = "2021"
+description = "JSON pretty printing, minification and validation"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]

@@ -1,9 +1,11 @@
 [package]
 name = "rustpad-tools"
-version = "0.1.0"
-edition = "2021"
+description = "Adapters binding the format crates to contracts::Formatter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
-rustpad-contracts = { path = "../contracts" }
-rustpad-format-json = { path = "../format-json" }
-rustpad-format-xml = { path = "../format-xml" }
+rustpad-contracts.workspace = true
+rustpad-format-json.workspace = true
+rustpad-format-xml.workspace = true

@@ -1,6 +1,8 @@
 [package]
 name = "rustpad-document"
-version = "0.1.0"
-edition = "2021"
+description = "Per-tab identity, revision and undo-state index"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]

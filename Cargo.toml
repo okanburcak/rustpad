@@ -3,7 +3,25 @@ resolver = "2"
 members = ["crates/*"]
 exclude = ["spikes/gtk"]
 
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Dependency graph (acyclic, see docs/engine.md):
+#   contracts, document, format-json, format-xml: no workspace dependencies
+#   contracts, format-json, format-xml <- tools (adapters to contracts::Formatter)
+#   contracts, document <- storage
+#   contracts, document, tools, gtk, sourceview5 <- editor
+#   everything <- app (binary `rustpad`)
 [workspace.dependencies]
 rustpad-contracts = { path = "crates/contracts" }
-gtk = { package = "gtk4", version = "0.9" }
-sourceview5 = "0.9"
+rustpad-document = { path = "crates/document" }
+rustpad-format-json = { path = "crates/format-json" }
+rustpad-format-xml = { path = "crates/format-xml" }
+rustpad-storage = { path = "crates/storage" }
+rustpad-tools = { path = "crates/tools" }
+rustpad-editor = { path = "crates/editor" }
+# Pinned to the versions in Cargo.lock. Only GTK 4.8 / GtkSourceView 5.6 APIs are used.
+gtk = { package = "gtk4", version = "=0.9.7" }
+sourceview5 = "=0.9.1"
