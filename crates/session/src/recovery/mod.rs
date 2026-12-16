@@ -11,6 +11,14 @@ use std::path::Path;
 use rustpad_storage::files::replace;
 use rustpad_storage::StorageError;
 
+pub mod launch;
+
+pub use launch::{
+    apply_choice, check_disk, conflict_copy_path, draft_id_for, export_conflict_copy,
+    import_legacy, join, key_source, offer, restore_tabs, tab_key_of, ChoiceOutcome, DiskState,
+    RecoveredTab, RecoveryCandidate, RecoveryChoice, RecoveryKind, RecoveryOffer, TabContent,
+};
+
 /// Atomically write recovery bytes to `path` through the product storage
 /// layer. The write is all-or-nothing: on failure the previous file is intact
 /// and the error is returned to the caller.
