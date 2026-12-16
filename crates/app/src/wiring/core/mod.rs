@@ -1,11 +1,13 @@
 //! Core wiring: connects the shell, document commands, tab host, language
-//! menu, view preferences and status area. Provides action slots so later
-//! tickets (T020) can install custom handlers without touching the shell.
+//! menu, view preferences, theme controller and status area. Provides action
+//! slots so later tickets (T020) can install custom handlers without touching
+//! the shell.
 //!
 //! Layout:
 //!   `register_language_actions` – one parameterised win.set-language action
 //!   `populate_language_menu`    – View > Language submenu items
 //!   `wire_view_preferences`     – syntax highlighting toggle
+//!   `wire_appearance`           – theme controller, style schemes, menu
 //!   `register_format_action`    – reserved slot for T020 formatters
 //!
 //! Each function takes `&Rc<Shell>` so signal closures can safely capture
@@ -18,6 +20,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use sourceview5::prelude::BufferExt;
 
+use crate::appearance::{ThemeController, ThemeMode};
 use crate::ports::{EditorEngine, Language, StatusKind};
 use crate::shell::Shell;
 
@@ -33,6 +36,10 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     // Install T034 developer editing actions (indent, outdent, comment,
     // line ops, folding, markers, bookmarks).
     crate::wiring::editing::install_editing(shell);
+    // Install the per-tab rectangular/multicaret selection controller.
+    crate::wiring::selection::install_selection(shell);
+    // Install theme controller and apply to all tabs.
+    wire_appearance(shell);
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +200,165 @@ fn wire_view_preferences(shell: &Rc<Shell>) {
             Some(trigger),
             Some(gtk::NamedAction::new("win.syntax-highlighting")),
         ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Theme appearance – controller, style schemes, menu
+// ---------------------------------------------------------------------------
+
+/// Install the ThemeController, apply it to all existing tabs, and add
+/// Light/Dark/Follow System choices to the View menu.
+fn wire_appearance(shell: &Rc<Shell>) {
+    if shell.theme_controller().is_some() {
+        return;
+    }
+    let ctrl = ThemeController::new(&gtk::prelude::WidgetExt::display(shell.window()));
+    let weak = Rc::downgrade(shell);
+    ctrl.set_listener(Rc::new(move |_effective| {
+        let Some(shell) = weak.upgrade() else {
+            return;
+        };
+        apply_theme_to_tabs(&shell);
+    }));
+    shell.set_theme_controller(ctrl.clone());
+
+    // Apply style scheme and CSS to every existing tab.
+    apply_theme_to_tabs(shell);
+
+    // Also apply to new tabs as they are created.
+    let weak = Rc::downgrade(shell);
+    shell
+        .tabs()
+        .notebook()
+        .connect_page_added(move |_, page, _| {
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if let Some(tab) = shell.tabs().tab_for_page(page) {
+                if let Some(ctrl) = shell.theme_controller() {
+                    let scheme = style_scheme_for(ctrl.effective());
+                    if let Some(scheme) = &scheme {
+                        tab.engine().buffer().set_style_scheme(Some(scheme));
+                    }
+                }
+            }
+        });
+
+    // Register theme-switch actions and add a submenu to the View menu.
+    register_theme_actions(shell);
+    add_theme_menu(shell);
+}
+
+/// Apply the current theme's style scheme to all open buffers.
+fn apply_theme_to_tabs(shell: &Shell) {
+    let ctrl = shell.theme_controller();
+    let Some(ctrl) = ctrl else {
+        return;
+    };
+    let scheme = style_scheme_for(ctrl.effective());
+    for tab in shell.tabs().tabs() {
+        if let Some(scheme) = &scheme {
+            tab.engine().buffer().set_style_scheme(Some(scheme));
+        }
+    }
+}
+
+/// Choose a GtkSourceView style scheme matching the effective theme.
+fn style_scheme_for(mode: ThemeMode) -> Option<sourceview5::StyleScheme> {
+    crate::appearance::style_scheme_for_mode(mode)
+}
+
+/// Register win.theme-light, win.theme-dark, win.theme-follow-system actions.
+fn register_theme_actions(shell: &Rc<Shell>) {
+    let actions = shell.actions();
+    for mode in ThemeMode::ALL {
+        let action_name = theme_action_name(mode);
+        if actions.lookup_action(action_name).is_some() {
+            continue;
+        }
+        let action = gio::SimpleAction::new(action_name, None);
+        let weak = Rc::downgrade(shell);
+        action.connect_activate(move |_, _| {
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if let Some(ctrl) = shell.theme_controller() {
+                ctrl.set_mode(mode);
+                shell.show_status(StatusKind::Info, format!("Theme: {}", mode.label()));
+            }
+        });
+        actions.add_action(&action);
+    }
+    let action = gio::SimpleAction::new("theme-preview", None);
+    let weak = Rc::downgrade(shell);
+    action.connect_activate(move |_, _| {
+        if let Some(shell) = weak.upgrade() {
+            show_theme_preview(&shell);
+        }
+    });
+    actions.add_action(&action);
+}
+
+fn show_theme_preview(shell: &Shell) {
+    let Some(controller) = shell.theme_controller() else {
+        return;
+    };
+    let dialog = gtk::Dialog::builder()
+        .title("Theme Preview")
+        .transient_for(shell.window())
+        .modal(true)
+        .destroy_with_parent(true)
+        .build();
+    dialog.add_button("_Close", gtk::ResponseType::Close);
+    dialog.connect_response(|dialog, _| dialog.close());
+    let previews = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    previews.set_margin_top(12);
+    previews.set_margin_bottom(12);
+    previews.set_margin_start(12);
+    previews.set_margin_end(12);
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        previews.append(controller.preview(mode).widget());
+    }
+    dialog.content_area().append(&previews);
+    dialog.present();
+}
+
+fn theme_action_name(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Light => "theme-light",
+        ThemeMode::Dark => "theme-dark",
+        ThemeMode::FollowSystem => "theme-follow-system",
+    }
+}
+
+/// Add a Theme submenu to the View menu.
+fn add_theme_menu(shell: &Shell) {
+    let menu_model = shell.menu_model();
+    for i in 0..menu_model.n_items() {
+        let label_attr = menu_model.item_attribute_value(i, "label", None);
+        let is_view = label_attr
+            .and_then(|v| v.str().map(|s| s.to_string()))
+            .is_some_and(|lbl| lbl == "_View" || lbl == "View");
+        if !is_view {
+            continue;
+        }
+        if let Some(view_menu) = menu_model
+            .item_link(i, "submenu")
+            .and_then(|l| l.downcast::<gio::Menu>().ok())
+        {
+            let theme_menu = gio::Menu::new();
+            for mode in ThemeMode::ALL {
+                let label = mode.label();
+                let action = format!("win.{}", theme_action_name(mode));
+                theme_menu.append(Some(label), Some(&action));
+            }
+            theme_menu.append(Some("_Preview Themes…"), Some("win.theme-preview"));
+            let section = gio::Menu::new();
+            section.append_submenu(Some("_Theme"), &theme_menu);
+            view_menu.append_section(None, &section);
+        }
+        break;
     }
 }
 

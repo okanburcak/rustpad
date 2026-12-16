@@ -163,8 +163,11 @@ pub fn map_rectangle(
         };
         let line = &text[line_start..line_end];
 
-        // Strip trailing newline for column calculations
-        let content = line.strip_suffix('\n').unwrap_or(line);
+        // Strip trailing line ending (LF or CRLF) for column calculations.
+        let content = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
         let content_len = content.len();
 
         // Compute visual column positions for the character boundaries
@@ -217,9 +220,12 @@ pub fn rectangle_to_clipboard(text: &str, rect: &RectangleSelection) -> Vec<Stri
             let line_start = text[..row.byte_range.start]
                 .rfind('\n')
                 .map_or(0, |i| i + 1);
-            let line_end = text[row.byte_range.end..]
+            let mut line_end = text[row.byte_range.end..]
                 .find('\n')
                 .map_or(text.len(), |i| row.byte_range.end + i);
+            if line_end > line_start && text.as_bytes()[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
             let expanded = expand_tabs(&text[line_start..line_end]);
             let mut cells: String = expanded
                 .chars()
@@ -724,6 +730,19 @@ mod tests {
         assert!(engine.undo());
         assert_eq!(engine.text(), before);
         assert!(!engine.undo());
+    }
+
+    #[test]
+    fn t036_rectangle_crlf_excludes_carriage_returns() {
+        let text = "abc\r\ndef\r\n";
+        let starts = line_starts(text);
+        let rect = map_rectangle(text, &starts, 0, 1, 0, 3);
+        assert_eq!(rect.rows[0].byte_range, 0..3);
+        assert_eq!(&text[rect.rows[0].byte_range.clone()], "abc");
+        assert_eq!(rect.rows[1].byte_range, 5..8);
+        assert_eq!(&text[rect.rows[1].byte_range.clone()], "def");
+        let clipboard = rectangle_to_clipboard(text, &rect);
+        assert_eq!(clipboard, vec!["abc", "def"]);
     }
 
     // -------- Wide glyphs (multi-byte Unicode) --------

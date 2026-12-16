@@ -146,6 +146,8 @@ impl SourceEngine {
         let view = sourceview5::View::with_buffer(&buffer);
         view.set_monospace(true);
         view.set_show_line_numbers(true);
+        // Match the shared column geometry used for rectangular selections.
+        view.set_tab_width(columns::TAB_WIDTH as u32);
         // T029: bracket matching and whitespace markers start off (visual
         // only; never touches text, dirty state or undo history).
         markers::install_defaults(&buffer, &view);

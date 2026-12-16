@@ -18,6 +18,7 @@ use std::rc::Rc;
 use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
+use sourceview5::prelude::{BufferExt, ViewExt};
 
 /// The three theme modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +219,99 @@ impl ThemeController {
             }
         }
     }
+
+    /// Build a real visible GtkSourceView preview for `mode` in its own buffer.
+    /// Previewing never edits any open document and never changes the applied
+    /// theme preference; the caller applies a choice with [`set_mode`].
+    pub fn preview(&self, mode: ThemeMode) -> ThemePreview {
+        let resolved = resolve_scheme(&self.display, mode);
+        let scheme = style_scheme_for_mode(resolved);
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_highlight_syntax(true);
+        buffer.set_text(PREVIEW_SAMPLE);
+        if let Some(language) = sourceview5::LanguageManager::default().language("rust") {
+            buffer.set_language(Some(&language));
+        }
+        if let Some(scheme) = &scheme {
+            buffer.set_style_scheme(Some(scheme));
+        }
+        let view = sourceview5::View::with_buffer(&buffer);
+        view.set_monospace(true);
+        view.set_editable(false);
+        view.set_cursor_visible(false);
+        view.set_show_line_numbers(false);
+        view.set_size_request(240, 96);
+        view.set_visible(true);
+
+        let label = gtk::Label::new(Some(&format!("{} preview", resolved.label())));
+        label.set_xalign(0.0);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        root.add_css_class("rustpad-theme-preview");
+        match resolved {
+            ThemeMode::Light => root.add_css_class("light"),
+            ThemeMode::Dark => root.add_css_class("dark"),
+            ThemeMode::FollowSystem => unreachable!("preview resolves FollowSystem"),
+        }
+        root.append(&label);
+        root.append(&view);
+        root.set_visible(true);
+
+        ThemePreview {
+            root,
+            view,
+            buffer,
+            mode: resolved,
+        }
+    }
+}
+
+/// Sample source shown inside a [`ThemePreview`].
+const PREVIEW_SAMPLE: &str = "fn main() {\n    let answer = 42;\n    println!(\"RustPad\");\n}\n";
+
+/// A self-contained GtkSourceView preview widget and buffer for one theme.
+pub struct ThemePreview {
+    root: gtk::Box,
+    view: sourceview5::View,
+    buffer: sourceview5::Buffer,
+    mode: ThemeMode,
+}
+
+impl ThemePreview {
+    /// The visible widget to place in a preferences dialog or card.
+    pub fn widget(&self) -> &gtk::Box {
+        &self.root
+    }
+
+    /// The real source view rendering the preview text.
+    pub fn view(&self) -> &sourceview5::View {
+        &self.view
+    }
+
+    /// The independent preview buffer carrying the preview style scheme.
+    pub fn buffer(&self) -> &sourceview5::Buffer {
+        &self.buffer
+    }
+
+    /// The concrete (resolved) theme mode shown by this preview.
+    pub fn mode(&self) -> ThemeMode {
+        self.mode
+    }
+
+    /// The GtkSourceView style scheme actually applied to the preview buffer.
+    pub fn style_scheme(&self) -> Option<sourceview5::StyleScheme> {
+        self.buffer.style_scheme()
+    }
+}
+
+/// Choose a GtkSourceView style scheme matching a concrete Light/Dark mode.
+pub fn style_scheme_for_mode(mode: ThemeMode) -> Option<sourceview5::StyleScheme> {
+    let manager = sourceview5::StyleSchemeManager::default();
+    let ids: &[&str] = match mode {
+        ThemeMode::Light => &["solarized-light", "classic", "tango"],
+        ThemeMode::Dark => &["solarized-dark", "oblivion", "cobalt", "kate"],
+        ThemeMode::FollowSystem => unreachable!(),
+    };
+    ids.iter().filter_map(|id| manager.scheme(id)).next()
 }
 
 /// Resolve [`ThemeMode::FollowSystem`] to a concrete Light or Dark based on
@@ -708,5 +802,60 @@ mod tests {
         assert!(DARK_CSS.contains("diagnostic-error"));
         assert!(LIGHT_CSS.contains("search-match"));
         assert!(DARK_CSS.contains("search-match"));
+    }
+
+    #[test]
+    fn t036_theme_preview_is_a_real_sourceview_without_switching_mode() {
+        gtk_thread::run(|| {
+            let window = gtk::Window::new();
+            let ctrl = ThemeController::new(&WidgetExt::display(&window));
+            ctrl.set_mode(ThemeMode::Light);
+            let mode_before = ctrl.mode();
+            let effective_before = ctrl.effective();
+
+            let dark = ctrl.preview(ThemeMode::Dark);
+            let light = ctrl.preview(ThemeMode::Light);
+
+            // Previewing never applies the preference.
+            assert_eq!(ctrl.mode(), mode_before);
+            assert_eq!(ctrl.effective(), effective_before);
+            assert_eq!(dark.mode(), ThemeMode::Dark);
+            assert_eq!(light.mode(), ThemeMode::Light);
+
+            // Real widgets and real per-preview buffers with distinct schemes.
+            assert!(dark.widget().is_visible());
+            assert!(dark.view().is_visible());
+            assert!(
+                dark.widget().has_css_class("dark"),
+                "dark preview card carries the dark CSS class"
+            );
+            assert!(light.widget().has_css_class("light"));
+            assert!(!dark.widget().has_css_class("light"));
+            assert!(!light.widget().has_css_class("dark"));
+            let dark_scheme = dark
+                .style_scheme()
+                .expect("dark preview has a GtkSourceView style scheme");
+            let light_scheme = light
+                .style_scheme()
+                .expect("light preview has a GtkSourceView style scheme");
+            assert_ne!(dark_scheme.id(), light_scheme.id());
+            let dark_buffer = dark.buffer();
+            let text = dark_buffer
+                .text(&dark_buffer.start_iter(), &dark_buffer.end_iter(), true)
+                .to_string();
+            assert!(text.contains("fn main"));
+            assert!(!dark.view().is_editable());
+            assert_ne!(dark.buffer().as_ptr(), light.buffer().as_ptr());
+
+            // Presenting the preview maps the GtkSourceView in a real window.
+            let holder = gtk::Window::new();
+            holder.set_child(Some(dark.widget()));
+            holder.present();
+            pump();
+            assert!(dark.view().is_mapped(), "preview view is mapped on screen");
+
+            holder.destroy();
+            window.destroy();
+        });
     }
 }

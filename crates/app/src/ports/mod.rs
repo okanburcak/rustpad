@@ -229,10 +229,10 @@ pub(crate) fn execute_in_tab(engine: &dyn EditorEngine, command: Command, status
         selection: engine.selection(),
     };
     // Route named and untitled tabs through the same range and newline handling.
-    let mut request = RouteRequest::new(snapshot, command);
-    if let Some(language) = engine.language() {
-        request = request.with_override(language);
-    }
+    // The tab language is only a fallback hint: recognition of the selected or
+    // whole-document text must win, and a language without tools (Rust, plain
+    // text) must not reject recognized JSON/XML text.
+    let request = RouteRequest::new(snapshot, command).with_hint(engine.language());
     let result = route(&request).and_then(|outcome| {
         let message = if let RouteOutcome::Applied { route, .. } = &outcome {
             let language = route.language;
@@ -355,6 +355,35 @@ mod tests {
         // Five commands: one status and one refocus each, even on failure.
         assert_eq!(status.messages().len(), 5);
         assert_eq!(engine.focus_requests(), 5);
+    }
+
+    #[test]
+    fn t036_execute_in_tab_treats_language_as_hint_for_selection() {
+        let engine = MemoryEngine::new();
+        let status = RecordingStatus::default();
+        let original = "prefix {\"a\":1} suffix";
+        engine.load(original);
+        assert!(engine.set_language(Some(Language::Rust)));
+        let start = original.find('{').unwrap();
+        let end = original.find('}').unwrap() + 1;
+        engine.select(start..end).unwrap();
+
+        execute_in_tab(&engine, Command::PrettyPrint, &status);
+        assert_eq!(engine.text(), "prefix {\n  \"a\": 1\n} suffix");
+        let message = status.last().unwrap();
+        assert_eq!(message.kind, StatusKind::Info);
+        assert!(message.text.contains("JSON"), "{message:?}");
+        assert!(engine.undo());
+        assert_eq!(engine.text(), original);
+
+        // A tool-less tab language is ignored as a hint for unrecognized text,
+        // yielding an unsupported error instead of a format override rejection.
+        engine.load("not json or xml");
+        assert!(engine.set_language(Some(Language::Rust)));
+        let before = engine.version();
+        execute_in_tab(&engine, Command::Validate, &status);
+        assert_eq!(engine.version(), before);
+        assert_eq!(status.last().unwrap().kind, StatusKind::Error);
     }
 
     #[test]

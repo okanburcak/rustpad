@@ -1,0 +1,129 @@
+{
+  "version": "0.2.0",
+  "description": "Search interface fixtures for RustPad v0.2 — designed for the upcoming T037 search-and-replace ticket. Each case describes a buffer state, a search query, the expected match ranges (zero-based half-open UTF-8 byte ranges), and the expected caret after each find-next action. Fixtures use simple English and Turkish text with multi-byte characters and overlapping patterns.",
+  "fixtures": [
+    {
+      "id": "search_basic_ascii",
+      "text": "The quick brown fox jumps over the lazy dog. The fox is quick.",
+      "query": "fox",
+      "case_sensitive": true,
+      "expected_matches": [
+        [16, 19],
+        [49, 52]
+      ],
+      "find_next_from_byte": 0,
+      "expected_caret": 16,
+      "replace": "cat",
+      "expected_replace": "The quick brown cat jumps over the lazy dog. The fox is quick.",
+      "undo_restores": true
+    },
+    {
+      "id": "search_turkish_case_insensitive",
+      "text": "Şemsiye ve şeker. Şimdi şık.",
+      "query": "ş",
+      "case_sensitive": false,
+      "expected_matches": [
+        [0, 2],
+        [12, 14],
+        [20, 22],
+        [27, 29]
+      ],
+      "find_next_from_byte": 0,
+      "expected_caret": 0,
+      "notes": "Matches both uppercase Ş and lowercase ş on UTF-8 scalar boundaries."
+    },
+    {
+      "id": "search_multibyte_emoji",
+      "text": "a😀b😀c😀d",
+      "query": "😀",
+      "case_sensitive": true,
+      "expected_matches": [
+        [1, 5],
+        [6, 10],
+        [11, 15]
+      ],
+      "find_next_from_byte": 0,
+      "expected_caret": 1
+    },
+    {
+      "id": "search_overlapping_patterns",
+      "text": "aaa",
+      "query": "aa",
+      "case_sensitive": true,
+      "expected_matches": [
+        [0, 2],
+        [1, 3]
+      ],
+      "find_next_from_byte": 0,
+      "expected_caret": 0
+    },
+    {
+      "id": "search_not_found",
+      "text": "Hello World",
+      "query": "xyz",
+      "case_sensitive": true,
+      "expected_matches": [],
+      "find_next_from_byte": 0,
+      "expected_caret": 0
+    },
+    {
+      "id": "search_empty_query",
+      "text": "Any text here",
+      "query": "",
+      "case_sensitive": true,
+      "expected_matches": [],
+      "notes": "Empty query should produce no matches and not crash."
+    },
+    {
+      "id": "search_multiline",
+      "text": "first line\nsecond line\nthird line",
+      "query": "line",
+      "case_sensitive": true,
+      "expected_matches": [
+        [6, 10],
+        [17, 21],
+        [28, 32]
+      ],
+      "find_next_from_byte": 10,
+      "expected_caret": 17
+    },
+    {
+      "id": "replace_selection",
+      "text": "select this. then select that.",
+      "query": "select",
+      "case_sensitive": true,
+      "expected_matches": [
+        [0, 6],
+        [18, 24]
+      ],
+      "replace_selection": {
+        "range": [18, 24],
+        "replacement": "choose",
+        "expected": "select this. then choose that."
+      }
+    },
+    {
+      "id": "replace_all",
+      "text": "a a a a a",
+      "query": "a",
+      "replace_all": "b",
+      "expected_replace": "b b b b b",
+      "undo_restores": true
+    },
+    {
+      "id": "replace_all_turkish",
+      "text": "Şemsiye ve şeker. şimdi şık.",
+      "query": "ş",
+      "case_sensitive": true,
+      "replace_all": "s",
+      "expected_replace": "Şemsiye ve seker. simdi sık.",
+      "undo_restores": true
+    },
+    {
+      "id": "headless_limitation",
+      "notes": "The headless MemoryEngine cannot display GtkSourceView search highlights or drive the live find-bar widgets. Xvfb tests exercise live widgets, buffers, actions, and style schemes but do not provide a physical desktop session or native input-method (IME) preedit/commit coverage. These fixtures only describe byte ranges; the actual search UI (find bar, incremental search, replace panel) belongs to T037.",
+      "query": "placeholder",
+      "expected_matches": []
+    }
+  ]
+}

@@ -165,7 +165,6 @@ textview text .diagnostic-warning {
 /* Info / hint underline */
 textview text .diagnostic-info {
   text-decoration-line: underline;
-  text-decoration-style: dotted;
   text-decoration-color: #a6e3a1;
 }
 
@@ -186,6 +185,50 @@ textview text .diagnostic-info {
 
 .rustpad-theme-preview.dark .preview-comment {
   color: #6c7086;
+}
+
+.rustpad-theme-preview.dark label {
+  color: #cdd6f4;
+}
+
+.rustpad-theme-preview.dark textview text {
+  background-color: #1e1e2e;
+  color: #cdd6f4;
+}
+
+/* Preview cards for the other concrete theme are styled even while this theme
+ * is the active provider, so a Light preview opened in Dark mode (and vice
+ * versa) shows the previewed palette rather than the current application one. */
+.rustpad-theme-preview.light {
+  border: 1px solid #d2d2d7;
+  background-color: #ffffff;
+  color: #1a1a2e;
+}
+
+.rustpad-theme-preview.light .preview-syntax {
+  color: #9b2393;
+}
+
+.rustpad-theme-preview.light .preview-string {
+  color: #c41a16;
+}
+
+.rustpad-theme-preview.light .preview-comment {
+  color: #6c7986;
+}
+
+.rustpad-theme-preview.light label {
+  color: #1a1a2e;
+}
+
+.rustpad-theme-preview.light textview text {
+  background-color: #ffffff;
+  color: #1a1a2e;
+}
+
+/* ── Fold controls in the gutter ────────────────────────────── */
+.rustpad-fold-marker {
+  color: #585b70;
 }
 
 /* ── Status bar ─────────────────────────────────────────────── */

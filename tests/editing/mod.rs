@@ -270,15 +270,20 @@ fn t035_view_only_actions_leave_content_untouched() {
 fn t035_theme_switch_is_view_only() {
     gtk_thread::run(|| {
         let json_text = fixture_text("valid_json_01.json");
-        let docs = TwoDocs::new_with_languages(
-            &json_text,
-            Some(Language::Json),
-            "<root><child/></root>",
-            Some(Language::Xml),
-        );
+        let active = themed_engine();
+        active.set_language(Some(Language::Json));
+        active.load(&json_text);
+        let inactive = SourceEngine::new();
+        inactive.set_language(Some(Language::Xml));
+        inactive.load("<root><child/></root>");
+        let docs = TwoDocs { active, inactive };
 
         let text_a_before = docs.active.text();
         let text_b_before = docs.inactive.text();
+        assert!(
+            docs.active.buffer().style_scheme().is_some(),
+            "token test scheme installed before theme switch"
+        );
 
         // Switch the style scheme on the active engine.
         let manager = sourceview5::StyleSchemeManager::new();

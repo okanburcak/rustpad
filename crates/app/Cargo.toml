@@ -15,6 +15,10 @@ rustpad-editor.workspace = true
 gtk = { workspace = true, features = ["v4_6"] }
 sourceview5.workspace = true
 
+[lib]
+name = "rustpad_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rustpad"
 path = "src/main.rs"

@@ -19,9 +19,10 @@
 //! [`FoldManager::sync`] (or any operation that implies it) after a buffer
 //! change.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk::glib;
 use sourceview5::prelude::*;
@@ -208,6 +209,10 @@ pub struct FoldManager {
     /// programmatic edits); cleared by [`sync`](FoldManager::sync).
     dirty: Rc<Cell<bool>>,
     changed_handler: Option<glib::SignalHandlerId>,
+    /// Visually hides the body of every folded region. A text tag never
+    /// changes the buffer text, the dirty flag or the undo history, so saving
+    /// a document with folded regions writes the complete source unchanged.
+    hidden_tag: gtk::TextTag,
 }
 
 impl FoldManager {
@@ -217,6 +222,9 @@ impl FoldManager {
         let dirty = Rc::new(Cell::new(true));
         let flag = dirty.clone();
         let changed_handler = buffer.connect_changed(move |_| flag.set(true));
+        let hidden_tag = gtk::TextTag::new(None);
+        hidden_tag.set_invisible(true);
+        buffer.tag_table().add(&hidden_tag);
         Self {
             regions: Vec::new(),
             next_tag: 1,
@@ -224,6 +232,7 @@ impl FoldManager {
             enabled: true,
             dirty,
             changed_handler: Some(changed_handler),
+            hidden_tag,
         }
     }
 
@@ -241,6 +250,7 @@ impl FoldManager {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
+            self.clear_visibility();
             self.remove_all_marks();
             self.regions.clear();
             self.dirty.set(true);
@@ -302,6 +312,7 @@ impl FoldManager {
             self.regions.push(region);
         }
         self.dirty.set(false);
+        self.apply_visibility();
 
         // If any region was folded and the start line is gone, that is fine:
         // the content is now visible.
@@ -314,6 +325,100 @@ impl FoldManager {
             self.buffer.delete_mark_by_name(&region.start_mark_name);
             self.buffer.delete_mark_by_name(&region.end_mark_name);
         }
+    }
+
+    /// Re-apply the visual fold layer. The header line stays visible; the
+    /// lines from the next line up to the end mark are hidden with a text tag.
+    /// Nothing is written into the buffer.
+    pub fn apply_visibility(&self) {
+        self.clear_visibility();
+        for region in &self.regions {
+            let Some((start, end)) = self.hidden_iters(region) else {
+                continue;
+            };
+            if start.offset() < end.offset() {
+                self.buffer.apply_tag(&self.hidden_tag, &start, &end);
+            }
+        }
+    }
+
+    /// Remove the visual fold layer (all text visible again).
+    fn clear_visibility(&self) {
+        let start = self.buffer.start_iter();
+        let end = self.buffer.end_iter();
+        self.buffer.remove_tag(&self.hidden_tag, &start, &end);
+    }
+
+    fn hidden_iters(&self, region: &FoldRegion) -> Option<(gtk::TextIter, gtk::TextIter)> {
+        if !region.folded || !region.refresh(&self.buffer) || region.is_collapsed(&self.buffer) {
+            return None;
+        }
+        if region.start_line.get() >= region.end_line.get() {
+            return None;
+        }
+        let start = self.buffer.iter_at_line(region.start_line.get() as i32)?;
+        let end_mark = self.buffer.mark(&region.end_mark_name)?;
+        let end = self.buffer.iter_at_mark(&end_mark);
+        (start.offset() < end.offset()).then_some((start, end))
+    }
+
+    /// Byte ranges currently hidden by folds, sorted and merged.
+    pub fn hidden_ranges(&self) -> Vec<Range<usize>> {
+        let text = self
+            .buffer
+            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
+        let mut ranges: Vec<Range<usize>> = self
+            .regions
+            .iter()
+            .filter_map(|region| {
+                let (start, end) = self.hidden_iters(region)?;
+                let start = char_to_byte(&text, start.offset() as usize);
+                let end = char_to_byte(&text, end.offset() as usize);
+                (start < end).then_some(start..end)
+            })
+            .collect();
+        ranges.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            if let Some(last) = merged.last_mut() {
+                if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        merged
+    }
+
+    /// The text hidden by the current folds (for status / tests).
+    pub fn hidden_text(&self) -> String {
+        let text = self
+            .buffer
+            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
+        self.hidden_ranges()
+            .into_iter()
+            .filter_map(|range| text.get(range))
+            .collect()
+    }
+
+    /// The text that is visible on screen with the current folds.
+    pub fn visible_text(&self) -> String {
+        let text = self
+            .buffer
+            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
+        let mut visible = String::with_capacity(text.len());
+        let mut at = 0usize;
+        for range in self.hidden_ranges() {
+            if at < range.start {
+                visible.push_str(&text[at..range.start]);
+            }
+            at = at.max(range.end);
+        }
+        if at < text.len() {
+            visible.push_str(&text[at..]);
+        }
+        visible
     }
 
     // ------------------------------------------------------------------
@@ -371,15 +476,12 @@ impl FoldManager {
         result
     }
 
-    /// Find the region whose start line matches (the region header).
+    /// Find the outermost region whose start line matches (the region header).
     pub fn region_starting_at_line(&self, line: u32) -> Option<&FoldRegion> {
-        self.regions.iter().find(|r| {
-            if r.refresh(&self.buffer) {
-                r.start_line.get() == line
-            } else {
-                false
-            }
-        })
+        self.regions
+            .iter()
+            .filter(|r| r.refresh(&self.buffer) && r.start_line.get() == line)
+            .min_by_key(|r| r.depth)
     }
 
     /// True if any region is currently folded.
@@ -403,6 +505,7 @@ impl FoldManager {
             return false;
         }
         region.folded = true;
+        self.apply_visibility();
         true
     }
 
@@ -418,6 +521,7 @@ impl FoldManager {
             return false;
         }
         region.folded = false;
+        self.apply_visibility();
         true
     }
 
@@ -427,7 +531,22 @@ impl FoldManager {
         if let Some(index) = self.region_index_at_line(line) {
             let region = &mut self.regions[index];
             region.folded = !region.folded;
+            self.apply_visibility();
         }
+    }
+
+    /// Toggle the outermost region whose header starts at the given line.
+    /// Returns true if a region changed state. This matches the region shown
+    /// by the gutter glyph when nested regions share a header line.
+    pub fn toggle_fold_at_header(&mut self, line: u32) -> bool {
+        self.sync_if_needed();
+        let Some(index) = self.region_index_starting_at_line(line) else {
+            return false;
+        };
+        let region = &mut self.regions[index];
+        region.folded = !region.folded;
+        self.apply_visibility();
+        true
     }
 
     /// Fold all regions.
@@ -436,13 +555,16 @@ impl FoldManager {
         for region in &mut self.regions {
             region.folded = true;
         }
+        self.apply_visibility();
     }
 
     /// Unfold all regions.
     pub fn unfold_all(&mut self) {
+        self.sync_if_needed();
         for region in &mut self.regions {
             region.folded = false;
         }
+        self.apply_visibility();
     }
 
     /// Index of the deepest region containing the one-based `line`.
@@ -452,6 +574,16 @@ impl FoldManager {
             .enumerate()
             .filter(|(_, r)| r.contains_line(line))
             .max_by_key(|(_, r)| r.depth)
+            .map(|(index, _)| index)
+    }
+
+    /// Index of the outermost region whose header starts at `line`.
+    fn region_index_starting_at_line(&self, line: u32) -> Option<usize> {
+        self.regions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.refresh(&self.buffer) && r.start_line.get() == line)
+            .min_by_key(|(_, r)| r.depth)
             .map(|(index, _)| index)
     }
 
@@ -478,6 +610,9 @@ impl FoldManager {
                 count += 1;
             }
         }
+        if count > 0 {
+            self.apply_visibility();
+        }
         count
     }
 
@@ -492,10 +627,7 @@ impl FoldManager {
     /// folded state of regions whose header line survived; otherwise only the
     /// cached line numbers are refreshed from the marks.
     fn sync_if_needed(&mut self) {
-        if !self.dirty.get()
-            && !self.regions.is_empty()
-            && self.buffer.mark(&self.regions[0].start_mark_name).is_some()
-        {
+        if !self.dirty.get() {
             self.refresh_all();
             return;
         }
@@ -504,6 +636,7 @@ impl FoldManager {
 
     /// Remove all marks and regions (e.g. on buffer replace/load).
     pub fn clear(&mut self) {
+        self.clear_visibility();
         self.remove_all_marks();
         self.regions.clear();
         self.dirty.set(true);
@@ -512,7 +645,9 @@ impl FoldManager {
 
 impl Drop for FoldManager {
     fn drop(&mut self) {
+        self.clear_visibility();
         self.remove_all_marks();
+        self.buffer.tag_table().remove(&self.hidden_tag);
         if let Some(handler) = self.changed_handler.take() {
             self.buffer.disconnect(handler);
         }
@@ -523,32 +658,149 @@ impl Drop for FoldManager {
 // Gutter integration helpers
 // ---------------------------------------------------------------------------
 
-/// Install a fold-margin gutter renderer on `view`.
+thread_local! {
+    /// One manager per live view, so a gutter click can drive the same
+    /// controller that the menu actions use. Weak references keep a dropped
+    /// tab from leaking its fold manager.
+    static FOLD_MANAGERS: RefCell<HashMap<usize, Weak<RefCell<FoldManager>>>> =
+        RefCell::new(HashMap::new());
+    /// Views that already have a click controller, so double installation
+    /// (for example from two wiring calls) cannot toggle twice per click.
+    /// Weak references let a finalized view's pointer be reused safely.
+    static INSTALLED_GUTTERS: RefCell<HashMap<usize, glib::WeakRef<sourceview5::View>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn view_key(view: &sourceview5::View) -> usize {
+    view.as_ptr() as usize
+}
+
+/// Install an active fold gutter backed by `manager`.
 ///
-/// GtkSourceView 5 automatically shows fold controls in the gutter when a
-/// line starts a fold region (via the buffer's fold-region tags).  Since we
-/// manage marks separately, we register a simple spacer renderer that
-/// reserves room for fold controls.
+/// The left gutter receives a primary-button click controller. Clicking any
+/// line toggles the innermost fold region at that line through the same
+/// `FoldManager` the menu actions use; the hidden text is the real buffer
+/// view, never a copy or a rewritten document.
+pub fn install_fold_gutter_with(view: &sourceview5::View, manager: Rc<RefCell<FoldManager>>) {
+    let key = view_key(view);
+    FOLD_MANAGERS.with(|managers| {
+        managers.borrow_mut().insert(key, Rc::downgrade(&manager));
+    });
+    install_fold_gutter(view);
+}
+
+/// Install the clickable gutter for an already registered manager.
 ///
-/// Call this once after creating the view.
+/// Call [`install_fold_gutter_with`] instead when creating a tab; this entry
+/// point remains for callers that registered the view separately.
 pub fn install_fold_gutter(view: &sourceview5::View) {
-    // The fold controls themselves are managed by GtkSourceView when we call
-    // `sourceview5::BufferExt::set_fold_region()` on the buffer.  Since we
-    // track folds via marks instead, we rely on our own visual layer and
-    // programmatic fold operations.
-    //
-    // For the acceptance test, fold/unfold operations are tested
-    // programmatically, not via gutter clicks.
-    let _ = view;
+    let key = view_key(view);
+    let already_installed = INSTALLED_GUTTERS.with(|installed| {
+        let mut installed = installed.borrow_mut();
+        if installed
+            .get(&key)
+            .is_some_and(|weak_view| weak_view.upgrade().is_some())
+        {
+            return true;
+        }
+        installed.insert(key, view.downgrade());
+        false
+    });
+    if already_installed {
+        return;
+    }
+    view.connect_destroy(move |_| {
+        INSTALLED_GUTTERS.with(|installed| {
+            installed.borrow_mut().remove(&key);
+        });
+        FOLD_MANAGERS.with(|managers| {
+            managers.borrow_mut().remove(&key);
+        });
+    });
+    let gutter = sourceview5::prelude::ViewExt::gutter(view, gtk::TextWindowType::Left);
+    // Reserve room for the disclosure glyph even on an empty document.
+    let marker = sourceview5::GutterRendererText::new();
+    marker.set_size_request(16, -1);
+    marker.add_css_class(FOLD_MARKER_CSS);
+    let weak_view = view.downgrade();
+    marker.connect_query_data(move |marker, _lines, line| {
+        let glyph = weak_view
+            .upgrade()
+            .and_then(|view| fold_gutter_glyph_at_line(&view, line + 1));
+        marker.set_text(glyph.unwrap_or(""));
+    });
+    gutter.insert(&marker, FOLD_GUTTER_PRIORITY);
+
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(1);
+    let weak_view = view.downgrade();
+    gesture.connect_pressed(move |gesture, _presses, _x, y| {
+        let Some(view) = weak_view.upgrade() else {
+            return;
+        };
+        let Some(line) = line_at_y_from_gesture(&view, gesture, y.max(0.0)) else {
+            return;
+        };
+        if toggle_fold_from_gutter(&view, line as u32 + 1) {
+            view.queue_draw();
+            update_fold_gutter(&view);
+        }
+    });
+    marker.add_controller(gesture);
+}
+
+/// The gutter glyph for a one-based line, or `None` when the line is not a
+/// fold header (or no manager is installed for the view).
+pub fn fold_gutter_glyph_at_line(view: &sourceview5::View, line: u32) -> Option<&'static str> {
+    if line == 0 {
+        return None;
+    }
+    let key = view_key(view);
+    let manager =
+        FOLD_MANAGERS.with(|managers| managers.borrow().get(&key).and_then(Weak::upgrade))?;
+    let mut manager = manager.borrow_mut();
+    manager.ensure_current();
+    manager
+        .region_starting_at_line(line)
+        .map(|region| if region.folded { "▸" } else { "▾" })
+}
+
+/// Derive the zero-based line from a gesture click.  We translate the widget y
+/// to buffer coordinates and use the text view layout to locate the line.
+/// Empty space after the last rendered line has no fold control.
+fn line_at_y_from_gesture(
+    view: &sourceview5::View,
+    _gesture: &gtk::GestureClick,
+    y: f64,
+) -> Option<i32> {
+    let (_, by) = view.window_to_buffer_coords(gtk::TextWindowType::Text, 0, y.round() as i32);
+    let (line, _) = view.line_at_y(by);
+    let (top, height) = view.line_yrange(&line);
+    (height > 0 && by >= top && by < top + height).then(|| line.line())
+}
+
+/// Toggle the fold at a one-based fold-header line as a gutter click would.
+/// Returns true when a region changed state. Clicks on non-header lines and
+/// below the document do nothing.
+pub fn toggle_fold_from_gutter(view: &sourceview5::View, line: u32) -> bool {
+    let key = view_key(view);
+    let manager =
+        FOLD_MANAGERS.with(|managers| managers.borrow().get(&key).and_then(Weak::upgrade));
+    let Some(manager) = manager else {
+        return false;
+    };
+    let mut manager = manager.borrow_mut();
+    manager.ensure_current();
+    manager.toggle_fold_at_header(line)
 }
 
 /// Queue a redraw of the fold gutter (call after fold state changes).
 pub fn update_fold_gutter(view: &sourceview5::View) {
     // Both GtkTextView and GtkSourceView expose `gutter`; the GtkTextView one
-    // returns the optional widget placed in the left border window.
-    if let Some(gutter) = TextViewExt::gutter(view, gtk::TextWindowType::Left) {
-        gutter.queue_draw();
-    }
+    // returns the gutter.
+    let gutter = sourceview5::prelude::ViewExt::gutter(view, gtk::TextWindowType::Left);
+    gutter.queue_draw();
+    view.queue_draw();
 }
 
 // ---------------------------------------------------------------------------
@@ -707,10 +959,8 @@ fn find_indent_regions(lines: &[&str], line_count: usize) -> Vec<(u32, u32)> {
 
         // Indent: push onto stack if this line is more indented than the
         // previous line.
-        if stack.is_empty() || level > indent[i.saturating_sub(1)] {
-            if i > 0 {
-                stack.push((line_no, level));
-            }
+        if i > 0 && (stack.is_empty() || level > indent[i - 1]) {
+            stack.push((line_no, level));
         }
     }
 
@@ -731,11 +981,18 @@ fn find_indent_regions(lines: &[&str], line_count: usize) -> Vec<(u32, u32)> {
 }
 
 /// Convert a zero-based byte offset to a one-based line number.
+///
+/// Stale offsets that land inside a multi-byte scalar are clamped back to the
+/// scalar's starting boundary so slicing never panics.
 fn byte_to_line(text: &str, byte_offset: usize) -> u32 {
     if byte_offset >= text.len() {
         return text.lines().count().max(1) as u32;
     }
-    let prefix = &text[..byte_offset];
+    let boundary = (0..=byte_offset)
+        .rev()
+        .find(|&index| text.is_char_boundary(index))
+        .unwrap_or(0);
+    let prefix = &text[..boundary];
     let mut line: u32 = 1;
     for ch in prefix.chars() {
         if ch == '\n' {
@@ -752,7 +1009,7 @@ fn byte_to_line(text: &str, byte_offset: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gtk_thread;
+    use crate::{gtk_thread, EditorEngine};
 
     /// Helper: create a FoldManager on the GTK thread.
     fn with_manager<R: Send + 'static>(
@@ -1204,7 +1461,7 @@ mod tests {
         let text = "a {\n  b\n}\n";
         with_manager(text, move |mgr| {
             let r = &mgr.regions()[0];
-            let range = r.byte_range(&mgr.buffer());
+            let range = r.byte_range(mgr.buffer());
             assert!(range.is_some(), "byte range should exist");
             if let Some(range) = range {
                 assert!(range.start < range.end, "byte range should be non-empty");
@@ -1271,6 +1528,124 @@ mod tests {
                 buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
                 format!("x {{\n  y\n}}\n{original}")
             );
+        });
+    }
+
+    /// The gutter exposes a visible fold-control renderer and ignores clicks
+    /// below the document or on non-header lines.
+    #[test]
+    fn t036_fold_gutter_controls_and_bounds() {
+        gtk_thread::run(|| {
+            let engine = crate::SourceEngine::new();
+            engine.load("fn a() {\n  body\n}\n");
+            let mgr = Rc::new(RefCell::new(FoldManager::new(engine.buffer())));
+            mgr.borrow_mut().sync();
+            install_fold_gutter_with(engine.view(), mgr.clone());
+            // Installing twice is harmless and must not duplicate toggles.
+            install_fold_gutter_with(engine.view(), mgr.clone());
+
+            // Only fold-header lines have a gutter glyph; ordinary lines do
+            // not, and the glyph reflects the live fold state.
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 1), Some("▾"));
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 2), None);
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 3), None);
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 4), None);
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 0), None);
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 99), None);
+
+            // Empty space well below the final line is not mapped to line 0.
+            assert_eq!(
+                line_at_y_from_gesture(engine.view(), &gtk::GestureClick::new(), 1_000_000.0),
+                None
+            );
+            assert!(!toggle_fold_from_gutter(engine.view(), 99));
+            assert!(!mgr.borrow().has_folded_regions());
+
+            // A non-header line inside the region is not a gutter control.
+            assert!(!toggle_fold_from_gutter(engine.view(), 2));
+            assert!(!mgr.borrow().has_folded_regions());
+
+            // The header line toggles through the gutter manager and switches
+            // the gutter glyph to the collapsed indicator.
+            assert!(toggle_fold_from_gutter(engine.view(), 1));
+            assert!(mgr.borrow().has_folded_regions());
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 1), Some("▸"));
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 2), None);
+            assert!(toggle_fold_from_gutter(engine.view(), 1));
+            assert!(!mgr.borrow().has_folded_regions());
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 1), Some("▾"));
+        });
+    }
+
+    /// A stale byte offset inside a multi-byte scalar must not panic; it is
+    /// clamped to the scalar boundary and mapped to the containing line.
+    #[test]
+    fn t036_reveal_non_boundary_byte_offset_no_panic() {
+        gtk_thread::run(|| {
+            let text = "İ\nfn a() {\n  body\n}";
+            let buffer = sourceview5::Buffer::new(None);
+            buffer.set_text(text);
+            let mut mgr = FoldManager::new(&buffer);
+            mgr.sync();
+            assert!(mgr.fold_at_line(2), "fn block folds");
+            // Byte 1 is inside the two-byte 'İ' on line 1.
+            assert_eq!(mgr.reveal(1), 0, "mid-scalar offset maps to line 1");
+            assert!(mgr.has_folded_regions(), "line 2 fold stays folded");
+
+            // A mid-scalar offset on the folded header line still reveals it.
+            let text2 = "x\nİfn a() {\n  body\n}";
+            let engine = crate::SourceEngine::new();
+            engine.load(text2);
+            let mut mgr = FoldManager::new(engine.buffer());
+            mgr.sync();
+            assert!(mgr.fold_at_line(2), "prefixed fn block folds");
+            // Byte 3 is inside 'İ' (UTF-8 bytes 2..4 on line 2).
+            assert!(
+                mgr.reveal(3) > 0,
+                "mid-scalar offset on header reveals fold"
+            );
+            assert!(!mgr.has_folded_regions());
+        });
+    }
+
+    /// When nested regions share a header line the gutter glyph and click
+    /// toggle the same (outer) region, and the outer fold stays reachable.
+    #[test]
+    fn t036_fold_gutter_same_line_nested_regions() {
+        gtk_thread::run(|| {
+            let engine = crate::SourceEngine::new();
+            engine.load("[{\n  1\n},\n{\n  2\n}]");
+            let mgr = Rc::new(RefCell::new(FoldManager::new(engine.buffer())));
+            mgr.borrow_mut().sync();
+            install_fold_gutter_with(engine.view(), mgr.clone());
+
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 1), Some("▾"));
+            assert!(toggle_fold_from_gutter(engine.view(), 1));
+            let outer_folded = mgr
+                .borrow()
+                .regions()
+                .iter()
+                .find(|r| r.line_range() == (1..6))
+                .map(|r| r.folded);
+            let inner_folded = mgr
+                .borrow()
+                .regions()
+                .iter()
+                .find(|r| r.line_range() == (1..3))
+                .map(|r| r.folded);
+            assert_eq!(outer_folded, Some(true), "outer region folded");
+            assert_eq!(inner_folded, Some(false), "inner region untouched");
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 1), Some("▸"));
+
+            assert!(toggle_fold_from_gutter(engine.view(), 1));
+            let outer_folded = mgr
+                .borrow()
+                .regions()
+                .iter()
+                .find(|r| r.line_range() == (1..6))
+                .map(|r| r.folded);
+            assert_eq!(outer_folded, Some(false), "outer region unfolded");
+            assert_eq!(fold_gutter_glyph_at_line(engine.view(), 1), Some("▾"));
         });
     }
 

@@ -39,6 +39,18 @@ fn line_range(text: &str, offset: usize) -> Range<usize> {
     start..end
 }
 
+/// Split a line (or line block) into its content and its final line ending.
+/// Returns an empty ending when the text has no trailing newline.
+fn split_line_ending(text: &str) -> (&str, &str) {
+    if let Some(content) = text.strip_suffix("\r\n") {
+        (content, "\r\n")
+    } else if let Some(content) = text.strip_suffix('\n') {
+        (content, "\n")
+    } else {
+        (text, "")
+    }
+}
+
 /// Byte range spanning all full lines that `selection` touches.
 ///
 /// Expands to full line boundaries (line start → line end including newline).
@@ -93,23 +105,35 @@ fn cursor_offset(engine: &dyn EditorEngine) -> usize {
 ///
 /// Returns `None` when the text is empty (nothing to duplicate).
 pub fn duplicate(engine: &dyn EditorEngine) -> Option<Edit> {
+    plan_duplicate(engine).map(|plan| plan.edit)
+}
+
+fn plan_duplicate(engine: &dyn EditorEngine) -> Option<Plan> {
     let text = engine.text();
-    let cursor = cursor_offset(engine);
-    let range = match engine.selection() {
-        Some(sel) if !sel.is_empty() => sel,
-        _ => {
-            let r = line_range(&text, cursor);
-            if r.is_empty() {
-                return None;
-            }
-            r
+    let selection = engine.selection().filter(|range| !range.is_empty());
+    let range = selection
+        .clone()
+        .unwrap_or_else(|| line_range(&text, cursor_offset(engine)));
+    if range.is_empty() {
+        return None;
+    }
+    let fragment = &text[range.clone()];
+    let separator = if selection.is_none() && !fragment.ends_with('\n') {
+        if text[..range.start].ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
         }
+    } else {
+        ""
     };
-    // Safety: the selection came from `engine.text()` so it must be valid.
-    let fragment = text[range.clone()].to_owned();
-    Some(Edit {
-        range: range.end..range.end,
-        replacement: fragment,
+    Some(Plan {
+        edit: Edit {
+            range: range.end..range.end,
+            replacement: format!("{separator}{fragment}"),
+        },
+        new_start: range.end + separator.len(),
+        old_block: range,
     })
 }
 
@@ -155,9 +179,12 @@ fn plan_move_up(engine: &dyn EditorEngine) -> Option<Plan> {
         // Both blocks carry a trailing newline: clean swap.
         current + &above
     } else {
-        // current (last line, no \n) swaps with above (ends with \n).
-        // Strip \n from above and append it after current.
-        format!("{}\n{}", current, &above[..above.len() - 1])
+        // current (last line, no newline) swaps with above (ends with a
+        // newline). Move the whole line ending (CRLF or LF) from above to
+        // after current, never leaving a stray `\r` behind.
+        let (above_content, ending) = split_line_ending(&above);
+        let ending = if ending.is_empty() { "\n" } else { ending };
+        format!("{current}{ending}{above_content}")
     };
     Some(Plan {
         edit: Edit {
@@ -204,14 +231,14 @@ fn plan_move_down(engine: &dyn EditorEngine) -> Option<Plan> {
         let offset = below.len();
         (below + &current, offset)
     } else {
-        // below is the last line and has no trailing \n.
-        // Strip trailing \n from current (if present) and add before.
-        let stripped = if current.ends_with('\n') {
-            &current[..current.len() - 1]
-        } else {
-            &current
-        };
-        (format!("{}\n{}", below, stripped), below.len() + 1)
+        // below is the last line and has no trailing newline. Move the whole
+        // line ending (CRLF or LF) from current before below's content.
+        let (stripped, ending) = split_line_ending(&current);
+        let ending = if ending.is_empty() { "\n" } else { ending };
+        (
+            format!("{below}{ending}{stripped}"),
+            below.len() + ending.len(),
+        )
     };
     Some(Plan {
         edit: Edit {
@@ -270,11 +297,7 @@ pub fn run(engine: &dyn EditorEngine, action: LineAction) -> Result<Option<Versi
     let expected = engine.version();
     let selection = engine.selection().filter(|range| !range.is_empty());
     let plan = match action {
-        LineAction::Duplicate => duplicate(engine).map(|edit| Plan {
-            old_block: edit.range.clone(),
-            new_start: edit.range.start,
-            edit,
-        }),
+        LineAction::Duplicate => plan_duplicate(engine),
         LineAction::MoveUp => plan_move_up(engine),
         LineAction::MoveDown => plan_move_down(engine),
     };
@@ -329,7 +352,7 @@ mod tests {
         // The action entry point leaves a caret (no selection) at the copy.
         run(&engine, LineAction::Duplicate).unwrap().unwrap();
         assert_eq!(engine.text(), "hello\nhello\nworld");
-        assert!(engine.selection().map_or(true, |s| s.is_empty()));
+        assert!(engine.selection().is_none_or(|s| s.is_empty()));
         // Undo restores
         assert!(engine.undo());
         assert_eq!(engine.text(), "hello\nworld");
@@ -515,7 +538,7 @@ mod tests {
         apply(&engine, &edit);
         assert_eq!(engine.text(), "bbb\naaa\nccc");
         // Selected content "bbb" moved to line 1
-        assert!(engine.selection().map_or(false, |s| s.start == 0));
+        assert!(engine.selection().is_some_and(|s| s.start == 0));
     }
 
     #[test]
@@ -525,7 +548,7 @@ mod tests {
         let edit = move_down(&engine).unwrap();
         apply(&engine, &edit);
         assert_eq!(engine.text(), "aaa\nccc\nbbb");
-        assert!(engine.selection().map_or(false, |s| s.end == 11));
+        assert!(engine.selection().is_some_and(|s| s.end == 11));
     }
 
     #[test]
@@ -689,10 +712,67 @@ mod tests {
     }
 
     #[test]
+    fn t036_duplicate_unterminated_current_line_inserts_matching_separator() {
+        crate::gtk_thread::run(|| {
+            for (original, separator) in [("baş\r\nson", "\r\n"), ("baş\nson", "\n"), ("son", "\n")]
+            {
+                let engine = crate::SourceEngine::new();
+                engine.load(original);
+                let caret = original.len();
+                engine.select(caret..caret).unwrap();
+                run(&engine, LineAction::Duplicate).unwrap().unwrap();
+                assert_eq!(engine.text(), format!("{original}{separator}son"));
+                assert_eq!(engine.caret(), Some(caret + separator.len()));
+                assert!(engine.undo());
+                assert_eq!(engine.text(), original);
+                assert!(!engine.undo());
+            }
+        });
+    }
+
+    #[test]
     fn t030_line_action_names_are_unique() {
         let names: Vec<_> = LineAction::ALL.iter().map(|a| a.action_name()).collect();
         assert_eq!(names, ["duplicate-line", "move-line-up", "move-line-down"]);
         assert!(LineAction::ALL.iter().all(|a| !a.label().is_empty()));
+    }
+
+    // -------- CRLF line-ending preservation --------
+
+    #[test]
+    fn t036_crlf_line_moves_preserve_endings() {
+        let original = "aaa\r\nbbb";
+
+        // Move the final CRLF line up: the CRLF separator must move with it,
+        // not degrade into a bare LF plus a stray CR.
+        let up = setup(original);
+        up.select("aaa\r\n".len()..original.len()).unwrap(); // "bbb"
+        let edit = move_up(&up).unwrap();
+        apply(&up, &edit);
+        assert_eq!(up.text(), "bbb\r\naaa");
+        assert!(up.undo());
+        assert_eq!(up.text(), original);
+        assert!(!up.undo(), "CRLF move up is one undo step");
+
+        // Move the first line down past the unterminated final line.
+        let down = setup(original);
+        down.select(0.."aaa".len()).unwrap();
+        let edit = move_down(&down).unwrap();
+        apply(&down, &edit);
+        assert_eq!(down.text(), "bbb\r\naaa");
+        assert!(down.undo());
+        assert_eq!(down.text(), original);
+        assert!(!down.undo(), "CRLF move down is one undo step");
+
+        // A multi-line block ending at an unterminated final line keeps every
+        // original separator intact.
+        let mixed = setup("one\r\ntwo\nthree\r\nfour");
+        mixed.select("one\r\n".len()..mixed.text().len()).unwrap();
+        let edit = move_up(&mixed).unwrap();
+        apply(&mixed, &edit);
+        assert_eq!(mixed.text(), "two\nthree\r\nfour\r\none");
+        assert!(mixed.undo());
+        assert_eq!(mixed.text(), "one\r\ntwo\nthree\r\nfour");
     }
 
     // -------- Edge cases --------

@@ -17,6 +17,7 @@ use rustpad_storage::files::{FileState, LocalFiles};
 
 use super::registry::{CommandRegistry, CommandSpec, Handler, MenuSlot};
 use super::tab_host::{Tab, TabHost};
+use crate::appearance::ThemeController;
 use crate::ports::{
     execute_in_tab, Command, DocumentId, EditorEngine, FileStore, StatusKind, StatusMessage,
     StatusSink, APP_NAME,
@@ -40,6 +41,7 @@ pub struct Shell {
     detector: rustpad_editor::languages::LanguageDetector,
     chooser: RefCell<Option<gtk::FileChooserNative>>,
     pub(crate) prompt: RefCell<Option<gtk::MessageDialog>>,
+    theme: RefCell<Option<Rc<ThemeController>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +153,7 @@ impl Shell {
             detector: rustpad_editor::languages::LanguageDetector::new(),
             chooser: RefCell::default(),
             prompt: RefCell::default(),
+            theme: RefCell::default(),
         });
         shell.connect_signals();
         shell.install_default_handlers();
@@ -235,6 +238,14 @@ impl Shell {
                 text: text.into(),
             },
         );
+    }
+
+    pub fn theme_controller(&self) -> Option<Rc<ThemeController>> {
+        self.theme.borrow().clone()
+    }
+
+    pub fn set_theme_controller(&self, ctrl: Rc<ThemeController>) {
+        *self.theme.borrow_mut() = Some(ctrl);
     }
 
     pub fn current(&self) -> Option<Rc<Tab>> {

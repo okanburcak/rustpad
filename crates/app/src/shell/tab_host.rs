@@ -21,6 +21,10 @@ pub struct Tab {
     /// True while this (inactive) tab's buffer is detached from the display's
     /// PRIMARY selection clipboard. See [`Tab::release_primary`].
     primary_released: Cell<bool>,
+    /// Per-tab rectangular/multicaret controller installed by production
+    /// wiring.  Owned by the tab so closing it drops the controller (and its
+    /// buffer references) with no global strong retention.
+    selection: RefCell<Option<Rc<crate::wiring::selection::SelectionController>>>,
 }
 
 impl Tab {
@@ -75,6 +79,21 @@ impl Tab {
         &self.page
     }
 
+    /// The live rectangular/multicaret controller for this tab, if installed.
+    pub fn selection_controller(
+        &self,
+    ) -> Option<Rc<crate::wiring::selection::SelectionController>> {
+        self.selection.borrow().clone()
+    }
+
+    /// Attach the production selection controller to this tab.
+    pub fn set_selection_controller(
+        &self,
+        controller: Rc<crate::wiring::selection::SelectionController>,
+    ) {
+        *self.selection.borrow_mut() = Some(controller);
+    }
+
     pub fn path(&self) -> Option<PathBuf> {
         self.file.borrow().path().map(Path::to_path_buf)
     }
@@ -118,6 +137,9 @@ impl Tab {
 
     /// Replace the content with a loaded file, outside the undo history.
     pub fn load_file(&self, state: FileState, text: &str) {
+        // A reused pristine tab must not carry bookmarks, folds, marker
+        // settings or a special selection from its previous document.
+        crate::wiring::editing::reset_document_state(self);
         *self.file.borrow_mut() = state;
         self.engine.load(text);
         self.refresh();
@@ -285,6 +307,7 @@ impl TabHost {
             untitled_name,
             file: RefCell::new(FileState::untitled()),
             primary_released: Cell::new(false),
+            selection: RefCell::default(),
         });
         // GtkTextView attaches PRIMARY in its realize handler; detach again
         // right after when the tab is not current.

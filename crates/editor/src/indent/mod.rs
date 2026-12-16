@@ -131,23 +131,26 @@ pub fn indent(
     let end_byte = byte_offset(&text, &sel_end).unwrap_or(text.len());
 
     if start_byte == end_byte {
-        // Collapsed cursor: insert indent at cursor position.
+        // Collapsed cursor: indent the line containing the caret by prefixing
+        // it with one indentation level. The caret keeps its offset relative
+        // to the line's text.
+        let line_start = line_start_at(&text, start_byte);
+        let old_char_start = char_offset(&text, line_start).unwrap_or(0);
+        let caret = sel_start.offset() + indent_str.chars().count() as i32;
+
         buffer.begin_user_action();
-        let mut iter = buffer.iter_at_offset(sel_start.offset());
+        let mut iter = buffer.iter_at_offset(old_char_start);
         buffer.insert(&mut iter, &indent_str);
         buffer.end_user_action();
+
+        buffer.place_cursor(&buffer.iter_at_offset(caret));
         return Ok(());
     }
 
-    // Selection: indent every line the selection touches.
-    let line_start = text[..start_byte]
-        .rfind('\n')
-        .map(|pos| pos + 1)
-        .unwrap_or(0);
-    let line_end = text[end_byte..]
-        .find('\n')
-        .map(|pos| end_byte + pos + 1)
-        .unwrap_or(text.len());
+    // Selection: indent every line the selection touches. The selection is
+    // half-open, so a selection ending at the start of a line (for example
+    // after its trailing newline) must not include that following line.
+    let (line_start, line_end) = selection_line_range(&text, start_byte, end_byte);
 
     let range_text = &text[line_start..line_end];
     let indented = indent_lines(range_text, &indent_str);
@@ -163,11 +166,8 @@ pub fn indent(
     buffer.end_user_action();
 
     // Restore the selection: its start moves by one indent (its line was
-    // indented) and its end by one indent per line starting before it.
-    let indented_lines = 1 + text.as_bytes()[line_start..end_byte - 1]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count();
+    // indented) and its end by one indent per line whose start is before it.
+    let indented_lines = indented_line_count(&text, line_start, end_byte);
     let new_text = buffer_text(buffer);
     let new_sel_start = start_byte + indent_str.len();
     let new_sel_end = end_byte + indent_str.len() * indented_lines;
@@ -196,14 +196,11 @@ pub fn outdent(
     let start_byte = byte_offset(&text, &sel_start).unwrap_or(0);
     let end_byte = byte_offset(&text, &sel_end).unwrap_or(text.len());
 
-    let line_start = text[..start_byte]
-        .rfind('\n')
-        .map(|pos| pos + 1)
-        .unwrap_or(0);
-    let line_end = text[end_byte..]
-        .find('\n')
-        .map(|pos| end_byte + pos + 1)
-        .unwrap_or(text.len());
+    let (line_start, line_end) = if had_selection {
+        selection_line_range(&text, start_byte, end_byte)
+    } else {
+        cursor_line_range(&text, start_byte)
+    };
 
     let range_text = &text[line_start..line_end];
     let outdented = outdent_lines(range_text, tab_width, use_spaces);
@@ -222,13 +219,21 @@ pub fn outdent(
     buffer.insert(&mut start_iter, &outdented);
     buffer.end_user_action();
 
-    if had_selection {
-        // Keep the outdented lines selected.
-        let inserted = outdented.chars().count() as i32;
-        buffer.select_range(
-            &buffer.iter_at_offset(old_char_start),
-            &buffer.iter_at_offset(old_char_start + inserted),
-        );
+    let new_text = buffer_text(buffer);
+    let new_start_byte =
+        line_start + outdent_new_offset(range_text, start_byte - line_start, tab_width, use_spaces);
+    let new_end_byte =
+        line_start + outdent_new_offset(range_text, end_byte - line_start, tab_width, use_spaces);
+    if let (Some(start), Some(end)) = (
+        char_offset(&new_text, new_start_byte),
+        char_offset(&new_text, new_end_byte),
+    ) {
+        if had_selection {
+            // Keep the selected range after the indentation was removed.
+            buffer.select_range(&buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+        } else {
+            buffer.place_cursor(&buffer.iter_at_offset(start));
+        }
     }
 
     Ok(())
@@ -280,6 +285,13 @@ pub fn toggle_comment(
             let line_end = content_end(&text, line_start, start_byte);
             let the_line = &text[line_start..line_end];
             toggle_single_line(buffer, &text, line_start, line_end, the_line, &syntax, true)
+        } else if syntax
+            .line
+            .is_some_and(|prefix| all_lines_line_commented(&text[line_start..line_end], prefix))
+        {
+            // Multi-line line-commented text must be uncommented line by
+            // line, not wrapped in a block comment.
+            toggle_lines_range(buffer, &text, line_start, line_end, &syntax)
         } else if syntax.block_open.is_some() {
             // Multi-line: use block comment (round-trip safe).
             toggle_block_comment(buffer, &text, start_byte, end_byte, &syntax)
@@ -292,6 +304,15 @@ pub fn toggle_comment(
     }
 }
 
+/// The document's line ending, inferred from its first line break.
+fn document_newline(text: &str) -> &'static str {
+    match text.find(['\r', '\n']).map(|i| &text[i..]) {
+        Some(rest) if rest.starts_with("\r\n") => "\r\n",
+        Some(rest) if rest.starts_with('\r') => "\r",
+        _ => "\n",
+    }
+}
+
 /// Insert a newline and auto-indent to match the indentation of the current
 /// line. When the cursor follows `{`, `(`, or `[`, an extra indentation level
 /// is added along with a closing bracket on a new line (smart brace).
@@ -301,24 +322,33 @@ pub fn smart_newline(
     use_spaces: bool,
     _language_source_id: Option<&str>,
 ) -> Result<(), &'static str> {
-    let cursor_offset = buffer.cursor_position();
+    let (sel_start, sel_end) = selection_or_cursor(buffer);
+    let has_selection = sel_start.offset() != sel_end.offset();
+    // With a selection, replace it like Return normally does; the indentation
+    // is based on the line where the selection begins.
+    let anchor_iter = if has_selection {
+        sel_start
+    } else {
+        buffer.iter_at_mark(&buffer.get_insert())
+    };
+    let cursor_offset = anchor_iter.offset();
     let text = buffer_text(buffer);
-    let byte_offset = byte_offset(&text, &buffer.iter_at_offset(cursor_offset)).unwrap_or(0);
+    let cursor_byte = byte_offset(&text, &anchor_iter).unwrap_or(0);
 
     // Find the indentation of the current line.
-    let line_start = text[..byte_offset]
+    let line_start = text[..cursor_byte]
         .rfind('\n')
         .map(|pos| pos + 1)
         .unwrap_or(0);
-    let indent_end = text[line_start..byte_offset]
+    let indent_end = text[line_start..cursor_byte]
         .find(|c: char| c != ' ' && c != '\t')
         .map(|pos| line_start + pos)
-        .unwrap_or(byte_offset);
+        .unwrap_or(cursor_byte);
     let indent = &text[line_start..indent_end];
 
     // Check if the cursor is right after an opening bracket.
-    let after_opener = if byte_offset > 0 {
-        let prev_char = text.as_bytes()[byte_offset - 1] as char;
+    let after_opener = if cursor_byte > 0 {
+        let prev_char = text.as_bytes()[cursor_byte - 1] as char;
         matches!(prev_char, '{' | '(' | '[')
     } else {
         false
@@ -330,8 +360,8 @@ pub fn smart_newline(
         "\t".to_string()
     };
 
-    let close_bracket = if after_opener && byte_offset > 0 {
-        match text.as_bytes()[byte_offset - 1] as char {
+    let close_bracket = if after_opener && cursor_byte > 0 {
+        match text.as_bytes()[cursor_byte - 1] as char {
             '{' => "}",
             '(' => ")",
             '[' => "]",
@@ -344,16 +374,26 @@ pub fn smart_newline(
     buffer.begin_user_action();
 
     let mut iter = buffer.iter_at_offset(cursor_offset);
+    if has_selection {
+        // Replace exactly the selected range; text outside the selection is
+        // never consumed.
+        let mut end_iter = buffer.iter_at_offset(sel_end.offset());
+        buffer.delete(&mut iter, &mut end_iter);
+    }
+    let newline = document_newline(&text);
     let insertion = if after_opener {
-        format!("\n{indent}{extra_indent}\n{indent}{close_bracket}")
+        format!("{newline}{indent}{extra_indent}{newline}{indent}{close_bracket}")
     } else {
-        format!("\n{indent}")
+        format!("{newline}{indent}")
     };
     buffer.insert(&mut iter, &insertion);
 
     if after_opener {
         // Place cursor on the indented middle line.
-        let mid_offset = cursor_offset + 1 + indent.len() as i32 + extra_indent.len() as i32;
+        let mid_offset = cursor_offset
+            + newline.chars().count() as i32
+            + indent.chars().count() as i32
+            + extra_indent.chars().count() as i32;
         let cursor_iter = buffer.iter_at_offset(mid_offset);
         buffer.place_cursor(&cursor_iter);
     } else {
@@ -382,6 +422,93 @@ fn byte_offset(text: &str, iter: &gtk::TextIter) -> Option<usize> {
 
 fn char_offset(text: &str, byte: usize) -> Option<i32> {
     rustpad_contracts::byte_to_char(text, byte).and_then(|chars| i32::try_from(chars).ok())
+}
+
+/// Start byte of the line containing `byte` (clamped to a scalar boundary).
+fn line_start_at(text: &str, byte: usize) -> usize {
+    let mut boundary = byte.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text[..boundary].rfind('\n').map(|pos| pos + 1).unwrap_or(0)
+}
+
+/// Zero-based byte range of all whole lines touched by non-empty selection
+/// `[start_byte, end_byte)`. A selection ending at the start of a line (after
+/// the previous line's newline) does not include that following line.
+fn selection_line_range(text: &str, start_byte: usize, end_byte: usize) -> (usize, usize) {
+    let line_start = line_start_at(text, start_byte);
+    let mut last_selected = end_byte.saturating_sub(1).min(text.len().saturating_sub(1));
+    while last_selected > 0 && !text.is_char_boundary(last_selected) {
+        last_selected -= 1;
+    }
+    let line_end = text[last_selected..]
+        .find('\n')
+        .map(|pos| last_selected + pos + 1)
+        .unwrap_or(text.len());
+    (line_start, line_end)
+}
+
+/// Zero-based byte range of the whole line containing a collapsed caret.
+fn cursor_line_range(text: &str, byte: usize) -> (usize, usize) {
+    let mut from = byte.min(text.len());
+    while from > 0 && !text.is_char_boundary(from) {
+        from -= 1;
+    }
+    let line_start = line_start_at(text, from);
+    let line_end = text[from..]
+        .find('\n')
+        .map(|pos| from + pos + 1)
+        .unwrap_or(text.len());
+    (line_start, line_end)
+}
+
+/// Number of lines whose start lies before `end_byte` inside the range
+/// beginning at `line_start`. This is how many indentation prefixes are
+/// inserted before the selection's end boundary.
+fn indented_line_count(text: &str, line_start: usize, end_byte: usize) -> usize {
+    let start = line_start.min(text.len());
+    let end = end_byte.min(text.len());
+    if end <= start {
+        return 1;
+    }
+    let newlines = text[start..end]
+        .bytes()
+        .filter(|&byte| byte == b'\n')
+        .count();
+    let ends_with_newline = text.as_bytes().get(end - 1) == Some(&b'\n');
+    1 + newlines.saturating_sub(usize::from(ends_with_newline))
+}
+
+/// Map an offset inside an outdented range to its offset after removing the
+/// per-line indentation prefixes.
+fn outdent_new_offset(
+    range_text: &str,
+    old_offset: usize,
+    tab_width: usize,
+    use_spaces: bool,
+) -> usize {
+    let target = old_offset.min(range_text.len());
+    if target == 0 {
+        return 0;
+    }
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    for piece in range_text.split_inclusive('\n') {
+        let (line, _ending) = split_ending(piece);
+        let removed = line.len() - strip_one_indent(line, tab_width, use_spaces).len();
+        let piece_end = old_pos + piece.len();
+        if target < piece_end {
+            let within = target - old_pos;
+            return new_pos + within - removed.min(within);
+        }
+        if target == piece_end {
+            return new_pos + piece.len() - removed;
+        }
+        old_pos = piece_end;
+        new_pos += piece.len() - removed;
+    }
+    new_pos
 }
 
 /// End of the content of the line starting at `line_start` that contains
@@ -443,6 +570,24 @@ fn strip_one_indent(line: &str, tab_width: usize, use_spaces: bool) -> &str {
     }
 }
 
+/// True when every non-empty line in `range_text` starts with the line-comment
+/// prefix. A range of only blank lines is not considered commented.
+fn all_lines_line_commented(range_text: &str, prefix: &str) -> bool {
+    let trimmed_prefix = prefix.trim();
+    let mut saw_non_empty = false;
+    for line in range_text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        saw_non_empty = true;
+        if !trimmed.starts_with(trimmed_prefix) {
+            return false;
+        }
+    }
+    saw_non_empty
+}
+
 /// Toggle comment on a single line.
 fn toggle_single_line(
     buffer: &sourceview5::Buffer,
@@ -453,22 +598,23 @@ fn toggle_single_line(
     syntax: &CommentSyntax,
     select_result: bool,
 ) -> Result<(), &'static str> {
-    let trimmed = line.trim();
+    // Separate leading indentation only; trailing whitespace stays part of
+    // the line body so every byte round-trips.
+    let indent_len = line.len() - line.trim_start().len();
+    let indent = &line[..indent_len];
+    let body = &line[indent_len..];
 
-    // Try line-comment uncomment first.
+    // Try line-comment uncomment first. Remove the prefix plus at most the
+    // single separator space added when commenting, preserving any extra
+    // spaces that belong to the source.
     if let Some(prefix) = syntax.line {
         let trimmed_prefix = prefix.trim();
-        // Check "prefix " (with space) and "prefix" (no space)
-        let with_space = format!("{} ", trimmed_prefix);
-        if trimmed.starts_with(&with_space) || trimmed.starts_with(trimmed_prefix) {
-            // Already commented: uncomment.
-            let indent = &line[..line.len() - trimmed.len()];
-            let rest = if trimmed.starts_with(&with_space) {
-                &trimmed[with_space.len()..]
-            } else {
-                &trimmed[trimmed_prefix.len()..]
-            };
-            let replacement = format!("{indent}{}", rest.trim_start());
+        let with_space = format!("{trimmed_prefix} ");
+        if body.starts_with(&with_space) || body.starts_with(trimmed_prefix) {
+            let rest = body
+                .strip_prefix(&with_space)
+                .unwrap_or_else(|| &body[trimmed_prefix.len()..]);
+            let replacement = format!("{indent}{rest}");
             return replace_line(
                 buffer,
                 text,
@@ -480,12 +626,20 @@ fn toggle_single_line(
         }
     }
 
-    // Check for block comment wrapping on a single line.
+    // Single-line block comments wrap the entire line verbatim so inner
+    // leading/trailing spaces round-trip losslessly. Use strip_prefix and
+    // strip_suffix so overlapping or truncated delimiters such as `/*/` and
+    // `<!-->` are treated as uncommented instead of slicing a reversed range.
     if let (Some(open), Some(close)) = (syntax.block_open, syntax.block_close) {
-        if trimmed.starts_with(open) && trimmed.ends_with(close) {
-            let inner = trimmed[open.len()..trimmed.len() - close.len()].trim();
-            let indent = &line[..line.len() - trimmed.len()];
-            let replacement = format!("{indent}{inner}");
+        let trimmed_end = body.trim_end();
+        let trailing = &body[trimmed_end.len()..];
+        if let Some(inner) = trimmed_end
+            .strip_prefix(open)
+            .and_then(|rest| rest.strip_suffix(close))
+        {
+            let inner = inner.strip_prefix(' ').unwrap_or(inner);
+            let inner = inner.strip_suffix(' ').unwrap_or(inner);
+            let replacement = format!("{indent}{inner}{trailing}");
             return replace_line(
                 buffer,
                 text,
@@ -499,8 +653,8 @@ fn toggle_single_line(
 
     // Not commented: comment it.
     if let Some(prefix) = syntax.line {
-        let indent = &line[..line.len() - trimmed.len()];
-        let replacement = format!("{indent}{prefix} {trimmed}");
+        let trimmed_prefix = prefix.trim();
+        let replacement = format!("{indent}{trimmed_prefix} {body}");
         replace_line(
             buffer,
             text,
@@ -510,8 +664,7 @@ fn toggle_single_line(
             select_result,
         )
     } else if let (Some(open), Some(close)) = (syntax.block_open, syntax.block_close) {
-        let indent = &line[..line.len() - trimmed.len()];
-        let replacement = format!("{indent}{open} {trimmed} {close}");
+        let replacement = format!("{open} {line} {close}");
         replace_line(
             buffer,
             text,
@@ -608,18 +761,22 @@ fn toggle_block_comment(
     let open = syntax.block_open.ok_or("No block comment syntax")?;
     let close = syntax.block_close.ok_or("No block comment syntax")?;
     let selected = &text[start_byte..end_byte];
-    let trimmed = selected.trim();
+    let trimmed_start = selected.trim_start();
+    let leading = &selected[..selected.len() - trimmed_start.len()];
+    let trimmed = trimmed_start.trim_end();
+    let trailing = &trimmed_start[trimmed.len()..];
 
-    // Check if already block-commented.
-    if trimmed.starts_with(open) && trimmed.ends_with(close) {
-        let inner = trimmed[open.len()..trimmed.len() - close.len()].trim();
-        let first_non_ws = selected.find(|c: char| !c.is_whitespace()).unwrap_or(0);
-        let last_content = selected
-            .rfind(|c: char| !c.is_whitespace())
-            .map(|p| p + 1)
-            .unwrap_or(selected.len());
-        let leading = &selected[..first_non_ws];
-        let trailing = &selected[last_content..];
+    // Check if already block-commented. strip_prefix/strip_suffix rejects
+    // overlapping or truncated delimiters (`/*/`, `<!-->`) safely.
+    if let Some(inner) = trimmed
+        .strip_prefix(open)
+        .and_then(|rest| rest.strip_suffix(close))
+    {
+        // Adding wraps with exactly one space after the opener and before the
+        // closer, so removing exactly those preserves the selected text's own
+        // leading/trailing whitespace (including indentation and newlines).
+        let inner = inner.strip_prefix(' ').unwrap_or(inner);
+        let inner = inner.strip_suffix(' ').unwrap_or(inner);
         let replacement = format!("{leading}{inner}{trailing}");
         replace_range(buffer, text, start_byte, end_byte, &replacement)
     } else {
@@ -692,7 +849,7 @@ fn replace_chars(
 fn selection_or_cursor(buffer: &sourceview5::Buffer) -> (gtk::TextIter, gtk::TextIter) {
     buffer.selection_bounds().unwrap_or_else(|| {
         let cursor = buffer.iter_at_mark(&buffer.get_insert());
-        (cursor.clone(), cursor)
+        (cursor, cursor)
     })
 }
 
@@ -1015,6 +1172,21 @@ mod tests {
             assert!(text.contains('{'), "Brace kept: {text:?}");
             assert!(text.contains('}'), "Closing brace added: {text:?}");
             assert!(text.contains("    \n"), "Extra indent present: {text:?}");
+        });
+    }
+
+    #[test]
+    fn t036_smart_newline_preserves_crlf() {
+        gtk_thread::run(|| {
+            let original = "a\r\n  hello";
+            let (buffer, _) = setup_buffer(original);
+            let end = buffer.iter_at_offset(original.chars().count() as i32);
+            buffer.place_cursor(&end);
+            smart_newline(&buffer, 4, true, None).unwrap();
+            assert_eq!(cursor_text(&buffer), "a\r\n  hello\r\n  ");
+            assert!(buffer.can_undo());
+            buffer.undo();
+            assert_eq!(cursor_text(&buffer), original);
         });
     }
 
@@ -1347,6 +1519,204 @@ mod tests {
             buffer.select_range(&start, &end);
             let err = toggle_comment(&buffer, None).unwrap_err();
             assert_eq!(err, "Comments are not supported for the current language");
+        });
+    }
+
+    #[test]
+    fn t036_indent_selection_ending_at_line_start_skips_next_line() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("a\nb\nc");
+            // Select "a\n": the selection ends at the start of line 2.
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(2));
+            indent(&buffer, 4, true).unwrap();
+            assert_eq!(cursor_text(&buffer), "    a\nb\nc");
+            let (start, end) = buffer.selection_bounds().unwrap();
+            assert_eq!(buffer.text(&start, &end, true).as_str(), "a\n");
+            buffer.undo();
+            assert_eq!(cursor_text(&buffer), "a\nb\nc");
+        });
+    }
+
+    #[test]
+    fn t036_outdent_selection_ending_at_line_start_skips_next_line() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("    a\n    b\n    c");
+            // Select "    a\n": the selection ends at the start of line 2.
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(6));
+            outdent(&buffer, 4, true).unwrap();
+            assert_eq!(cursor_text(&buffer), "a\n    b\n    c");
+            buffer.undo();
+            assert_eq!(cursor_text(&buffer), "    a\n    b\n    c");
+        });
+    }
+
+    #[test]
+    fn t036_indent_collapsed_caret_indents_current_line() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("hello");
+            buffer.place_cursor(&buffer.iter_at_offset(2));
+            indent(&buffer, 4, true).unwrap();
+            assert_eq!(cursor_text(&buffer), "    hello");
+            assert_eq!(buffer.cursor_position(), 6);
+            buffer.undo();
+            assert_eq!(cursor_text(&buffer), "hello");
+        });
+    }
+
+    #[test]
+    fn t036_indent_selection_utf8_ending_at_line_start() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("İ\nb\nc");
+            // "İ\n" is three UTF-8 bytes; selection ends at line 2 start.
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(2));
+            indent(&buffer, 2, true).unwrap();
+            assert_eq!(cursor_text(&buffer), "  İ\nb\nc");
+            let (start, end) = buffer.selection_bounds().unwrap();
+            assert_eq!(buffer.text(&start, &end, true).as_str(), "İ\n");
+        });
+    }
+
+    #[test]
+    fn t036_toggle_comment_malformed_block_delimiters_no_panic() {
+        gtk_thread::run(|| {
+            // Truncated/overlapping delimiters used to panic when slicing the
+            // inner range. Each language must handle them as uncommented text.
+            let cases = [
+                ("rust", "/*/", "// /*/"),
+                ("sql", "/*/", "-- /*/"),
+                ("xml", "<!-->", "<!-- <!--> -->"),
+            ];
+            for (language, original, expected) in cases {
+                let (buffer, _) = setup_buffer(original);
+                set_language(&buffer, language);
+                buffer.place_cursor(&buffer.iter_at_offset(0));
+                toggle_comment(&buffer, Some(language)).unwrap();
+                assert_eq!(cursor_text(&buffer), expected, "{language}");
+            }
+
+            // The multi-line block helper also rejects overlapping delimiters
+            // instead of panicking on a reversed slice.
+            let syntax = comment_syntax_from_source_id(Some("xml"));
+            let (buffer, text) = setup_buffer("<!-->");
+            toggle_block_comment(&buffer, &text, 0, text.len(), &syntax).unwrap();
+            assert_eq!(cursor_text(&buffer), "<!-- <!--> -->");
+        });
+    }
+
+    #[test]
+    fn t036_toggle_comment_single_line_preserves_trailing_whitespace() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("foo  ");
+            set_language(&buffer, "rust");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "// foo  ");
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "foo  ");
+
+            let (buffer, _) = setup_buffer("İ ");
+            set_language(&buffer, "rust");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "// İ ");
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "İ ");
+        });
+    }
+
+    #[test]
+    fn t036_toggle_block_comment_multiline_is_lossless() {
+        gtk_thread::run(|| {
+            let cases = [
+                ("rust", "fn main() {\n    let x = 1;\n}\n"),
+                ("rust", "    let x = 1;\n    let y = 2;"),
+                ("sql", "  SELECT a\n  FROM b\n"),
+                ("xml", "\n  <root>\n    <child/>\n  </root>\n"),
+            ];
+            for (language, original) in cases {
+                let (buffer, _) = setup_buffer(original);
+                set_language(&buffer, language);
+                buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+                toggle_comment(&buffer, Some(language)).unwrap();
+                assert!(
+                    cursor_text(&buffer).starts_with("/*")
+                        || cursor_text(&buffer).starts_with("<!--"),
+                    "{language} should be block-commented"
+                );
+                toggle_comment(&buffer, Some(language)).unwrap();
+                assert_eq!(cursor_text(&buffer), original, "{language} round trip");
+            }
+        });
+    }
+
+    #[test]
+    fn t036_smart_newline_selection_does_not_eat_following_space() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("abc def");
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(3));
+            smart_newline(&buffer, 4, true, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "\n def");
+            buffer.undo();
+            assert_eq!(cursor_text(&buffer), "abc def");
+            assert!(!buffer.can_undo(), "one undo restores the selection edit");
+        });
+    }
+
+    #[test]
+    fn t036_toggle_comment_empty_line_round_trips() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("");
+            set_language(&buffer, "rust");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "// ");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "", "empty line round trips");
+        });
+    }
+
+    #[test]
+    fn t036_toggle_comment_single_line_preserves_inner_spaces() {
+        gtk_thread::run(|| {
+            let (buffer, _) = setup_buffer("//   code");
+            set_language(&buffer, "rust");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), "  code");
+
+            let (buffer, _) = setup_buffer("/*  code  */");
+            set_language(&buffer, "rust");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("rust")).unwrap();
+            assert_eq!(cursor_text(&buffer), " code ");
+
+            let (buffer, _) = setup_buffer("<!--  code  -->");
+            set_language(&buffer, "xml");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("xml")).unwrap();
+            assert_eq!(cursor_text(&buffer), " code ");
+            buffer.place_cursor(&buffer.iter_at_offset(0));
+            toggle_comment(&buffer, Some("xml")).unwrap();
+            assert_eq!(cursor_text(&buffer), "<!--  code  -->");
+        });
+    }
+
+    #[test]
+    fn t036_toggle_comment_uncomments_multiline_line_comments() {
+        gtk_thread::run(|| {
+            for (language, original, uncommented) in [
+                ("rust", "// one\n// two", "one\ntwo"),
+                ("sql", "-- one\n-- two", "one\ntwo"),
+            ] {
+                let (buffer, _) = setup_buffer(original);
+                set_language(&buffer, language);
+                buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+                toggle_comment(&buffer, Some(language)).unwrap();
+                assert_eq!(cursor_text(&buffer), uncommented, "{language}");
+                buffer.undo();
+                assert_eq!(cursor_text(&buffer), original, "{language} undo");
+            }
         });
     }
 }

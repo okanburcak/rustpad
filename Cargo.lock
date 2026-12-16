@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "rustpad-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gtk4",
  "rustpad-contracts",
@@ -502,15 +502,15 @@ dependencies = [
 
 [[package]]
 name = "rustpad-contracts"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustpad-document"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustpad-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gtk4",
  "rustpad-contracts",
@@ -520,19 +520,19 @@ dependencies = [
 
 [[package]]
 name = "rustpad-format-json"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustpad-format-xml"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustpad-storage"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustpad-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustpad-contracts",
  "rustpad-format-json",

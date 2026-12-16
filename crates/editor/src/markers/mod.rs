@@ -399,8 +399,7 @@ mod tests {
             let version_before = {
                 let start = buffer.start_iter();
                 let end = buffer.end_iter();
-                let text = buffer.text(&start, &end, true).to_string();
-                text
+                buffer.text(&start, &end, true).to_string()
             };
 
             // Toggle bracket matching multiple times

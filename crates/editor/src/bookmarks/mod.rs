@@ -240,12 +240,31 @@ impl BookmarkController {
 /// Bookmarks are view metadata: nothing is ever written into the text.
 pub struct LiveBookmarks {
     buffer: gtk::TextBuffer,
+    /// The live view showing this buffer, when one is attached. Navigation
+    /// uses it to reveal the destination line instead of only moving the
+    /// insert mark offscreen.
+    view: Option<gtk::TextView>,
     controller: Rc<RefCell<BookmarkController>>,
     handlers: Vec<glib::SignalHandlerId>,
 }
 
 impl LiveBookmarks {
+    /// Attach bookmarks without a view (useful for headless buffer tests).
     pub fn attach(buffer: &impl IsA<gtk::TextBuffer>) -> Self {
+        Self::attach_inner(buffer, None)
+    }
+
+    /// Attach bookmarks to a buffer and its live text view so `goto_next` and
+    /// `goto_previous` scroll the destination into the visible viewport.
+    pub fn attach_with_view<V>(buffer: &impl IsA<gtk::TextBuffer>, view: &V) -> Self
+    where
+        V: IsA<gtk::TextView> + Clone,
+    {
+        let view: gtk::TextView = view.clone().upcast();
+        Self::attach_inner(buffer, Some(view))
+    }
+
+    fn attach_inner(buffer: &impl IsA<gtk::TextBuffer>, view: Option<gtk::TextView>) -> Self {
         let buffer: gtk::TextBuffer = buffer.clone().upcast();
         let controller = Rc::new(RefCell::new(BookmarkController::new()));
         let on_insert = {
@@ -289,6 +308,7 @@ impl LiveBookmarks {
         };
         Self {
             buffer,
+            view,
             controller,
             handlers: vec![on_insert, on_delete],
         }
@@ -337,7 +357,35 @@ impl LiveBookmarks {
             .and_then(|line| self.buffer.iter_at_line(line))
             .unwrap_or_else(|| self.buffer.end_iter());
         self.buffer.place_cursor(&iter);
+        if let Some(view) = &self.view {
+            // Scroll the destination line into view (centered when possible)
+            // so bookmark navigation is visible in long documents.  GTK may
+            // defer `scroll_to_mark` until the offscreen target line has been
+            // laid out, so also update the vertical adjustment directly from
+            // the freshly laid-out line position.  Navigation must leave the
+            // viewport at the destination even before the next main-loop pass.
+            view.scroll_to_mark(&self.buffer.get_insert(), 0.0, true, 0.0, 0.5);
+            reveal_line_synchronously(view, &iter);
+        }
     }
+}
+
+fn reveal_line_synchronously(view: &gtk::TextView, iter: &gtk::TextIter) {
+    let Some(adjustment) = view.vadjustment() else {
+        return;
+    };
+    let (line_y, line_height) = view.line_yrange(iter);
+    let page = adjustment.page_size();
+    let lower = adjustment.lower();
+    let max_value = (adjustment.upper() - page).max(lower);
+    if page <= 0.0 || max_value <= lower {
+        return;
+    }
+    // Center the target line vertically when possible, matching the
+    // `scroll_to_mark` alignment used above, and clamp to the scroll range.
+    let center = line_y as f64 + (line_height as f64) / 2.0;
+    let value = (center - page / 2.0).clamp(lower, max_value);
+    adjustment.set_value(value);
 }
 
 impl Drop for LiveBookmarks {
@@ -359,6 +407,7 @@ fn line_of(iter: &gtk::TextIter) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EditorEngine;
 
     // -- LiveBookmarks on a real buffer -------------------------------------
 
@@ -421,6 +470,61 @@ mod tests {
             buffer.insert(&mut buffer.start_iter(), "z\n");
             buffer.end_user_action();
             assert!(buffer_text(&buffer).starts_with("z\n"));
+        });
+    }
+
+    #[test]
+    fn t036_bookmark_navigation_scrolls_view_to_destination() {
+        crate::gtk_thread::run(|| {
+            let text = (0..240)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let engine = crate::SourceEngine::new();
+            engine.load(&text);
+            let marks = LiveBookmarks::attach_with_view(engine.buffer(), engine.view());
+            assert!(marks.toggle(200));
+
+            let window = gtk::Window::new();
+            let scrolled = gtk::ScrolledWindow::new();
+            scrolled.set_child(Some(engine.view()));
+            window.set_child(Some(&scrolled));
+            window.set_default_size(320, 160);
+            window.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..10 {
+                for _ in 0..1000 {
+                    if !context.iteration(false) {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            engine.buffer().place_cursor(&engine.buffer().start_iter());
+            let adjustment = engine
+                .view()
+                .vadjustment()
+                .expect("text view inside a scrolled window has a vadjustment");
+            assert!(
+                adjustment.value().abs() < f64::EPSILON,
+                "starts at the top (value {})",
+                adjustment.value()
+            );
+            assert_eq!(marks.goto_next(), Some(200));
+            assert_eq!(
+                engine
+                    .buffer()
+                    .iter_at_mark(&engine.buffer().get_insert())
+                    .line(),
+                200
+            );
+            assert!(
+                adjustment.value() > 0.0,
+                "bookmark navigation scrolled the viewport to reveal line 200 (value {})",
+                adjustment.value()
+            );
+            window.destroy();
         });
     }
 

@@ -317,11 +317,21 @@ impl SourceCarets {
             })
             .collect();
         if stored.is_empty() {
+            self.clear();
             return vec![self.primary(&text)];
         }
         let carets = normalize(&text, stored.iter().cloned()).unwrap_or_default();
+        if carets.len() <= 1 {
+            // Native edits merged or collapsed the extra carets: drop stale
+            // marks so the ordinary GTK caret/selection is the only one.
+            self.clear();
+            if let Some(only) = carets.first() {
+                let _ = self.set(vec![only.clone()]);
+            }
+            return vec![self.primary(&text)];
+        }
         if carets != stored {
-            // Native edits collapsed or reordered carets: store the merged set.
+            // Native edits reordered carets: store the merged set.
             let _ = self.set(carets.clone());
         }
         carets
@@ -507,6 +517,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)]
     fn t032_normalize_rejects_offsets_inside_turkish_scalars() {
         let t = OVERLAP;
         assert_eq!(

@@ -200,6 +200,15 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("duplicate-line", "_Duplicate Line", Edit, 4, Shell("<Control><Shift>d"), None),
         spec("move-line-up", "Move Line _Up", Edit, 4, Shell("<Control><Shift>up"), None),
         spec("move-line-down", "Move Line _Down", Edit, 4, Shell("<Control><Shift>down"), None),
+        // -- Live selections (rectangular and multiple carets) --
+        spec("add-caret-above", "Add Caret _Above", Edit, 5, Shell("<Control><Alt>up"), None),
+        spec("add-caret-below", "Add Caret _Below", Edit, 5, Shell("<Control><Alt>down"), None),
+        spec("remove-caret", "Remove _Caret", Edit, 5, Shell("<Control><Alt>r"), None),
+        spec("clear-carets", "Clear Extra _Carets", Edit, 5, Binding::None, None),
+        spec("rect-select-up", "Rectangle Select _Up", Edit, 6, Shell("<Control><Alt><Shift>up"), None),
+        spec("rect-select-down", "Rectangle Select _Down", Edit, 6, Shell("<Control><Alt><Shift>down"), None),
+        spec("rect-select-left", "Rectangle Select _Left", Edit, 6, Shell("<Control><Alt><Shift>left"), None),
+        spec("rect-select-right", "Rectangle Select _Right", Edit, 6, Shell("<Control><Alt><Shift>right"), None),
         // -- Folding --
         spec("fold-toggle", "Toggle _Fold", View, 1, Shell("<Control>period"), None),
         spec("fold-all", "Fold _All", View, 1, Binding::None, None),
@@ -211,6 +220,9 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("toggle-bookmark", "Toggle _Bookmark", View, 3, Shell("<Control>f2"), None),
         spec("next-bookmark", "Next _Bookmark", View, 3, Shell("<Control>f3"), None),
         spec("previous-bookmark", "Previous _Bookmark", View, 3, Shell("<Control><Shift>f3"), None),
+        spec("clear-bookmarks", "Clear _Bookmarks", View, 3, Binding::None, None),
+        // -- Smart newline --
+        spec("smart-newline", "Smart Ne_wline", Edit, 3, Binding::Native("Return"), None),
         // -- Wrap and zoom --
         spec("wrap", "_Word Wrap", View, 4, Binding::None, None),
         spec("zoom-in", "Zoom _In", View, 5, Shell("<Control>plus"), None),
