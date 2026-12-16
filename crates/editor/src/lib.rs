@@ -554,3 +554,4 @@ pub mod indent;
 pub mod lines;
 pub mod markers;
 pub mod multicaret;
+pub mod search_marks;
