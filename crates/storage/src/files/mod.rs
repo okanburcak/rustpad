@@ -103,6 +103,18 @@ impl FileState {
         self.format
     }
 
+    pub fn saved_text(&self) -> &str {
+        &self.saved_text
+    }
+
+    /// Adopt a path, saved text and legacy format after a save performed
+    /// through the codec-aware application layer. No file is written here.
+    pub fn adopt_saved(&mut self, path: Option<&Path>, text: &str, format: FileFormat) {
+        self.path = path.map(Path::to_path_buf);
+        self.format = format;
+        self.saved_text = text.to_owned();
+    }
+
     pub fn is_dirty(&self, text: &str) -> bool {
         text != self.saved_text
     }
@@ -136,6 +148,29 @@ impl FileState {
         self.saved_text = text.to_owned();
         Ok(())
     }
+}
+
+/// Whether `path` is an existing file marked read-only. Missing paths are not
+/// reported as read-only so a fresh Save As can create them.
+pub fn is_read_only(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().readonly())
+        .unwrap_or(false)
+}
+
+/// Read the exact bytes of a regular file without decoding them.
+pub fn read_exact(path: &Path) -> Result<Vec<u8>, StorageError> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(not_a_file(path).into());
+    }
+    Ok(fs::read(path)?)
+}
+
+/// Atomically replace (or create) `path` with exact bytes, using the same
+/// permission checks and temporary-file/rename guarantees as `FileStore::save`.
+pub fn write_exact(path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    replace(path, bytes, |file, bytes| file.write_all(bytes))
 }
 
 fn not_a_file(path: &Path) -> io::Error {

@@ -664,6 +664,9 @@ impl TabTransactions for LiveTabs {
             .tabs()
             .tab(expected.document)
             .ok_or(CommandError::WrongDocument)?;
+        if tab.is_read_only() {
+            return Err(CommandError::WrongDocument);
+        }
         tab.engine().replace(expected, edit)
     }
 }
@@ -700,6 +703,7 @@ fn tab_snapshots(shell: &Shell) -> Vec<TabSnapshot> {
         .tabs()
         .tabs()
         .iter()
+        .filter(|tab| !tab.is_read_only())
         .map(|tab| {
             TabSnapshot::new(
                 tab.engine().version(),
@@ -1324,6 +1328,11 @@ impl SearchWiring {
         request: &FindRequest,
     ) -> Result<FindOutcome, SearchError> {
         let tab = shell.current().ok_or(SearchError::InvalidScope)?;
+        if request.action.replaces() && tab.is_read_only() {
+            return Err(SearchError::InvalidQuery(
+                "The document is read-only; nothing was replaced".to_owned(),
+            ));
+        }
         let scope = self.replace_scope(&tab, &request.scope)?;
         let engine: &dyn EditorEngine = tab.engine();
         let query = &request.query;
@@ -1831,7 +1840,9 @@ fn recheck_open_buffers(
         if tabs.is_empty() {
             continue;
         }
-        let reason = if tabs.iter().any(|tab| tab.is_dirty()) {
+        let reason = if tabs.iter().any(|tab| tab.is_read_only()) {
+            Some("open read-only")
+        } else if tabs.iter().any(|tab| tab.is_dirty()) {
             Some("open with unsaved changes")
         } else if !open_versions.is_empty()
             && tabs
@@ -1864,8 +1875,12 @@ fn reload_written(shell: &Shell, reports: &[FileWriteReport]) {
             let path = tab.path().unwrap_or_else(|| report.path.clone());
             if let Ok((state, text)) = FileState::open(store.as_ref(), &path) {
                 tab.load_file(state, &text);
+                let _ = shell.with_conflicts(|manager| {
+                    manager.track_opened(tab.id(), store.as_ref(), &path)
+                });
             }
         }
     }
     shell.tabs().changed();
+    shell.schedule_state_after_change();
 }

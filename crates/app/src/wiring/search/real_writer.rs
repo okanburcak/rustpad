@@ -138,12 +138,12 @@ impl BufferStates for TabBuffers<'_> {
             [] => BufferState::Closed,
             [tab] => BufferState::Open {
                 version: tab.engine().version(),
-                dirty: tab.is_dirty(),
+                dirty: tab.is_dirty() || tab.is_read_only(),
             },
             _ => BufferState::OpenMany {
                 tabs: tabs
                     .iter()
-                    .map(|tab| (tab.engine().version(), tab.is_dirty()))
+                    .map(|tab| (tab.engine().version(), tab.is_dirty() || tab.is_read_only()))
                     .collect(),
             },
         }

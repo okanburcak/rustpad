@@ -18,9 +18,13 @@ use rustpad_storage::files::{FileState, LocalFiles};
 use super::registry::{CommandRegistry, CommandSpec, Handler, MenuSlot};
 use super::tab_host::{Tab, TabHost};
 use crate::appearance::ThemeController;
+use crate::conflicts::{
+    Conflict, ConflictChoice, ConflictManager, DiskVersion, ExternalChange, WriteExpectation,
+    WriteResult,
+};
 use crate::ports::{
-    execute_in_tab, Command, DocumentId, EditorEngine, FileStore, StatusKind, StatusMessage,
-    StatusSink, APP_NAME,
+    execute_in_tab, Command, DocumentId, EditorEngine, FileStore, Language, StatusKind,
+    StatusMessage, StatusSink, APP_NAME,
 };
 
 const SHELL_CSS: &str = include_str!("../../../../resources/shell/shell.css");
@@ -45,6 +49,19 @@ pub struct Shell {
     /// Search wiring (T049). Holds the only strong reference; the wiring
     /// keeps a weak reference back to the shell.
     search: RefCell<Option<Rc<crate::wiring::search::SearchWiring>>>,
+    /// True for the production filesystem shell (`Shell::new`), false for the
+    /// injected in-memory stores used by tests.
+    direct_disk: bool,
+    pub(crate) conflicts: RefCell<ConflictManager>,
+    recents: RefCell<Option<Rc<crate::recents::RecentsWiring>>>,
+    session: RefCell<Option<Rc<crate::session::SessionRuntime>>>,
+    session_messages: RefCell<Vec<String>>,
+    file_modes: RefCell<Option<Rc<crate::wiring::session::FileModesWiring>>>,
+    session_controller: RefCell<Option<Rc<crate::wiring::session::SessionController>>>,
+    /// Documents whose previous save failed because the target was unreadable
+    /// or missing; once the underlying problem is fixed the next retry may
+    /// recreate the file instead of blocking on the stale baseline.
+    retry_after_failed_save: RefCell<std::collections::HashSet<DocumentId>>,
 }
 
 #[derive(Clone, Copy)]
@@ -66,10 +83,11 @@ impl Shell {
     /// filesystem. `window` must be a plain `gtk::Window` (not an
     /// `ApplicationWindow`) because the shell owns the `win` action group.
     pub fn new(window: &gtk::Window) -> Rc<Self> {
-        Self::with_registry(
+        Self::with_registry_impl(
             window,
             CommandRegistry::with_builtin(),
             Rc::new(LocalFiles::new()),
+            true,
         )
     }
 
@@ -79,6 +97,15 @@ impl Shell {
         window: &gtk::Window,
         registry: CommandRegistry,
         store: Rc<dyn FileStore>,
+    ) -> Rc<Self> {
+        Self::with_registry_impl(window, registry, store, false)
+    }
+
+    fn with_registry_impl(
+        window: &gtk::Window,
+        registry: CommandRegistry,
+        store: Rc<dyn FileStore>,
+        direct_disk: bool,
     ) -> Rc<Self> {
         install_css(window);
         let registry = Rc::new(registry);
@@ -158,6 +185,14 @@ impl Shell {
             prompt: RefCell::default(),
             theme: RefCell::default(),
             search: RefCell::default(),
+            direct_disk,
+            conflicts: RefCell::new(ConflictManager::new()),
+            recents: RefCell::default(),
+            session: RefCell::default(),
+            session_messages: RefCell::default(),
+            file_modes: RefCell::default(),
+            session_controller: RefCell::default(),
+            retry_after_failed_save: RefCell::default(),
         });
         shell.connect_signals();
         shell.install_default_handlers();
@@ -266,6 +301,114 @@ impl Shell {
         self.store.clone()
     }
 
+    pub(crate) fn file_store(&self) -> &dyn FileStore {
+        self.store.as_ref()
+    }
+
+    pub(crate) fn uses_direct_disk(&self) -> bool {
+        self.direct_disk
+    }
+
+    pub fn recents(&self) -> Option<Rc<crate::recents::RecentsWiring>> {
+        self.recents.borrow().clone()
+    }
+
+    pub fn attach_recents(&self, recents: Rc<crate::recents::RecentsWiring>) {
+        *self.recents.borrow_mut() = Some(recents);
+    }
+
+    pub fn session(&self) -> Option<Rc<crate::session::SessionRuntime>> {
+        self.session.borrow().clone()
+    }
+
+    pub fn attach_session(&self, runtime: Rc<crate::session::SessionRuntime>) {
+        *self.session.borrow_mut() = Some(runtime);
+    }
+
+    pub fn set_session_messages(&self, messages: Vec<String>) {
+        *self.session_messages.borrow_mut() = messages;
+    }
+
+    pub fn session_messages(&self) -> Vec<String> {
+        self.session_messages.borrow().clone()
+    }
+
+    pub fn show_session_messages(&self) {
+        let messages = self.session_messages();
+        if !messages.is_empty() {
+            self.show_status(StatusKind::Error, messages.join(" "));
+        }
+    }
+
+    pub fn file_modes(&self) -> Option<Rc<crate::wiring::session::FileModesWiring>> {
+        self.file_modes.borrow().clone()
+    }
+
+    pub(crate) fn attach_file_modes(&self, modes: Rc<crate::wiring::session::FileModesWiring>) {
+        *self.file_modes.borrow_mut() = Some(modes);
+    }
+
+    pub fn session_controller(&self) -> Option<Rc<crate::wiring::session::SessionController>> {
+        self.session_controller.borrow().clone()
+    }
+
+    pub(crate) fn attach_session_controller(
+        &self,
+        controller: Rc<crate::wiring::session::SessionController>,
+    ) {
+        *self.session_controller.borrow_mut() = Some(controller);
+    }
+
+    pub fn conflict_manager(&self) -> std::cell::Ref<'_, ConflictManager> {
+        self.conflicts.borrow()
+    }
+
+    pub fn pending_conflicts(&self) -> Vec<Conflict> {
+        self.conflicts
+            .borrow()
+            .pending_conflicts()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn resolve_conflict(&self, document: DocumentId, choice: ConflictChoice) {
+        if let Some(modes) = self.file_modes() {
+            modes.resolve_conflict(document, choice);
+        }
+    }
+
+    pub(crate) fn with_conflicts<R>(&self, run: impl FnOnce(&mut ConflictManager) -> R) -> R {
+        run(&mut self.conflicts.borrow_mut())
+    }
+
+    pub(crate) fn present_conflict(&self, conflict: &Conflict) {
+        if let Some(modes) = self.file_modes() {
+            modes.present_conflict(conflict);
+        } else {
+            self.show_status(
+                StatusKind::Error,
+                format!(
+                    "{} changed on disk; the write was blocked",
+                    conflict.path.display()
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn detect_language(&self, path: &Path, text: &str) -> Option<Language> {
+        self.detector
+            .detect_tab_language(None, path.file_name().and_then(|n| n.to_str()), Some(text))
+            .as_deref()
+            .and_then(Language::from_source_id)
+    }
+
+    pub fn schedule_state_after_change(&self) {
+        if let Some(runtime) = self.session.borrow().as_ref() {
+            runtime.submit_state(&self.tabs);
+        }
+    }
+
     /// Make `tab` the current page (no focus change).
     pub fn show_tab(&self, tab: &Tab) {
         if let Some(index) = self.tabs.notebook().page_num(tab.page()) {
@@ -295,7 +438,9 @@ impl Shell {
     }
 
     /// Open `path` in a tab, reusing a pristine untitled tab. Errors go to
-    /// the status area; nothing is modal.
+    /// the status area; nothing is modal. Launch/go-to-file callers dedupe
+    /// already-open paths; explicit Open may open the same path in another
+    /// tab (the folder-replace preview handles multiple tabs per path).
     pub fn open_path(&self, path: &Path) -> Result<Rc<Tab>, String> {
         match FileState::open(self.store.as_ref(), path) {
             Ok((state, text)) => {
@@ -304,19 +449,30 @@ impl Shell {
                     None => self.tabs.add_untitled(),
                 };
                 tab.load_file(state, &text);
-                let language = self
-                    .detector
-                    .detect_tab_language(
-                        None,
-                        path.file_name().and_then(|n| n.to_str()),
-                        Some(&text),
-                    )
-                    .as_deref()
-                    .and_then(crate::ports::Language::from_source_id);
-                tab.engine().set_language(language);
+                let language = self.detect_language(path, &text);
+                tab.apply_language_choice(&rustpad_session::state::LanguageChoice::Auto, language);
+                let document = tab.id();
+                let _ =
+                    self.conflicts
+                        .borrow_mut()
+                        .track_opened(document, self.store.as_ref(), path);
                 crate::wiring::core::update_language_state(self, tab.engine().language());
+                if let Some(recents) = self.recents.borrow().as_ref() {
+                    if path.exists() || self.direct_disk {
+                        recents.note_opened(path);
+                    }
+                }
                 self.tabs.changed();
-                self.show_status(StatusKind::Info, format!("Opened {}", path.display()));
+                let suffix = if tab.is_read_only() {
+                    " (read-only)"
+                } else {
+                    ""
+                };
+                self.show_status(
+                    StatusKind::Info,
+                    format!("Opened {}{suffix}", path.display()),
+                );
+                self.schedule_state_after_change();
                 self.focus_editor();
                 Ok(tab)
             }
@@ -334,6 +490,10 @@ impl Shell {
         let Some(tab) = self.current() else {
             return;
         };
+        if tab.is_read_only() {
+            self.block_if_read_only("Save");
+            return;
+        }
         if tab.path().is_none() {
             self.choose_save_path();
             return;
@@ -342,22 +502,199 @@ impl Shell {
     }
 
     pub fn save_tab(&self, tab: &Tab, path: Option<&Path>) -> bool {
-        let result = tab.save(self.store.as_ref(), path);
-        self.tabs.changed();
+        self.save_tab_with_expectation(tab, path, None)
+    }
+
+    /// Save with an optional pre-write disk expectation (used by Save As and
+    /// by the conflict manager). The current file is rechecked before every
+    /// write; a changed file blocks the write and opens a conflict prompt.
+    pub fn save_tab_with_expectation(
+        &self,
+        tab: &Tab,
+        path: Option<&Path>,
+        expectation: Option<WriteExpectation>,
+    ) -> bool {
+        if tab.is_read_only() {
+            self.show_status(
+                StatusKind::Error,
+                format!("Cannot save {}: the document is read-only", tab.title()),
+            );
+            self.focus_editor();
+            return false;
+        }
+        if tab.is_following() {
+            self.show_status(
+                StatusKind::Error,
+                format!("Cannot save {} while log following is active", tab.title()),
+            );
+            self.focus_editor();
+            return false;
+        }
+        let target = match path {
+            Some(path) => path.to_path_buf(),
+            None => match tab.path() {
+                Some(path) => path,
+                None => {
+                    self.show_status(
+                        StatusKind::Error,
+                        "Could not save: the document has no file name yet; use Save As".to_owned(),
+                    );
+                    self.focus_editor();
+                    return false;
+                }
+            },
+        };
+        let text = tab.engine().text();
+        let bytes = match tab.encode_for_save() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.show_status(
+                    StatusKind::Error,
+                    format!("Could not save {}: {error}", tab.title()),
+                );
+                self.focus_editor();
+                return false;
+            }
+        };
+        let encoding = tab.document_encoding().save_encoding();
+        let legacy_format = tab.legacy_format_for_encoding(encoding, &text);
+        let store = self.store.clone();
+        let retry_recreate = self.retry_after_failed_save.borrow().contains(&tab.id())
+            && matches!(
+                rustpad_storage::files::read_exact(&target),
+                Err(crate::ports::StorageError::Io(ref error))
+                    if error.kind() == std::io::ErrorKind::NotFound
+            );
+        if retry_recreate {
+            self.retry_after_failed_save.borrow_mut().remove(&tab.id());
+        }
+        let expectation = match expectation {
+            Some(expectation) => expectation,
+            _ if retry_recreate => WriteExpectation::Unconditional,
+            None if path.is_none() => {
+                let baseline = self
+                    .conflicts
+                    .borrow()
+                    .baseline(tab.id())
+                    .filter(|baseline| baseline.path == target)
+                    .cloned();
+                match baseline {
+                    Some(baseline) => WriteExpectation::Unchanged(baseline),
+                    None => WriteExpectation::Unconditional,
+                }
+            }
+            None => WriteExpectation::capture(store.as_ref(), &target)
+                .unwrap_or(WriteExpectation::Unconditional),
+        };
+        let revision = tab.engine().version().revision.0;
+        let result: Result<WriteResult, crate::ports::StorageError> = if let Some(format) =
+            legacy_format
+        {
+            self.conflicts.borrow_mut().save_with_expectation(
+                tab.id(),
+                store.as_ref(),
+                &target,
+                &text,
+                format,
+                expectation.clone(),
+            )
+        } else if self.direct_disk
+            || target
+                .parent()
+                .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+        {
+            let precondition = match &expectation {
+                WriteExpectation::Unconditional => Ok(()),
+                WriteExpectation::Absent => match rustpad_storage::files::read_exact(&target) {
+                    Ok(_) => Err("the target file already exists".to_owned()),
+                    Err(crate::ports::StorageError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                },
+                WriteExpectation::Unchanged(baseline) => {
+                    match crate::conflicts::recheck_disk(store.as_ref(), baseline) {
+                        crate::conflicts::DiskCheck::Unchanged => Ok(()),
+                        crate::conflicts::DiskCheck::Changed(_) => {
+                            Err("the file changed on disk; the write was blocked".to_owned())
+                        }
+                        crate::conflicts::DiskCheck::Removed => {
+                            Err("the file was removed on disk; the write was blocked".to_owned())
+                        }
+                        crate::conflicts::DiskCheck::Unreadable(message) => Err(message),
+                    }
+                }
+            };
+            match precondition {
+                Ok(()) => match rustpad_storage::files::write_exact(&target, &bytes) {
+                    Ok(()) => Ok(WriteResult::Written(DiskVersion {
+                        path: target.clone(),
+                        text: text.clone(),
+                        format: rustpad_storage::FileFormat {
+                            encoding: rustpad_storage::Encoding::Utf8,
+                            line_ending: rustpad_storage::LineEnding::detect(&text),
+                        },
+                    })),
+                    Err(error) => Err(error),
+                },
+                Err(message) => {
+                    self.show_status(StatusKind::Error, format!("Could not save: {message}"));
+                    self.focus_editor();
+                    return false;
+                }
+            }
+        } else {
+            self.show_status(
+                StatusKind::Error,
+                "This file store does not support the selected encoding".to_owned(),
+            );
+            self.focus_editor();
+            return false;
+        };
         let ok = match result {
-            Ok(()) => {
+            Ok(WriteResult::Written(disk)) => {
+                self.retry_after_failed_save.borrow_mut().remove(&tab.id());
+                let fallback_format = legacy_format.unwrap_or(disk.format);
+                tab.commit_saved(&target, &text, encoding, fallback_format, &bytes);
+                self.conflicts.borrow_mut().note_saved(tab.id(), disk);
+                if let Some(modes) = self.file_modes() {
+                    modes.clear_conflict(tab.id());
+                }
+                if let Some(runtime) = self.session.borrow().as_ref() {
+                    runtime.mark_saved(tab, revision);
+                }
+                if let Some(recents) = self.recents.borrow().as_ref() {
+                    recents.note_opened(&target);
+                }
                 let shown = tab.path().map(|p| p.display().to_string());
                 self.show_status(
                     StatusKind::Info,
                     format!("Saved {}", shown.unwrap_or_else(|| tab.title())),
                 );
+                self.schedule_state_after_change();
                 true
             }
+            Ok(WriteResult::Conflict(conflict)) => {
+                if matches!(conflict.change, ExternalChange::Unreadable) {
+                    self.retry_after_failed_save.borrow_mut().insert(tab.id());
+                }
+                let message = format!(
+                    "{} changed on disk; the write was blocked and both versions are kept",
+                    conflict.path.display()
+                );
+                self.show_status(StatusKind::Error, message);
+                self.present_conflict(&conflict);
+                false
+            }
             Err(error) => {
+                self.retry_after_failed_save.borrow_mut().insert(tab.id());
                 self.show_status(StatusKind::Error, format!("Could not save: {error}"));
                 false
             }
         };
+        self.tabs.changed();
         self.focus_editor();
         ok
     }
@@ -528,6 +865,19 @@ impl Shell {
             if shell.busy() {
                 return glib::Propagation::Stop;
             }
+            if let Some(runtime) = shell.session.borrow().as_ref().cloned() {
+                if let Err(error) = runtime.flush(&shell.tabs) {
+                    shell.show_status(
+                        StatusKind::Error,
+                        format!(
+                            "Could not record the session: {error}. \
+                             Your tabs and unsaved text remain open."
+                        ),
+                    );
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
             if shell.any_dirty() {
                 shell.confirm(
                     AfterSave::Quit,
@@ -548,8 +898,25 @@ impl Shell {
         })
     }
 
+    fn block_if_read_only(&self, action: &str) -> bool {
+        if let Some(tab) = self.current() {
+            if tab.is_read_only() {
+                self.show_status(
+                    StatusKind::Error,
+                    format!("{action}: the document is read-only"),
+                );
+                self.focus_editor();
+                return true;
+            }
+        }
+        false
+    }
+
     fn line_action(self: &Rc<Self>, action: rustpad_editor::lines::LineAction) -> Handler {
         self.handler(move |shell| {
+            if shell.block_if_read_only(action.label()) {
+                return;
+            }
             if let Some(tab) = shell.current() {
                 if let Err(error) = rustpad_editor::lines::run(tab.engine(), action) {
                     let label = action.label().replace('_', "");
@@ -610,27 +977,39 @@ impl Shell {
             ),
             (
                 "undo",
-                self.with_buffer(|_, view| {
+                self.with_buffer(|shell, view| {
+                    if shell.block_if_read_only("Undo") {
+                        return;
+                    }
                     let buffer = view.buffer();
                     if buffer.can_undo() {
                         buffer.undo();
                     }
+                    shell.tabs().changed();
                 }),
             ),
             (
                 "redo",
-                self.with_buffer(|_, view| {
+                self.with_buffer(|shell, view| {
+                    if shell.block_if_read_only("Redo") {
+                        return;
+                    }
                     let buffer = view.buffer();
                     if buffer.can_redo() {
                         buffer.redo();
                     }
+                    shell.tabs().changed();
                 }),
             ),
             (
                 "cut",
-                self.with_buffer(|_, view| {
+                self.with_buffer(|shell, view| {
+                    if shell.block_if_read_only("Cut") {
+                        return;
+                    }
                     view.buffer()
                         .cut_clipboard(&view.clipboard(), view.is_editable());
+                    shell.tabs().changed();
                 }),
             ),
             (
@@ -639,9 +1018,13 @@ impl Shell {
             ),
             (
                 "paste",
-                self.with_buffer(|_, view| {
+                self.with_buffer(|shell, view| {
+                    if shell.block_if_read_only("Paste") {
+                        return;
+                    }
                     view.buffer()
                         .paste_clipboard(&view.clipboard(), None, view.is_editable());
+                    shell.tabs().changed();
                 }),
             ),
             (
@@ -767,8 +1150,14 @@ impl Shell {
             defaults.push((
                 command.descriptor().action,
                 self.handler(move |shell| {
+                    if command != Command::Validate
+                        && shell.block_if_read_only(command.descriptor().label)
+                    {
+                        return;
+                    }
                     if let Some(tab) = shell.current() {
                         execute_in_tab(tab.engine(), command, &shell.status);
+                        shell.tabs().changed();
                     }
                 }),
             ));
@@ -830,6 +1219,10 @@ impl Shell {
         let Some(tab) = self.current() else {
             return;
         };
+        if tab.is_read_only() {
+            self.block_if_read_only("Save As");
+            return;
+        }
         if !self.busy() {
             self.ask_path(tab, None);
         }
@@ -859,7 +1252,11 @@ impl Shell {
                     shell.tabs.tab(target),
                     chooser.file().and_then(|file| file.path()),
                 ) {
-                    (Some(tab), Some(path)) => shell.save_tab(&tab, Some(&path)),
+                    (Some(tab), Some(path)) => {
+                        let expectation =
+                            WriteExpectation::capture(shell.store().as_ref(), &path).ok();
+                        shell.save_tab_with_expectation(&tab, Some(&path), expectation)
+                    }
                     _ => {
                         shell.show_status(StatusKind::Error, "Choose a local file for an open tab");
                         false

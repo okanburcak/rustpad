@@ -19,62 +19,79 @@
 mod verification;
 pub use verification::self_test;
 
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
 use gtk::gio;
 use gtk::prelude::*;
 
 use crate::ports::{StatusKind, APP_ID};
-use crate::shell::Shell;
+use crate::shell::{Shell, Tab};
 
 /// Create the GTK application and connect its `activate` and `open` signals.
 ///
-/// Call this from `main` instead of building `Application` directly.
+/// Call this from `main` instead of building `Application` directly. The
+/// session root is `state_root()` so tests can supply a temporary profile
+/// without mutating the environment after GTK starts.
 pub fn build_application() -> gtk::Application {
+    build_application_at(crate::session::state_root())
+}
+
+pub fn build_application_at(session_root: Option<PathBuf>) -> gtk::Application {
     let app = gtk::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
-    // `activate` is emitted when the application starts without file arguments
-    // (or the platform requests a new window).
-    app.connect_activate(|app| {
-        open_files(app, &[]);
-    });
-
-    // `open` is emitted when the application is asked to open one or more files
-    // (via the desktop shell, file manager, or `gio launch`).
-    app.connect_open(|app, files, _hint| {
-        open_files(app, files);
-    });
-
+    let activation_root = session_root.clone();
+    app.connect_activate(move |app| open_files(app, &[], activation_root.as_deref()));
+    app.connect_open(move |app, files, _hint| open_files(app, files, session_root.as_deref()));
     app
 }
 
 /// Create a shell window and open the given files as tabs.
-///
-/// - An empty file list opens one untitled buffer.
-/// - The first successfully opened file reuses a pristine untitled tab (if the
-///   window is fresh and has one).
-/// - Missing paths or remote URIs produce error status messages without
-///   preventing other files from opening.
-/// - The window is presented with the editor focused.
-fn open_files(app: &gtk::Application, files: &[gio::File]) {
-    // We always create exactly one window per `activate` / `open`, because the
-    // GTK application is NON_UNIQUE and each invocation targets a new window.
+fn open_files(app: &gtk::Application, files: &[gio::File], session_root: Option<&Path>) {
     let window = gtk::Window::builder().application(app).build();
-    let shell = main_window(&window);
+    let shell = main_window_at(&window, session_root);
     shell.keep_alive();
-    open_into(&shell, files);
+    let mut messages = shell.session_messages();
+    if session_root.is_none() {
+        messages.push(
+            "Session restore needs an absolute XDG_STATE_HOME or HOME. \
+             Closing still asks before discarding edits."
+                .to_owned(),
+        );
+    }
+    let failures = open_into(&shell, files);
+    if !messages.is_empty() {
+        messages.extend(failures);
+        shell.show_status(StatusKind::Error, messages.join(" · "));
+    }
     shell.present();
 }
 
-fn main_window(window: &gtk::Window) -> std::rc::Rc<Shell> {
+/// Build an isolated shell for the self-test probe (never touches the real
+/// user profile).
+fn main_window(window: &gtk::Window) -> Rc<Shell> {
+    main_window_at(window, None)
+}
+
+/// Build a window with an explicit session profile. `None` is the isolated
+/// mode used by `--self-test`.
+pub fn main_window_at(window: &gtk::Window, session_root: Option<&Path>) -> Rc<Shell> {
     let shell = Shell::new(window);
+    if let Some(root) = session_root {
+        let recent_path = root.join(crate::recents::RECENT_FILE_NAME);
+        let recents = crate::recents::Recents::load(&recent_path).unwrap_or_default();
+        let recents = crate::recents::install_with(&shell, recents);
+        shell.attach_recents(recents);
+    }
     crate::wiring::core::install_wiring(&shell);
     let target = gtk::DropTarget::new(
         gtk::gdk::FileList::static_type(),
         gtk::gdk::DragAction::COPY,
     );
-    let weak = std::rc::Rc::downgrade(&shell);
+    let weak = Rc::downgrade(&shell);
     target.connect_drop(move |_, value, _, _| {
         let (Some(shell), Ok(list)) = (weak.upgrade(), value.get::<gtk::gdk::FileList>()) else {
             return false;
@@ -83,24 +100,55 @@ fn main_window(window: &gtk::Window) -> std::rc::Rc<Shell> {
         true
     });
     shell.tabs().notebook().add_controller(target);
+    if session_root.is_some() {
+        crate::wiring::session::install_session(&shell, session_root);
+        shell.show_session_messages();
+    }
     shell
 }
 
-fn open_into(shell: &Shell, files: &[gio::File]) {
+pub fn open_into(shell: &Shell, files: &[gio::File]) -> Vec<String> {
     let mut failures = Vec::new();
     for file in files {
         match file.path() {
-            Some(path) => {
-                if let Err(message) = shell.open_path(&path) {
-                    failures.push(message);
+            Some(path) => match path_is_open(shell, &path) {
+                Some(tab) => {
+                    if let Some(page) = shell.tabs().notebook().page_num(tab.page()) {
+                        shell.tabs().notebook().set_current_page(Some(page));
+                    }
+                    shell.focus_editor();
                 }
-            }
+                None => {
+                    if let Err(message) = shell.open_path(&path) {
+                        failures.push(message);
+                    }
+                }
+            },
             None => failures.push(format!("Only local files can be opened: {}", file.uri())),
         }
     }
     if !failures.is_empty() {
         shell.show_status(StatusKind::Error, failures.join(" · "));
     }
+    failures
+}
+
+/// Find an existing tab whose path matches the requested path (including
+/// canonicalized spellings).
+fn path_is_open(shell: &Shell, path: &Path) -> Option<Rc<Tab>> {
+    shell.tabs().tabs().into_iter().find(|tab| {
+        let Some(open) = tab.path() else {
+            return false;
+        };
+        if open == path {
+            return true;
+        }
+        let canonical = |value: &Path| std::fs::canonicalize(value).ok();
+        matches!(
+            (canonical(&open), canonical(path)),
+            (Some(open), Some(requested)) if open == requested
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +426,9 @@ mod tests {
     #[test]
     fn t024_build_application_and_activate() {
         gtk_thread::run(|| {
-            let app = build_application();
+            let scratch = Scratch::new("activate-profile");
+            let profile = scratch.path("state");
+            let app = build_application_at(Some(profile));
             let flags = app.flags();
             assert!(!flags.contains(gio::ApplicationFlags::HANDLES_COMMAND_LINE));
             assert!(
@@ -394,9 +444,6 @@ mod tests {
             app.activate();
             pump();
             let launched = app.active_window().expect("activation presents a window");
-            launched
-                .activate_action("win.set-language", Some(&"json".to_variant()))
-                .unwrap();
             assert!(launched.title().unwrap_or_default().contains("Untitled"));
             launched.destroy();
 
@@ -404,6 +451,7 @@ mod tests {
             // shell, check it has an untitled tab.
             let window = gtk::Window::builder().application(&app).build();
             let shell = Shell::new(&window);
+            crate::wiring::core::install_wiring(&shell);
             shell.present();
             pump();
 

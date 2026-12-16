@@ -33,6 +33,9 @@ pub struct EditableView {
     revision: Rc<Cell<u64>>,
     buffer: sourceview5::Buffer,
     view: sourceview5::View,
+    /// When set, all mutating view operations are refused and the GTK view is
+    /// not editable. Loading a file and moving the caret stay allowed.
+    read_only: Cell<bool>,
 }
 
 impl EditableView {
@@ -64,7 +67,20 @@ impl EditableView {
             revision,
             buffer,
             view,
+            read_only: Cell::new(false),
         }
+    }
+
+    /// Enable or disable the read-only guard. While read-only, `replace`,
+    /// `undo` and `redo` refuse to mutate the buffer and the GTK view is made
+    /// non-editable so typing, paste and drop cannot alter the document.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.set(read_only);
+        self.view.set_editable(!read_only);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.get()
     }
 
     /// The underlying GtkSourceView widget.
@@ -129,6 +145,9 @@ impl EditableView {
     /// Apply an edit as exactly one undo unit, only if `expected` matches the
     /// current version. Returns the new version on success.
     pub fn replace(&self, expected: Version, edit: &Edit) -> Result<Version, CommandError> {
+        if self.read_only.get() {
+            return Err(CommandError::InvalidSelection);
+        }
         self.check_version(expected)?;
         let text = self.text();
         text.get(edit.range.clone())
@@ -165,7 +184,7 @@ impl EditableView {
 
     /// Undo the last user action group. Returns false when nothing can be undone.
     pub fn undo(&self) -> bool {
-        if !self.buffer.can_undo() {
+        if self.read_only.get() || !self.buffer.can_undo() {
             return false;
         }
         self.buffer.undo();
@@ -174,7 +193,7 @@ impl EditableView {
 
     /// Redo the last undone user action group. Returns false when nothing can be redone.
     pub fn redo(&self) -> bool {
-        if !self.buffer.can_redo() {
+        if self.read_only.get() || !self.buffer.can_redo() {
             return false;
         }
         self.buffer.redo();

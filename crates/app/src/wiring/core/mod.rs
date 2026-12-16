@@ -36,6 +36,8 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     // Install T034 developer editing actions (indent, outdent, comment,
     // line ops, folding, markers, bookmarks).
     crate::wiring::editing::install_editing(shell);
+    // Re-wrap text-mutating editing actions with the read-only guard.
+    guard_editing_actions(shell);
     // Install the per-tab rectangular/multicaret selection controller.
     crate::wiring::selection::install_selection(shell);
     // Install theme controller and apply to all tabs.
@@ -44,6 +46,131 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     // replacement flow (default backup writer; replaceable via
     // `wiring::search::install_search_with` or `SearchWiring::set_writer`).
     crate::wiring::search::install_search(shell);
+    // T057: Recent files / Reopen Closed. Launch pre-installs a profile-scoped
+    // list when a session profile is available; otherwise use the default.
+    if shell.recents().is_none() {
+        let recents = crate::recents::install(shell);
+        shell.attach_recents(recents);
+    }
+    // T062: Folder browser side panel and workspace actions.
+    crate::workspace::install(shell);
+    // T065: encodings, split views, read-only guards, log following and
+    // shared per-document watchers/conflicts.
+    crate::wiring::session::install_file_modes(shell);
+}
+
+fn guard_editing_actions(shell: &Rc<Shell>) {
+    fn guarded(shell: &Rc<Shell>, action: &'static str, run: impl Fn(&Shell) + 'static) {
+        if shell.registry().spec(action).is_none() {
+            return;
+        }
+        let weak = Rc::downgrade(shell);
+        let handler: crate::shell::Handler = Rc::new(move || {
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if shell.current().is_some_and(|tab| tab.is_read_only()) {
+                shell.show_status(
+                    StatusKind::Error,
+                    format!("{action}: the document is read-only"),
+                );
+                shell.focus_editor();
+                return;
+            }
+            run(&shell);
+        });
+        let _ = shell.registry().set_handler(action, handler);
+    }
+
+    guarded(shell, "indent", |shell| {
+        if let Some(tab) = shell.current() {
+            let buffer = tab.engine().buffer();
+            match rustpad_editor::indent::indent(buffer, 4, true) {
+                Ok(()) => shell.show_status(StatusKind::Info, "Indented"),
+                Err(e) => shell.show_status(StatusKind::Error, format!("Cannot indent: {e}")),
+            }
+            shell.tabs().changed();
+            shell.schedule_state_after_change();
+        }
+        shell.focus_editor();
+    });
+    guarded(shell, "outdent", |shell| {
+        if let Some(tab) = shell.current() {
+            let engine = tab.engine();
+            let before = engine.version();
+            match rustpad_editor::indent::outdent(engine.buffer(), 4, true) {
+                Ok(()) if engine.version() == before => {
+                    shell.show_status(StatusKind::Info, "Nothing to outdent")
+                }
+                Ok(()) => shell.show_status(StatusKind::Info, "Outdented"),
+                Err(e) => shell.show_status(StatusKind::Error, format!("Cannot outdent: {e}")),
+            }
+            shell.tabs().changed();
+            shell.schedule_state_after_change();
+        }
+        shell.focus_editor();
+    });
+    guarded(shell, "toggle-comment", |shell| {
+        if let Some(tab) = shell.current() {
+            let buffer = tab.engine().buffer();
+            let source_id = rustpad_editor::indent::buffer_source_id(buffer);
+            let msg = match rustpad_editor::indent::toggle_comment(buffer, source_id.as_deref()) {
+                Ok(()) => "Comment toggled".to_string(),
+                Err(e) => format!("Cannot toggle comment: {e}"),
+            };
+            shell.show_status(StatusKind::Info, msg);
+            shell.tabs().changed();
+            shell.schedule_state_after_change();
+        }
+        shell.focus_editor();
+    });
+    for action in rustpad_editor::lines::LineAction::ALL {
+        let name = action.action_name();
+        if shell.registry().spec(name).is_none() {
+            continue;
+        }
+        let weak = Rc::downgrade(shell);
+        let handler: crate::shell::Handler = Rc::new(move || {
+            let Some(shell) = weak.upgrade() else {
+                return;
+            };
+            if shell.current().is_some_and(|tab| tab.is_read_only()) {
+                shell.show_status(
+                    StatusKind::Error,
+                    format!("{name}: the document is read-only"),
+                );
+                shell.focus_editor();
+                return;
+            }
+            if let Some(tab) = shell.current() {
+                let label = action.label().replace('_', "");
+                match rustpad_editor::lines::run(tab.engine(), action) {
+                    Ok(Some(_)) => {
+                        shell.show_status(StatusKind::Info, label);
+                        shell.tabs().changed();
+                        shell.schedule_state_after_change();
+                    }
+                    Ok(None) => {
+                        shell.show_status(StatusKind::Info, format!("{label}: nothing to do"))
+                    }
+                    Err(e) => shell.show_status(StatusKind::Error, format!("{label}: {e}")),
+                }
+            }
+            shell.focus_editor();
+        });
+        let _ = shell.registry().set_handler(name, handler);
+    }
+    guarded(shell, "smart-newline", |shell| {
+        if let Some(tab) = shell.current() {
+            match crate::wiring::editing::apply_smart_newline(tab.engine()) {
+                Ok(()) => shell.show_status(StatusKind::Info, "Smart newline"),
+                Err(e) => shell.show_status(StatusKind::Error, format!("Smart newline: {e}")),
+            }
+            shell.tabs().changed();
+            shell.schedule_state_after_change();
+        }
+        shell.focus_editor();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -78,12 +205,14 @@ fn register_language_actions(shell: &Rc<Shell>) {
                 Language::from_source_id(&lid)
             };
             let label = lang.map_or("Plain Text", Language::label);
-            let changed = tab.engine().set_language(lang);
+            let changed = tab.set_language_override(lang);
             if changed {
                 if let Some(action) = shell.actions().lookup_action("set-language") {
                     action.change_state(&lid.to_variant());
                 }
                 shell.show_status(StatusKind::Info, format!("Language: {label}"));
+                shell.tabs().changed();
+                shell.schedule_state_after_change();
             }
             shell.focus_editor();
         }
@@ -104,6 +233,9 @@ fn register_language_actions(shell: &Rc<Shell>) {
                         .action_state("syntax-highlighting")
                         .and_then(|state| state.get::<bool>())
                     {
+                        for pane in tab.split_workspace().map(|w| w.panes()).unwrap_or_default() {
+                            pane.buffer().set_highlight_syntax(enabled);
+                        }
                         tab.engine().buffer().set_highlight_syntax(enabled);
                     }
                 }

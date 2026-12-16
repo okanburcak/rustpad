@@ -15,4 +15,5 @@ pub mod find_dialog;
 pub mod recents;
 pub mod replace_preview;
 pub mod results;
+pub mod session;
 pub mod workspace;
