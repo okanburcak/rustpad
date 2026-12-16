@@ -550,10 +550,10 @@ mod tests {
 pub mod bookmarks;
 pub mod columns;
 pub mod folding;
+pub mod follow;
 pub mod indent;
 pub mod lines;
 pub mod markers;
 pub mod multicaret;
 pub mod search_marks;
 pub mod split;
-pub mod follow;

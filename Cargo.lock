@@ -558,6 +558,7 @@ dependencies = [
  "rustpad-contracts",
  "rustpad-editor",
  "rustpad-search",
+ "rustpad-session",
  "rustpad-storage",
  "rustpad-tools",
  "sourceview5",
@@ -595,6 +596,14 @@ name = "rustpad-search"
 version = "0.3.0"
 dependencies = [
  "pcre2-sys",
+ "rustpad-contracts",
+ "rustpad-storage",
+]
+
+[[package]]
+name = "rustpad-session"
+version = "0.3.0"
+dependencies = [
  "rustpad-contracts",
  "rustpad-storage",
 ]
