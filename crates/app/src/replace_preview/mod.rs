@@ -6,8 +6,15 @@
 //! anything is written. The preview:
 //!
 //! * lists before/after line [`Hunk`]s, per-file replacement counts and a
-//!   [`TargetFingerprint`] (length, FNV-1a 64 content hash and modification
-//!   time) taken from the exact bytes the plan was built from;
+//!   [`TargetFingerprint`] (length, FNV-1a 64 content hash, modification
+//!   time and, on Unix, the device and inode of the opened descriptor) taken
+//!   from the exact bytes the plan was built from;
+//! * reads every target through one non-blocking, read-only descriptor (a
+//!   FIFO swapped in for a file cannot stall the preview), checks the
+//!   descriptor's own metadata and enforces the byte limit while reading, so
+//!   a file that grows after `fstat` is still bounded;
+//! * when a selected folder is given, excludes targets whose canonical path
+//!   resolves outside it ([`ExclusionReason::OutsideRoot`]);
 //! * excludes files open with unsaved changes, files open in a clean tab whose
 //!   buffer no longer equals the disk text, unsupported encodings, binary text,
 //!   oversized and unreadable files, each with an [`ExclusionReason`];
@@ -17,8 +24,10 @@
 //!   state; totals are always recomputed from the selected files.
 //!
 //! The module never opens a file for writing, creating or renaming. Applying
-//! the plan belongs to the folder write step, which must recheck each selected
-//! file with [`PreviewFile::is_current`] (and the open buffer version) first.
+//! the plan belongs to the folder write step (T048
+//! `rustpad_search::replace_files`). [`ReplacePreview::approvals`] translates
+//! the preview, including the selected folder's identity and each file's
+//! device/inode, into the [`ApprovalSet`] that step verifies before writing.
 //! Cancelling a preview ([`ReplacePreview::cancel`]) or cancelling the build
 //! through [`Cancellation`] simply drops the plan, so every target byte stays
 //! unchanged.
@@ -31,15 +40,18 @@ mod hunks;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use rustpad_contracts::Version;
-use rustpad_search::walk::DEFAULT_MAX_FILE_SIZE;
+use rustpad_search::replace_files::{
+    ApprovalSet, ApprovedFile, ContentFingerprint, FileEdit, FileIdentity,
+};
+use rustpad_search::walk::{open_candidate_file, DEFAULT_MAX_FILE_SIZE};
 use rustpad_search::{literal, regex, Cancellation, SearchError, SearchQuery};
 use rustpad_storage::{FileFormat, LoadedText, StorageError};
 
@@ -62,27 +74,47 @@ pub struct TargetFingerprint {
     pub len: u64,
     pub hash: u64,
     pub modified: Option<SystemTime>,
+    /// Unix device and inode of the descriptor the bytes were read from.
+    /// `None` for fingerprints of detached bytes or on other platforms.
+    pub identity: Option<FileIdentity>,
 }
 
 impl TargetFingerprint {
+    /// Fingerprint of detached bytes (no file identity).
     pub fn of_bytes(bytes: &[u8], modified: Option<SystemTime>) -> Self {
         Self {
             len: bytes.len() as u64,
             hash: content_hash(bytes),
             modified,
+            identity: None,
         }
     }
 
-    /// Read `path` (read-only) and fingerprint its current bytes.
+    pub fn with_identity(mut self, identity: Option<FileIdentity>) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// Read `path` (read-only, non-blocking) and fingerprint its bytes and
+    /// the device/inode of the descriptor that was read.
     pub fn read(path: &Path) -> io::Result<Self> {
-        read_target(path, None)
+        read_target(path, None, None)
             .map(|(fingerprint, _)| fingerprint)
             .map_err(ReadFailure::into_io)
     }
 
-    /// Same length and content hash, ignoring modification time.
+    /// Same length and content hash, ignoring modification time and identity.
     pub fn same_content(&self, other: &Self) -> bool {
         self.len == other.len && self.hash == other.hash
+    }
+
+    /// The content part handed to the T048 writer.
+    pub fn content(&self) -> ContentFingerprint {
+        ContentFingerprint {
+            len: self.len,
+            hash: self.hash,
+            modified: self.modified,
+        }
     }
 }
 
@@ -117,6 +149,10 @@ pub enum ExclusionReason {
     },
     /// The pattern exceeded its work limit on this file.
     WorkLimit,
+    /// The canonical target lies outside the selected folder.
+    OutsideRoot {
+        resolved: PathBuf,
+    },
     Unreadable(String),
 }
 
@@ -131,6 +167,11 @@ impl fmt::Display for ExclusionReason {
                 write!(out, "File too large ({len} bytes, limit {limit})")
             }
             Self::WorkLimit => out.write_str("Regular expression exceeded its work limit"),
+            Self::OutsideRoot { resolved } => write!(
+                out,
+                "Resolves outside the selected folder ({})",
+                resolved.display()
+            ),
             Self::Unreadable(detail) => write!(out, "Cannot read file: {detail}"),
         }
     }
@@ -233,10 +274,31 @@ impl PreviewFile {
         self.selected
     }
 
-    /// Re-read the file (read-only) and check that its bytes and modification
-    /// time still match the fingerprint the plan was built from.
+    /// Re-read the file (read-only) and check that its bytes, modification
+    /// time and device/inode still match the fingerprint of the plan.
     pub fn is_current(&self) -> io::Result<bool> {
         Ok(TargetFingerprint::read(&self.path)? == self.fingerprint)
+    }
+
+    /// Translate this row into the toolkit-independent T048 approval,
+    /// carrying the content fingerprint, the device/inode of the descriptor
+    /// the preview read, the encoding, the clean tab version and the
+    /// selection.
+    pub fn to_approved(&self) -> ApprovedFile {
+        let edits = self
+            .edits
+            .iter()
+            .map(|edit| FileEdit::new(edit.range.clone(), edit.replacement.clone()))
+            .collect();
+        ApprovedFile::new(
+            self.path.clone(),
+            self.fingerprint.content(),
+            self.format,
+            edits,
+        )
+        .with_identity(self.fingerprint.identity)
+        .with_open_version(self.open_version)
+        .with_selected(self.selected)
     }
 
     /// The full proposed text (no BOM) for this file given its raw bytes.
@@ -270,12 +332,57 @@ impl PreviewTotals {
 pub struct ReplacePreview {
     query: SearchQuery,
     replacement: String,
+    /// Canonical selected folder, when the preview had one.
+    root: Option<PathBuf>,
+    root_identity: Option<FileIdentity>,
     files: Vec<PreviewFile>,
     excluded: Vec<ExcludedFile>,
     unchanged: Vec<PathBuf>,
 }
 
 impl ReplacePreview {
+    /// Canonical selected folder the targets were checked against.
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// Device/inode of the selected folder at preview time.
+    pub fn root_identity(&self) -> Option<FileIdentity> {
+        self.root_identity
+    }
+
+    /// The T048 approvals for this preview (selected and deselected rows).
+    ///
+    /// With a selected folder there is exactly one set, rooted at the
+    /// canonical folder with its preview-time identity. Without one, files
+    /// are grouped by their canonical parent folder, so each file is still
+    /// confined to the directory the preview read it from.
+    pub fn approvals(&self) -> Vec<ApprovalSet> {
+        if let Some(root) = &self.root {
+            let files = self.files.iter().map(PreviewFile::to_approved).collect();
+            return vec![
+                ApprovalSet::new(root.clone(), files).with_root_identity(self.root_identity)
+            ];
+        }
+        let mut groups: BTreeMap<PathBuf, Vec<ApprovedFile>> = BTreeMap::new();
+        for file in &self.files {
+            let parent = file
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            groups.entry(parent).or_default().push(file.to_approved());
+        }
+        groups
+            .into_iter()
+            .map(|(root, files)| {
+                let identity = FileIdentity::of_path(&root).ok().flatten();
+                ApprovalSet::new(root, files).with_root_identity(identity)
+            })
+            .collect()
+    }
+
     pub fn query(&self) -> &SearchQuery {
         &self.query
     }
@@ -361,21 +468,80 @@ fn label_for(path: &Path, root: Option<&Path>) -> String {
         .to_string()
 }
 
+#[derive(Debug)]
 enum ReadFailure {
     Io(io::Error),
     TooLarge { len: u64, limit: u64 },
+    OutsideRoot(PathBuf),
 }
 
+/// Read at most `limit` bytes from `reader`. The bound is enforced while
+/// reading (one extra byte is requested to detect overflow), so a source
+/// that grows after its size was checked can never be read past the limit.
+fn read_limited(reader: impl Read, limit: Option<u64>) -> Result<Vec<u8>, ReadFailure> {
+    let mut bytes = Vec::new();
+    match limit {
+        Some(limit) => {
+            reader
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(ReadFailure::Io)?;
+            if bytes.len() as u64 > limit {
+                return Err(ReadFailure::TooLarge {
+                    len: bytes.len() as u64,
+                    limit,
+                });
+            }
+        }
+        None => {
+            let mut reader = reader;
+            reader.read_to_end(&mut bytes).map_err(ReadFailure::Io)?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Read one target through a single descriptor.
+///
+/// The descriptor's own metadata decides whether it is a regular file, its
+/// size, modification time and device/inode. With a `root` (canonical
+/// selected folder) the canonical target must lie inside it and still be the
+/// file the descriptor opened. The byte limit is checked against `fstat`
+/// and again while reading.
 fn read_target(
     path: &Path,
     limit: Option<u64>,
+    root: Option<&Path>,
 ) -> Result<(TargetFingerprint, Vec<u8>), ReadFailure> {
-    let metadata = fs::metadata(path).map_err(ReadFailure::Io)?;
+    // Resolve before opening so an outside target is refused without even
+    // opening it (a symlink or FIFO outside the folder cannot stall or be
+    // read); the descriptor itself is checked again after opening.
+    if let Some(root) = root {
+        let resolved = fs::canonicalize(path).map_err(ReadFailure::Io)?;
+        if !resolved.starts_with(root) {
+            return Err(ReadFailure::OutsideRoot(resolved));
+        }
+    }
+    let handle = open_candidate_file(path).map_err(ReadFailure::Io)?;
+    let metadata = handle.metadata().map_err(ReadFailure::Io)?;
     if !metadata.is_file() {
         return Err(ReadFailure::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
         )));
+    }
+    let identity = FileIdentity::of_metadata(&metadata);
+    if let Some(root) = root {
+        let resolved = fs::canonicalize(path).map_err(ReadFailure::Io)?;
+        if !resolved.starts_with(root) {
+            return Err(ReadFailure::OutsideRoot(resolved));
+        }
+        let at_resolved = fs::metadata(&resolved).map_err(ReadFailure::Io)?;
+        if FileIdentity::of_metadata(&at_resolved) != identity {
+            return Err(ReadFailure::Io(io::Error::other(
+                "file was replaced while it was opened",
+            )));
+        }
     }
     if let Some(limit) = limit {
         if metadata.len() > limit {
@@ -385,9 +551,9 @@ fn read_target(
             });
         }
     }
-    let bytes = fs::read(path).map_err(ReadFailure::Io)?;
+    let bytes = read_limited(handle, limit)?;
     Ok((
-        TargetFingerprint::of_bytes(&bytes, metadata.modified().ok()),
+        TargetFingerprint::of_bytes(&bytes, metadata.modified().ok()).with_identity(identity),
         bytes,
     ))
 }
@@ -399,6 +565,10 @@ impl ReadFailure {
             ReadFailure::TooLarge { len, limit } => io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("file too large ({len} bytes, limit {limit})"),
+            ),
+            ReadFailure::OutsideRoot(resolved) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is outside the selected folder", resolved.display()),
             ),
         }
     }
@@ -451,9 +621,23 @@ pub fn build_preview(
         return Err(SearchError::InvalidQuery("Search text is empty".into()));
     }
     let compiled = if request.query.regex {
-        Some(regex::CompiledRegex::compile(&request.query)?)
+        let compiled = regex::CompiledRegex::compile(&request.query)?;
+        compiled.validate_replacement(&request.replacement)?;
+        Some(compiled)
     } else {
         None
+    };
+    // The selected folder must exist; every target is confined to it.
+    let (root, root_identity) = match &request.root {
+        Some(root) => {
+            let metadata = fs::metadata(root).map_err(|_| SearchError::InvalidScope)?;
+            if !metadata.is_dir() {
+                return Err(SearchError::InvalidScope);
+            }
+            let canonical = fs::canonicalize(root).map_err(|_| SearchError::InvalidScope)?;
+            (Some(canonical), FileIdentity::of_metadata(&metadata))
+        }
+        None => (None, None),
     };
     let open: Vec<(PathBuf, &OpenBuffer)> = open
         .iter()
@@ -468,6 +652,8 @@ pub fn build_preview(
     let mut preview = ReplacePreview {
         query: request.query.clone(),
         replacement: request.replacement.clone(),
+        root: root.clone(),
+        root_identity,
         files: Vec::new(),
         excluded: Vec::new(),
         unchanged: Vec::new(),
@@ -475,7 +661,27 @@ pub fn build_preview(
 
     for path in candidates {
         cancel.check()?;
-        let key = path_key(&path);
+        // Confinement is checked before canonical-path deduplication: a
+        // symlink inside the folder that points outside must not swallow the
+        // diagnostic for the outside candidate it aliases (nor vice versa).
+        let resolved = match fs::canonicalize(&path) {
+            Ok(resolved) => {
+                if let Some(root) = root.as_deref() {
+                    if !resolved.starts_with(root) {
+                        preview.excluded.push(ExcludedFile {
+                            path: path.clone(),
+                            reason: ExclusionReason::OutsideRoot {
+                                resolved: resolved.clone(),
+                            },
+                        });
+                        continue;
+                    }
+                }
+                Some(resolved)
+            }
+            Err(_) => None,
+        };
+        let key = resolved.unwrap_or_else(|| path_key(&path));
         if !seen.insert(key.clone()) {
             continue;
         }
@@ -495,10 +701,15 @@ pub fn build_preview(
             });
             continue;
         }
-        let (fingerprint, bytes) = match read_target(&path, request.max_file_size) {
+        let (fingerprint, bytes) = match read_target(&path, request.max_file_size, root.as_deref())
+        {
             Ok(read) => read,
             Err(ReadFailure::TooLarge { len, limit }) => {
                 exclude(ExclusionReason::TooLarge { len, limit });
+                continue;
+            }
+            Err(ReadFailure::OutsideRoot(resolved)) => {
+                exclude(ExclusionReason::OutsideRoot { resolved });
                 continue;
             }
             Err(ReadFailure::Io(error)) => {

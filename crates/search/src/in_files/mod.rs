@@ -28,7 +28,6 @@
 //!   same text the storage/editor layer produces when the file is opened.
 
 use std::fmt;
-use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -38,7 +37,7 @@ use std::thread;
 use rustpad_storage::{Encoding, LoadedText, StorageError};
 
 use crate::regex::CompiledRegex;
-use crate::walk::{self, SkipReason, SkippedFile, WalkOptions};
+use crate::walk::{self, open_candidate_file, SkipReason, SkippedFile, WalkOptions};
 use crate::{Cancellation, SearchError, SearchHit, SearchQuery, SearchScope, SearchTarget};
 
 /// Default number of hits emitted per batch.
@@ -806,48 +805,6 @@ enum CandidateContent {
     Text(String),
     Unsupported(UnsupportedReason),
     Io(String),
-}
-
-fn open_candidate_file(path: &Path) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        // A concurrent rename can replace a candidate with a FIFO between the
-        // walk and the search. O_NONBLOCK keeps that open from stalling; the
-        // opened descriptor is rechecked with metadata before reading.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        const O_NONBLOCK: i32 = 0x0004;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        const O_NONBLOCK: i32 = 0;
-
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open(path)
-    }
-    #[cfg(not(unix))]
-    {
-        File::open(path)
-    }
 }
 
 /// Re-read a candidate with a bounded buffer and cancellation checks. The

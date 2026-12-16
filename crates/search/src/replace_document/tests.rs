@@ -192,6 +192,23 @@ fn t043_invalid_expressions_produce_no_edit() {
         ),
         Err(ReplaceError::Search(SearchError::InvalidReplacement(_)))
     ));
+    // Template validation does not depend on finding at least one match.
+    assert!(matches!(
+        plan_replace_all(buffer.snapshot(), &regex(r"z(\d)"), "$2", &scope, &cancel()),
+        Err(ReplaceError::Search(SearchError::InvalidReplacement(_)))
+    ));
+    assert!(matches!(
+        plan_replace_one(
+            buffer.snapshot(),
+            &regex(r"z(\d)"),
+            "$2",
+            &scope,
+            0..2,
+            true,
+            &cancel()
+        ),
+        Err(ReplaceError::Search(SearchError::InvalidReplacement(_)))
+    ));
     assert_eq!(buffer.text, original);
     assert!(buffer.undo.is_empty());
     assert_eq!(buffer.revision, 1);

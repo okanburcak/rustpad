@@ -461,6 +461,9 @@ pub fn preview_replacements(
     cancel: &Cancellation,
 ) -> Result<ReplacementPreview, SearchError> {
     cancel.check()?;
+    if results.query.regex {
+        regex::validate_replacement(&results.query, replacement)?;
+    }
     let mut tabs = Vec::with_capacity(results.tabs.len());
     for tab in &results.tabs {
         cancel.check()?;

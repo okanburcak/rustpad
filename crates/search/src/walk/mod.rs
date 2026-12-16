@@ -744,14 +744,18 @@ enum ProbeError {
     Skip(SkipReason),
 }
 
-fn open_probe_file(path: &Path) -> io::Result<File> {
+/// Open a candidate file read-only with `O_NONBLOCK` on Unix.
+///
+/// A concurrent rename can replace the inspected regular file with a FIFO
+/// between metadata lookup and open. The non-blocking flag keeps that open
+/// from stalling; callers recheck the opened descriptor before reading. This
+/// is shared by the walker (T039), folder search (T045), the preview (T047)
+/// and the folder writer's read checks (T048).
+pub fn open_candidate_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        // A concurrent rename can replace the inspected regular file with a
-        // FIFO between metadata lookup and open. O_NONBLOCK keeps that open
-        // from stalling; the descriptor is rechecked before any read.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const O_NONBLOCK: i32 = 0o4000;
         #[cfg(any(
@@ -793,7 +797,7 @@ fn read_probe(
     cancel: &Cancellation,
 ) -> Result<(Vec<u8>, u64), ProbeError> {
     cancel_check(cancel)?;
-    let file = open_probe_file(path).map_err(ProbeError::Io)?;
+    let file = open_candidate_file(path).map_err(ProbeError::Io)?;
     // Inspect the opened descriptor, not the pathname again: the pathname may
     // have been swapped during open. Symlink following happened intentionally
     // in open(), matching the walker's symlink file rules.

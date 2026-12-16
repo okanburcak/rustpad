@@ -444,6 +444,203 @@ fn t047_fingerprint_detects_later_changes() {
 }
 
 #[test]
+fn t047_fingerprints_and_bounded_reads() {
+    use rustpad_search::replace_files::{
+        apply_approved, ApplyOptions, FileStatus, NoOpenBuffers, SkipReason,
+    };
+    use std::io;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // The byte limit is enforced while reading, not only from metadata: an
+    // endless source stops one byte past the limit.
+    match read_limited(io::repeat(b'x'), Some(64)) {
+        Err(ReadFailure::TooLarge { len, limit }) => {
+            assert_eq!((len, limit), (65, 64));
+        }
+        other => panic!("unbounded source must be cut off: {other:?}"),
+    }
+    assert_eq!(
+        read_limited(&b"12345678"[..], Some(8)).unwrap(),
+        b"12345678".to_vec()
+    );
+    assert!(matches!(
+        read_limited(&b"123456789"[..], Some(8)),
+        Err(ReadFailure::TooLarge { len: 9, limit: 8 })
+    ));
+
+    let dir = TempDir::new("identity");
+    let outside = TempDir::new("outside");
+    let a = dir.write("a.txt", b"beta one\n");
+    let c = dir.write("c.txt", b"beta two\n");
+    let big = dir.write("big.txt", b"beta beta beta beta\n");
+    let foreign = outside.write("foreign.txt", b"beta outside\n");
+    let canonical_root = fs::canonicalize(&dir.0).unwrap();
+
+    // The fingerprint carries the device and inode of the read descriptor.
+    let fingerprint = TargetFingerprint::read(&a).unwrap();
+    assert_eq!(fingerprint.len, 9);
+    assert_eq!(fingerprint.hash, content_hash(b"beta one\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(&a).unwrap();
+        assert_eq!(
+            fingerprint.identity,
+            Some(FileIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        );
+        assert_ne!(
+            fingerprint.identity,
+            TargetFingerprint::read(&c).unwrap().identity,
+            "distinct files have distinct identities"
+        );
+    }
+
+    let mut files = vec![a.clone(), c.clone(), big.clone(), foreign.clone()];
+    let mut link = None;
+    let mut fifo = None;
+    #[cfg(unix)]
+    {
+        // A symlink inside the folder whose canonical target is outside it.
+        let path = dir.0.join("link.txt");
+        std::os::unix::fs::symlink(&foreign, &path).unwrap();
+        files.push(path.clone());
+        link = Some(path);
+        // A FIFO with no writer: a blocking open would hang forever.
+        let path = dir.0.join("pipe.txt");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        files.push(path.clone());
+        fifo = Some(path);
+    }
+    let before = snapshot(&[a.as_path(), c.as_path(), big.as_path(), foreign.as_path()]);
+
+    let request = PreviewRequest::new(literal("beta"), "gamma", files)
+        .with_root(&dir.0)
+        .with_max_file_size(Some(16));
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(build_preview(&request, &[], &Cancellation::default()));
+    });
+    let preview = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("preview reads must not block on a FIFO")
+        .unwrap();
+
+    let included: Vec<&Path> = preview.files().iter().map(PreviewFile::path).collect();
+    assert_eq!(included, vec![a.as_path(), c.as_path()]);
+    let reason = |path: &Path| {
+        preview
+            .excluded()
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.reason.clone())
+            .unwrap_or_else(|| panic!("{} not excluded", path.display()))
+    };
+    assert_eq!(
+        reason(&big),
+        ExclusionReason::TooLarge { len: 20, limit: 16 }
+    );
+    let canonical_foreign = fs::canonicalize(&foreign).unwrap();
+    assert_eq!(
+        reason(&foreign),
+        ExclusionReason::OutsideRoot {
+            resolved: canonical_foreign.clone()
+        }
+    );
+    if let Some(link) = &link {
+        assert_eq!(
+            reason(link),
+            ExclusionReason::OutsideRoot {
+                resolved: canonical_foreign.clone()
+            }
+        );
+    }
+    if let Some(fifo) = &fifo {
+        assert!(matches!(reason(fifo), ExclusionReason::Unreadable(_)));
+    }
+    assert_eq!(
+        preview.excluded().len(),
+        2 + 2 * usize::from(link.is_some())
+    );
+    assert_eq!(preview.root(), Some(canonical_root.as_path()));
+    assert_eq!(
+        preview.root_identity(),
+        FileIdentity::of_path(&dir.0).unwrap()
+    );
+
+    // The approved identity reaches the T048 approval unchanged.
+    let file_a = preview.file(&a).unwrap();
+    assert_eq!(file_a.fingerprint(), fingerprint);
+    let approvals = preview.approvals();
+    assert_eq!(approvals.len(), 1);
+    let approval = &approvals[0];
+    assert_eq!(approval.root, canonical_root);
+    assert_eq!(approval.root_identity, preview.root_identity());
+    assert_eq!(approval.files.len(), 2);
+    let approved_a = approval.files.iter().find(|f| f.path == a).unwrap();
+    assert_eq!(approved_a.identity, fingerprint.identity);
+    assert_eq!(approved_a.fingerprint, fingerprint.content());
+    assert_eq!(approved_a.format, file_a.format());
+    assert!(approved_a.selected);
+    assert_eq!(approved_a.edits.len(), 1);
+    assert_eq!(approved_a.edits[0].range, 0..4);
+    assert_eq!(approved_a.edits[0].replacement, "gamma");
+    assert_eq!(
+        snapshot(&[a.as_path(), c.as_path(), big.as_path(), foreign.as_path()]),
+        before
+    );
+
+    #[cfg(unix)]
+    {
+        // Swap a.txt for a different inode with identical bytes: the content
+        // still matches, but the identity does not, so neither the preview
+        // nor the T048 writer accepts it.
+        let swapped = dir.write("a.txt.new", b"beta one\n");
+        fs::rename(&swapped, &a).unwrap();
+        let after_swap = TargetFingerprint::read(&a).unwrap();
+        assert!(after_swap.same_content(&fingerprint));
+        assert_ne!(after_swap.identity, fingerprint.identity);
+        assert!(!file_a.is_current().unwrap());
+
+        let backups = TempDir::new("identity-backups");
+        let report = apply_approved(
+            approval,
+            &ApplyOptions::new(&backups.0),
+            &NoOpenBuffers,
+            &Cancellation::default(),
+        );
+        assert_eq!(report.selected(), 2);
+        let outcome_a = report.outcome(&a).unwrap();
+        assert!(
+            matches!(
+                outcome_a.status,
+                FileStatus::Skipped(SkipReason::IdentityChanged { expected, .. })
+                    if expected == fingerprint.identity
+            ),
+            "{:?}",
+            outcome_a.status
+        );
+        assert_eq!(fs::read(&a).unwrap(), b"beta one\n");
+        assert!(matches!(
+            report.outcome(&c).unwrap().status,
+            FileStatus::Replaced {
+                replacements: 1,
+                ..
+            }
+        ));
+        assert_eq!(fs::read(&c).unwrap(), b"gamma two\n");
+        assert_eq!(fs::read(&foreign).unwrap(), b"beta outside\n");
+    }
+}
+
+#[test]
 fn t047_duplicates_and_query_errors() {
     let dir = TempDir::new("dupes");
     let a = dir.write("a.txt", b"beta\n");

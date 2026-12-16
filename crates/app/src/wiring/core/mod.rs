@@ -40,6 +40,10 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     crate::wiring::selection::install_selection(shell);
     // Install theme controller and apply to all tabs.
     wire_appearance(shell);
+    // T049: Find dialog, results panel, search shortcuts and the folder
+    // replacement flow (default backup writer; replaceable via
+    // `wiring::search::install_search_with` or `SearchWiring::set_writer`).
+    crate::wiring::search::install_search(shell);
 }
 
 // ---------------------------------------------------------------------------

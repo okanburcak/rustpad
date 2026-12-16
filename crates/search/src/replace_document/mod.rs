@@ -426,6 +426,9 @@ pub fn plan_replace_all(
 ) -> Result<Option<ReplacePlan>, ReplaceError> {
     let range = scope.resolve(snapshot.text)?;
     let matches = find_matches(snapshot, query, scope, cancel)?;
+    if query.regex {
+        regex::validate_replacement(query, replacement)?;
+    }
     let mut edits = Vec::with_capacity(matches.len());
     for (count, matched) in matches.iter().enumerate() {
         if count % 1024 == 0 {
@@ -473,6 +476,9 @@ pub fn plan_replace_one(
     validate_current(snapshot.text, &current)?;
     let range = scope.resolve(snapshot.text)?;
     let matches = find_matches(snapshot, query, scope, cancel)?;
+    if query.regex {
+        regex::validate_replacement(query, replacement)?;
+    }
     if let Some(matched) = matches.iter().find(|m| m.range == current) {
         let edit = edit_for(snapshot.text, query, matched, replacement)?;
         return Ok(ReplaceOneOutcome::Replace(ReplacePlan {

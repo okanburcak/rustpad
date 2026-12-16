@@ -209,6 +209,12 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("rect-select-down", "Rectangle Select _Down", Edit, 6, Shell("<Control><Alt><Shift>down"), None),
         spec("rect-select-left", "Rectangle Select _Left", Edit, 6, Shell("<Control><Alt><Shift>left"), None),
         spec("rect-select-right", "Rectangle Select _Right", Edit, 6, Shell("<Control><Alt><Shift>right"), None),
+        // -- Search (T049). F3/Shift+F3 are free: bookmarks use Ctrl+F3. --
+        spec("find", "_Find…", Edit, 7, Shell("<Control>f"), None),
+        spec("find-next", "Find _Next", Edit, 7, Shell("F3"), None),
+        spec("find-previous", "Find Pre_vious", Edit, 7, Shell("<Shift>F3"), None),
+        spec("replace", "_Replace…", Edit, 7, Shell("<Control>h"), None),
+        spec("find-in-files", "Find in F_iles…", Edit, 7, Shell("<Control><Shift>f"), None),
         // -- Folding --
         spec("fold-toggle", "Toggle _Fold", View, 1, Shell("<Control>period"), None),
         spec("fold-all", "Fold _All", View, 1, Binding::None, None),
@@ -575,6 +581,34 @@ mod tests {
             registry.set_handler("missing", Rc::new(|| {})),
             Err(RegistryError::UnknownAction(_))
         ));
+    }
+
+    #[test]
+    fn t049_search_commands_own_distinct_shortcuts() {
+        let registry = CommandRegistry::with_builtin();
+        for (keys, action) in [
+            ("<Primary>f", "find"),
+            ("F3", "find-next"),
+            ("<Shift>F3", "find-previous"),
+            ("<Control>h", "replace"),
+            ("<Control><Shift>F", "find-in-files"),
+            ("<Control>F3", "next-bookmark"),
+            ("<Control><Shift>F3", "previous-bookmark"),
+        ] {
+            assert_eq!(registry.resolve(keys).unwrap().action, action, "{keys}");
+        }
+        let shell_keys = registry.shell_accelerators();
+        for action in [
+            "find",
+            "find-next",
+            "find-previous",
+            "replace",
+            "find-in-files",
+        ] {
+            assert!(shell_keys.iter().any(|(a, _)| *a == action), "{action}");
+            assert_eq!(registry.spec(action).unwrap().menu, MenuSlot::Edit);
+            assert!(registry.spec(action).unwrap().toolbar_icon.is_none());
+        }
     }
 
     #[test]

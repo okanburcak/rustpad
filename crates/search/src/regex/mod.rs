@@ -222,6 +222,21 @@ impl CompiledRegex {
         &self.names
     }
 
+    /// Check `replacement` against this pattern without needing a match.
+    /// Invalid templates are rejected even when a search finds nothing.
+    pub fn validate_replacement(&self, replacement: &str) -> Result<(), SearchError> {
+        let mut groups = Vec::with_capacity(self.capture_count + 1);
+        for _ in 0..=self.capture_count {
+            groups.push(Some(0..0));
+        }
+        let matched = CapturedMatch {
+            range: 0..0,
+            groups,
+            names: self.names.clone(),
+        };
+        expand_replacement("", &matched, replacement).map(|_| ())
+    }
+
     /// Find all matches in `text` within `scope`. Offsets are absolute.
     pub fn find_all(
         &self,
@@ -607,6 +622,11 @@ fn validate_scope(text: &str, scope: &Range<usize>) -> Result<(), SearchError> {
 
 fn scalar_len_at(text: &str, at: usize) -> usize {
     text[at..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// Validate a replacement template against `query` without a document.
+pub fn validate_replacement(query: &SearchQuery, replacement: &str) -> Result<(), SearchError> {
+    CompiledRegex::compile(query)?.validate_replacement(replacement)
 }
 
 /// Expand `replacement` for one match. See the module docs for the syntax.

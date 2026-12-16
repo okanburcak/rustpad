@@ -418,7 +418,13 @@ mod tests {
 
         model.submit(FindAction::FindAll);
         let third = mock.last().id;
+        assert_eq!(model.status().unwrap().text, "Searching…");
         model.close();
+        assert_eq!(
+            model.status().unwrap().text,
+            "Search cancelled",
+            "closing restores the last settled status"
+        );
         assert!(!model.complete(third, Ok(FindOutcome::Listed { matches: 5 })));
     }
 

@@ -42,6 +42,9 @@ pub struct Shell {
     chooser: RefCell<Option<gtk::FileChooserNative>>,
     pub(crate) prompt: RefCell<Option<gtk::MessageDialog>>,
     theme: RefCell<Option<Rc<ThemeController>>>,
+    /// Search wiring (T049). Holds the only strong reference; the wiring
+    /// keeps a weak reference back to the shell.
+    search: RefCell<Option<Rc<crate::wiring::search::SearchWiring>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +157,7 @@ impl Shell {
             chooser: RefCell::default(),
             prompt: RefCell::default(),
             theme: RefCell::default(),
+            search: RefCell::default(),
         });
         shell.connect_signals();
         shell.install_default_handlers();
@@ -246,6 +250,27 @@ impl Shell {
 
     pub fn set_theme_controller(&self, ctrl: Rc<ThemeController>) {
         *self.theme.borrow_mut() = Some(ctrl);
+    }
+
+    /// The installed search wiring, if any (see `wiring::search`).
+    pub fn search(&self) -> Option<Rc<crate::wiring::search::SearchWiring>> {
+        self.search.borrow().clone()
+    }
+
+    pub(crate) fn set_search(&self, search: Rc<crate::wiring::search::SearchWiring>) {
+        *self.search.borrow_mut() = Some(search);
+    }
+
+    /// The file store used for opening and saving tabs.
+    pub fn store(&self) -> Rc<dyn FileStore> {
+        self.store.clone()
+    }
+
+    /// Make `tab` the current page (no focus change).
+    pub fn show_tab(&self, tab: &Tab) {
+        if let Some(index) = self.tabs.notebook().page_num(tab.page()) {
+            self.tabs.notebook().set_current_page(Some(index));
+        }
     }
 
     pub fn current(&self) -> Option<Rc<Tab>> {

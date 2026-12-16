@@ -230,6 +230,8 @@ pub struct FindDialogModel {
     query_history: History,
     replacement_history: History,
     status: Option<Status>,
+    /// Last completed status, restored when a pending request is dismissed.
+    settled_status: Option<Status>,
     query_error: Option<String>,
     replacement_error: Option<String>,
     next_id: u64,
@@ -257,6 +259,7 @@ impl FindDialogModel {
             query_history: History::new(limit),
             replacement_history: History::new(limit),
             status: None,
+            settled_status: None,
             query_error: None,
             replacement_error: None,
             next_id: 1,
@@ -280,6 +283,7 @@ impl FindDialogModel {
     pub fn open(&mut self, context: &FindContext) {
         self.open = true;
         self.status = None;
+        self.settled_status = None;
         self.query_error = None;
         self.replacement_error = None;
         self.query_history.reset_navigation();
@@ -305,6 +309,9 @@ impl FindDialogModel {
     /// Hide the dialog. Choices and histories stay; a background request is
     /// no longer reported.
     pub fn close(&mut self) {
+        if self.pending.is_some() {
+            self.status = self.settled_status.clone();
+        }
         self.open = false;
         self.pending = None;
         self.query_history.reset_navigation();
@@ -488,7 +495,9 @@ impl FindDialogModel {
     pub fn clear_history(&mut self) {
         self.query_history.clear();
         self.replacement_history.clear();
-        self.status = Some(Status::info("History cleared"));
+        let status = Status::info("History cleared");
+        self.settled_status = Some(status.clone());
+        self.status = Some(status);
     }
 
     /// Show an older entry in `field`. Returns whether the text changed.
@@ -627,15 +636,15 @@ impl FindDialogModel {
         };
         let mut record_query = true;
         let mut record_replacement = request.replacement.is_some();
-        self.status = Some(match result {
-            Ok(FindOutcome::Started) => Status::info("Searching…"),
+        let (status, settled) = match result {
+            Ok(FindOutcome::Started) => (Status::info("Searching…"), false),
             Ok(outcome) => {
                 self.pending = None;
-                outcome_status(&outcome)
+                (outcome_status(&outcome), true)
             }
             Err(error) => {
                 self.pending = None;
-                match error {
+                let status = match error {
                     SearchError::InvalidQuery(message) => {
                         record_query = false;
                         record_replacement = false;
@@ -659,9 +668,14 @@ impl FindDialogModel {
                     )),
                     SearchError::Cancelled => Status::info("Search cancelled"),
                     SearchError::MatchLimit => Status::error(SearchError::MatchLimit.to_string()),
-                }
+                };
+                (status, true)
             }
-        });
+        };
+        if settled {
+            self.settled_status = Some(status.clone());
+        }
+        self.status = Some(status);
         if record_query {
             self.query_history.record(&request.query.text);
         }
