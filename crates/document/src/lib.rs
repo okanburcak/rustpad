@@ -295,3 +295,4 @@ mod tests {
         assert_eq!(d.revision(), branch);
     }
 }
+pub mod readonly;

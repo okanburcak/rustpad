@@ -12,3 +12,7 @@ pub mod appearance;
 pub mod find_dialog;
 pub mod replace_preview;
 pub mod results;
+pub mod recents;
+pub mod encoding;
+pub mod conflicts;
+pub mod workspace;

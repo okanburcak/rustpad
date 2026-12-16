@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustpad-session.workspace = true
 rustpad-search.workspace = true
 rustpad-contracts.workspace = true
 rustpad-storage.workspace = true

@@ -15,6 +15,7 @@ publish = false
 #   contracts, document, tools, gtk, sourceview5 <- editor
 #   everything <- app (binary `rustpad`)
 [workspace.dependencies]
+rustpad-session = { path = "crates/session" }
 rustpad-search = { path = "crates/search" }
 rustpad-contracts = { path = "crates/contracts" }
 
