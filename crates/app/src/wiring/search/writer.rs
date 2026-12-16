@@ -1,33 +1,19 @@
-//! The injectable final writer for confirmed folder replacements (T049).
+//! Reports and the injectable folder-writer seam (T049/T051).
 //!
-//! The shell builds a read-only [`ReplacePreview`], shows it for explicit
-//! per-file confirmation and hands the *same* preview (same selected paths,
-//! same fingerprints) to a [`FolderWriter`]. The writer is the only component
-//! that opens target files for writing, so a dedicated folder-write
-//! implementation can replace [`BackupWriter`] through
-//! `install_search_with` / `SearchWiring::set_writer` without touching the UI.
+//! Production folder replacement no longer uses a temporary writer in this
+//! module: the default GTK shell calls the real T048
+//! `rustpad_search::replace_files::apply_approved` implementation through
+//! `real_writer::apply_preview`, using the root/file identities captured by
+//! the actual preview, the current clean/dirty tab revisions, and a private
+//! persistent backup state directory.
 //!
-//! Writer contract:
-//! * write only `preview.selected_files()`;
-//! * re-read each file and compare it with `PreviewFile::fingerprint` (bytes,
-//!   modification time and device/inode) immediately before writing; skip
-//!   changed or replaced files;
-//! * keep the detected encoding, BOM and line endings (`PreviewFile::format`
-//!   and the original text between edits);
-//! * keep a recoverable backup of the original bytes;
-//! * report one accurate [`FileWriteReport`] per selected file.
-//!
-//! [`BackupWriter`] does not reimplement any of this: it translates the
-//! preview with [`ReplacePreview::approvals`] (selected folder identity and
-//! each file's approved device/inode included) and runs the T048
-//! [`replace_files::apply_approved`] step. Open buffers are rechecked by the
-//! wiring right before the writer is called.
+//! [`FolderWriter`] remains the injection point for tests and for a custom
+//! final writer installed through `install_search_with` /
+//! `SearchWiring::set_writer`. The old temporary-directory `BackupWriter` is
+//! kept only under `cfg(test)` so the earlier T049 regression test keeps its
+//! meaning without shipping in production.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-
-use rustpad_search::replace_files::{self, ApplyOptions, FileStatus, NoOpenBuffers};
-use rustpad_search::Cancellation;
+use std::path::PathBuf;
 
 use crate::replace_preview::ReplacePreview;
 
@@ -66,13 +52,23 @@ pub trait FolderWriter {
     fn write(&self, preview: &ReplacePreview) -> Vec<FileWriteReport>;
 }
 
-/// Default writer: the T048 approved-folder write (root, identity and byte
-/// recheck, verified backup with manifest, atomic replace).
+#[cfg(test)]
+use rustpad_search::replace_files::{self, ApplyOptions, FileStatus, NoOpenBuffers};
+#[cfg(test)]
+use rustpad_search::Cancellation;
+#[cfg(test)]
+use std::collections::HashMap;
+#[cfg(test)]
+use std::path::Path;
+
+/// Test-only legacy writer used by the T049 regression test.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct BackupWriter {
     backup_root: PathBuf,
 }
 
+#[cfg(test)]
 impl BackupWriter {
     /// Backups go to a fresh session folder below `backup_root`.
     pub fn new(backup_root: impl Into<PathBuf>) -> Self {
@@ -81,16 +77,12 @@ impl BackupWriter {
         }
     }
 
-    /// Backups below the system temporary folder.
-    pub fn in_temp_dir() -> Self {
-        Self::new(std::env::temp_dir().join("rustpad-replace-backups"))
-    }
-
     pub fn backup_root(&self) -> &Path {
         &self.backup_root
     }
 }
 
+#[cfg(test)]
 fn report_status(status: FileStatus) -> FileWriteStatus {
     match status {
         FileStatus::Replaced {
@@ -108,11 +100,10 @@ fn report_status(status: FileStatus) -> FileWriteStatus {
     }
 }
 
+#[cfg(test)]
 impl FolderWriter for BackupWriter {
     fn write(&self, preview: &ReplacePreview) -> Vec<FileWriteReport> {
         let mut options = ApplyOptions::new(self.backup_root.clone());
-        // The preview applied its own size bound; the T048 read is bounded
-        // by the approved length.
         options.max_file_size = None;
         let cancel = Cancellation::default();
         let mut statuses: HashMap<PathBuf, FileStatus> = HashMap::new();

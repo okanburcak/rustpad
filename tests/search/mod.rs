@@ -521,7 +521,9 @@ fn decode_hex(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     assert_eq!(bytes.len() % 2, 0, "hex text must have even length");
     bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (hex_digit(pair[0]) << 4) | hex_digit(pair[1]))
         .collect()
 }

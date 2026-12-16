@@ -438,10 +438,22 @@ impl TabReplacementPlan {
 /// Replacement preview for every tab with matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplacementPreview {
+    /// Query the replacements were built for (display/confirmation only).
+    pub query: SearchQuery,
+    /// Replacement template, before capture expansion.
+    pub replacement: String,
     pub tabs: Vec<TabReplacementPlan>,
 }
 
 impl ReplacementPreview {
+    pub fn query(&self) -> &SearchQuery {
+        &self.query
+    }
+
+    pub fn replacement(&self) -> &str {
+        &self.replacement
+    }
+
     pub fn tab(&self, document: DocumentId) -> Option<&TabReplacementPlan> {
         self.tabs
             .iter()
@@ -493,7 +505,11 @@ pub fn preview_replacements(
             edits,
         });
     }
-    Ok(ReplacementPreview { tabs })
+    Ok(ReplacementPreview {
+        query: results.query.clone(),
+        replacement: replacement.to_owned(),
+        tabs,
+    })
 }
 
 /// Which planned edits of a tab the user approved.

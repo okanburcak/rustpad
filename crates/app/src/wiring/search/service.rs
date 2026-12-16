@@ -393,6 +393,55 @@ mod tests {
     }
 
     #[test]
+    fn t051_single_match_find_steps_wrap_to_itself() {
+        let engine = MemoryEngine::new();
+        let text = "x needle y";
+        engine.load(text);
+        let scope = ReplaceScope::Document;
+        let first = find_step(&engine, &query("needle"), &scope, Direction::Forward).unwrap();
+        assert_eq!(
+            first.outcome,
+            FindOutcome::Found {
+                current: 1,
+                total: 1
+            }
+        );
+        assert_eq!(engine.selection(), Some(2..8));
+
+        // Repeating either direction from the only match stays on it.
+        for direction in [Direction::Forward, Direction::Backward] {
+            let step = find_step(&engine, &query("needle"), &scope, direction).unwrap();
+            assert_eq!(
+                step.outcome,
+                FindOutcome::Found {
+                    current: 1,
+                    total: 1
+                }
+            );
+            assert_eq!(engine.selection(), Some(2..8));
+        }
+
+        // The same holds for a single zero-width regex match.
+        let anchored = regex("^");
+        let step = find_step(&engine, &anchored, &scope, Direction::Forward).unwrap();
+        assert_eq!(
+            step.outcome,
+            FindOutcome::Found {
+                current: 1,
+                total: 1
+            }
+        );
+        let step = find_step(&engine, &anchored, &scope, Direction::Forward).unwrap();
+        assert_eq!(
+            step.outcome,
+            FindOutcome::Found {
+                current: 1,
+                total: 1
+            }
+        );
+    }
+
+    #[test]
     fn t049_regex_replace_all_in_selection_is_one_undo_unit() {
         let engine = MemoryEngine::new();
         let text = "a@b keep\nx@y c@d\nlast e@f";

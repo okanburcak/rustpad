@@ -246,6 +246,9 @@ pub fn reset_document_state(tab: &crate::shell::Tab) {
             marks.clear();
         }
     });
+    if let Some(marks) = tab.search_marks() {
+        marks.clear_search_marks();
+    }
     rustpad_editor::markers::install_defaults(engine.buffer(), engine.view());
 }
 

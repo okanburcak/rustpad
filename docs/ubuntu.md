@@ -94,6 +94,46 @@ All v0.1 checks (T025 verification probe, T012 harness, T034 editing wiring,
 T022 highlighting) continue to pass. The `--self-test` flag and X11 acceptance
 behaviour remain available.
 
+### T051 verification record
+
+The workspace release version is `0.3.0`. The default GTK shell's folder
+replacement confirmation now runs the real T048
+`rustpad_search::replace_files::apply_approved` implementation through the
+preview's canonical root and device/inode identities, each file's descriptor
+identity and content fingerprint, and a live `BufferStates` view of the open
+tabs (dirty buffers and changed clean revisions are skipped by T048 itself).
+Backups use a private persistent state directory
+(`$XDG_STATE_HOME/rustpad/replace-backups` or
+`$HOME/.local/state/rustpad/replace-backups`, mode `0700`; empty or relative
+`XDG_STATE_HOME`/`HOME` values are ignored), the status line and
+`last_backup_dir()` report the per-run backup directory, and the old
+temporary-directory `BackupWriter` is test-only. If that private directory
+cannot be prepared (for example it is a symlink or not writable), no file is
+written and every selected file is reported as failed with the reason.
+
+Open-tab Replace All now builds the T044 `preview_replacements` model and shows
+a per-tab confirmation. Cancelling leaves all buffers untouched; confirming
+passes only checked tabs as `TabApproval`s to T044 `apply_approved`, so each
+modified tab is one independent undo step and unselected tabs are not edited.
+
+The v0.3 release suite in `tests/releases/v03/mod.rs` drives the real shell,
+its shortcut controller, the Find dialog, results panel, confirmation windows
+and real temporary-folder storage in five tests:
+`t051_live_selection_and_regex`, `t051_live_open_tab_snapshots`,
+`t051_live_open_tab_replacement_preview`, `t051_live_find_in_files` and
+`t051_live_folder_replace_safety`. They cover modified buffers, nested folders,
+regex preview/cancel/selected-file application, CRLF and BOM preservation,
+stale disk and dirty-tab skips, private backup creation, summary totals,
+manifest loading and restoration of original bytes. The private backup root
+rejects symbolic links (both the root itself and any existing ancestor) before
+creating directories or changing permissions, so backups cannot escape the
+state directory. Earlier v0.1 and v0.2
+release suites and the T050 reference corpus tests remain enabled. README.md
+documents the v0.3.0 features, stable Rust bootstrap when `cargo` is missing,
+icon/menu installation from `resources/desktop/`, the registered search
+shortcuts and the current limitations. Compilation and test execution are run
+by the coordinator; no physical desktop coverage is added.
+
 #### Test limits
 
 Xvfb tests validate widget, buffer, mark, tag, style-scheme, action, and undo

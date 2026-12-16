@@ -61,6 +61,21 @@ pub fn find_matches(
     }
 }
 
+/// [`find_matches`] inside a validated `scope`; an empty scope has no matches.
+fn scoped_matches(
+    text: &str,
+    query: &SearchQuery,
+    scope: Range<usize>,
+) -> Result<Vec<Range<usize>>, SearchError> {
+    if scope.start > scope.end || text.get(scope.clone()).is_none() {
+        return Err(SearchError::InvalidScope);
+    }
+    if scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    find_matches(text, query, scope, &Cancellation::default())
+}
+
 /// Zero-based line number containing `offset` in `text`.
 ///
 /// Offsets beyond the end are clamped. Only `\n` terminates a line, matching
@@ -190,11 +205,27 @@ impl SearchMarks {
     /// bookmarks. On an invalid regex the previous state is kept untouched and
     /// the error is returned for the dialog to display.
     pub fn set_query(&mut self, text: &str, query: &SearchQuery) -> Result<usize, SearchError> {
+        self.set_query_in(text, query, 0..text.len())
+    }
+
+    /// Activate `query` restricted to the half-open byte range `scope` of
+    /// `text` (for example a Find-dialog selection scope).
+    ///
+    /// Matches outside `scope` are never stored, so neither highlighted nor
+    /// bookmarked. An empty scope yields no matches; a scope that is out of
+    /// bounds or not on character boundaries is rejected with
+    /// [`SearchError::InvalidScope`] and the previous state is kept.
+    pub fn set_query_in(
+        &mut self,
+        text: &str,
+        query: &SearchQuery,
+        scope: Range<usize>,
+    ) -> Result<usize, SearchError> {
         if query.text.is_empty() {
             self.clear_query();
             return Ok(0);
         }
-        let matches = find_matches(text, query, 0..text.len(), &Cancellation::default())?;
+        let matches = scoped_matches(text, query, scope)?;
         let count = matches.len();
         self.query = Some(query.clone());
         self.matches = matches;
@@ -213,6 +244,12 @@ impl SearchMarks {
     /// zero. Matching failure clears the stored match ranges so stale ranges
     /// can never be painted onto different text.
     pub fn refresh(&mut self, text: &str) -> Result<usize, SearchError> {
+        self.refresh_in(text, 0..text.len())
+    }
+
+    /// Recompute matches for the active query inside `scope` of a new
+    /// snapshot. Same failure semantics as [`Self::refresh`].
+    pub fn refresh_in(&mut self, text: &str, scope: Range<usize>) -> Result<usize, SearchError> {
         let Some(query) = self.query.clone() else {
             self.matches.clear();
             return Ok(0);
@@ -221,7 +258,7 @@ impl SearchMarks {
             self.clear_query();
             return Ok(0);
         }
-        match find_matches(text, &query, 0..text.len(), &Cancellation::default()) {
+        match scoped_matches(text, &query, scope) {
             Ok(matches) => {
                 let count = matches.len();
                 self.matches = matches;
@@ -282,8 +319,55 @@ impl SearchMarks {
 pub struct LiveSearchMarks {
     buffer: gtk::TextBuffer,
     state: Rc<RefCell<SearchMarks>>,
+    /// Optional anchored scope (start, end) shared with the caller. The marks
+    /// move with edits, so recomputation after every change stays inside the
+    /// scope. `None` means the whole document.
+    scope: Rc<RefCell<Option<ScopeAnchor>>>,
     match_tag: gtk::TextTag,
     handlers: Vec<glib::SignalHandlerId>,
+}
+
+/// A pair of buffer marks delimiting a live search scope.
+#[derive(Clone)]
+struct ScopeAnchor {
+    start: gtk::TextMark,
+    end: gtk::TextMark,
+}
+
+impl ScopeAnchor {
+    /// Current byte range of the anchored scope in `text` (the live text of
+    /// `buffer`). Deleted or reversed marks yield an empty scope, so nothing
+    /// outside the original scope can ever be matched.
+    fn range(&self, buffer: &gtk::TextBuffer, text: &str) -> Range<usize> {
+        if self.start.is_deleted() || self.end.is_deleted() {
+            return 0..0;
+        }
+        let start = char_offset_to_byte(text, buffer.iter_at_mark(&self.start).offset());
+        let end = char_offset_to_byte(text, buffer.iter_at_mark(&self.end).offset());
+        if start < end {
+            start..end
+        } else {
+            start..start
+        }
+    }
+}
+
+fn char_offset_to_byte(text: &str, offset: i32) -> usize {
+    let offset = usize::try_from(offset).unwrap_or(0);
+    text.char_indices()
+        .nth(offset)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
+fn scope_range(
+    scope: &RefCell<Option<ScopeAnchor>>,
+    buffer: &gtk::TextBuffer,
+    text: &str,
+) -> Range<usize> {
+    match scope.borrow().as_ref() {
+        Some(anchor) => anchor.range(buffer, text),
+        None => 0..text.len(),
+    }
 }
 
 impl LiveSearchMarks {
@@ -335,7 +419,7 @@ impl LiveSearchMarks {
                 } else {
                     (end, start)
                 };
-                let (first, last) = (line_of(&start), line_of(&end));
+                let (first, last) = (line_of(start), line_of(end));
                 if last == first {
                     return;
                 }
@@ -347,17 +431,20 @@ impl LiveSearchMarks {
                 }
             })
         };
+        let scope: Rc<RefCell<Option<ScopeAnchor>>> = Rc::default();
         let on_changed = {
             let tag = match_tag.clone();
             let state = state.clone();
+            let scope = scope.clone();
             buffer.connect_changed(move |buffer| {
-                refresh_highlight(buffer, &tag, &state);
+                refresh_highlight(buffer, &tag, &state, &scope);
             })
         };
 
         Self {
             buffer,
             state,
+            scope,
             match_tag,
             handlers: vec![on_insert, on_delete, on_changed],
         }
@@ -407,10 +494,47 @@ impl LiveSearchMarks {
     /// manual bookmarks. Invalid regex queries return the search error and
     /// leave the previous visual state untouched.
     pub fn set_query(&self, query: &SearchQuery) -> Result<usize, SearchError> {
+        self.set_query_in(query, None)
+    }
+
+    /// Activate `query` inside an anchored scope delimited by two marks of
+    /// this buffer (`None` = whole document).
+    ///
+    /// The marks are shared, not copied: they follow edits, and every later
+    /// refresh (after edits, Mark All or Bookmark Matching Lines) recomputes
+    /// matches inside the current scope only. Text outside the scope is
+    /// never highlighted or search-bookmarked. Marks belonging to another
+    /// buffer, or already deleted, are rejected with
+    /// [`SearchError::InvalidScope`]; errors keep the previous state.
+    pub fn set_query_in(
+        &self,
+        query: &SearchQuery,
+        scope: Option<(&gtk::TextMark, &gtk::TextMark)>,
+    ) -> Result<usize, SearchError> {
+        let anchor = match scope {
+            None => None,
+            Some((start, end)) => {
+                let own = |mark: &gtk::TextMark| {
+                    !mark.is_deleted() && mark.buffer().as_ref() == Some(&self.buffer)
+                };
+                if !own(start) || !own(end) {
+                    return Err(SearchError::InvalidScope);
+                }
+                Some(ScopeAnchor {
+                    start: start.clone(),
+                    end: end.clone(),
+                })
+            }
+        };
         let text = buffer_text(&self.buffer);
-        let result = self.state.borrow_mut().set_query(&text, query);
+        let range = match &anchor {
+            Some(anchor) => anchor.range(&self.buffer, &text),
+            None => 0..text.len(),
+        };
+        let result = self.state.borrow_mut().set_query_in(&text, query, range);
         match result {
             Ok(count) => {
+                *self.scope.borrow_mut() = if query.text.is_empty() { None } else { anchor };
                 clear_tag(&self.buffer, &self.match_tag);
                 if count > 0 {
                     let matches = self.state.borrow().matches().to_vec();
@@ -422,6 +546,16 @@ impl LiveSearchMarks {
         }
     }
 
+    /// Current byte range searched by the active query: the anchored scope,
+    /// or `None` when the whole document is in scope.
+    pub fn scope_range(&self) -> Option<Range<usize>> {
+        let text = buffer_text(&self.buffer);
+        self.scope
+            .borrow()
+            .as_ref()
+            .map(|anchor| anchor.range(&self.buffer, &text))
+    }
+
     /// Convenience alias combining `set_query` and Mark All for callers that
     /// start directly from the Find dialog query.
     pub fn mark_all_for(&self, query: &SearchQuery) -> Result<usize, SearchError> {
@@ -431,10 +565,12 @@ impl LiveSearchMarks {
     /// Mark All: reapply overlays for every match of the active query.
     pub fn mark_all(&self) -> usize {
         let text = buffer_text(&self.buffer);
-        let count = match self.state.borrow_mut().refresh(&text) {
-            Ok(count) => count,
-            Err(_) => 0,
-        };
+        let range = scope_range(&self.scope, &self.buffer, &text);
+        let count = self
+            .state
+            .borrow_mut()
+            .refresh_in(&text, range)
+            .unwrap_or_default();
         clear_tag(&self.buffer, &self.match_tag);
         if count > 0 {
             let matches = self.state.borrow().matches().to_vec();
@@ -460,6 +596,7 @@ impl LiveSearchMarks {
     /// Manual/user bookmarks are retained.
     pub fn clear_query(&self) {
         self.state.borrow_mut().clear_query();
+        *self.scope.borrow_mut() = None;
         clear_tag(&self.buffer, &self.match_tag);
     }
 
@@ -556,13 +693,15 @@ fn refresh_highlight(
     buffer: &gtk::TextBuffer,
     tag: &gtk::TextTag,
     state: &Rc<RefCell<SearchMarks>>,
+    scope: &RefCell<Option<ScopeAnchor>>,
 ) {
     clear_tag(buffer, tag);
     if state.borrow().query().is_none() {
         return;
     }
     let text = buffer_text(buffer);
-    if state.borrow_mut().refresh(&text).is_err() {
+    let range = scope_range(scope, buffer, &text);
+    if state.borrow_mut().refresh_in(&text, range).is_err() {
         return;
     }
     let matches = state.borrow().matches().to_vec();
@@ -875,6 +1014,83 @@ mod tests {
                 vec![0..3, 8..11]
             );
         });
+    }
+
+    #[test]
+    fn t051_anchored_scope_limits_overlays_and_bookmarks_across_edits() {
+        gtk_thread::run(|| {
+            let engine = crate::SourceEngine::new();
+            let text = "tok one\ntok two\ntok three\n";
+            engine.load(text);
+            let source = engine.buffer().clone();
+            let buffer: gtk::TextBuffer = source.clone().upcast();
+            let manual = LiveBookmarks::attach(&source);
+            assert!(manual.toggle(0));
+
+            // Scope = the middle line, anchored like the Find dialog does.
+            let start = buffer.create_mark(None, &buffer.iter_at_offset(8), true);
+            let end = buffer.create_mark(None, &buffer.iter_at_offset(15), false);
+            let search = LiveSearchMarks::attach(&source);
+            assert_eq!(
+                search
+                    .set_query_in(&query("tok"), Some((&start, &end)))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(search.matches(), vec![8..11]);
+            assert_eq!(search.scope_range(), Some(8..15));
+            assert_eq!(
+                tagged_ranges(&buffer, search.match_tag(), text),
+                vec![8..11]
+            );
+            assert_eq!(search.bookmark_matching_lines(), vec![1]);
+            assert_eq!(search.search_bookmark_lines(), vec![1]);
+            assert_eq!(manual.controller().bookmarks().all(), vec![0]);
+
+            // An edit before the scope shifts it; outside matches stay unmarked.
+            buffer.insert(&mut buffer.start_iter(), "tok ");
+            let edited = buffer_text(&buffer);
+            assert_eq!(search.scope_range(), Some(12..19));
+            assert_eq!(search.matches(), vec![12..15]);
+            assert_eq!(
+                tagged_ranges(&buffer, search.match_tag(), &edited),
+                vec![12..15]
+            );
+            assert_eq!(search.mark_all(), 1);
+            assert_eq!(
+                tagged_ranges(&buffer, search.match_tag(), &edited),
+                vec![12..15]
+            );
+
+            // Document scope again highlights everything.
+            assert_eq!(search.set_query(&query("tok")).unwrap(), 4);
+            assert_eq!(search.scope_range(), None);
+
+            // Marks of another buffer are rejected and keep the state.
+            let other = gtk::TextBuffer::new(None);
+            other.set_text("tok");
+            let foreign = other.create_mark(None, &other.start_iter(), true);
+            let foreign_end = other.create_mark(None, &other.end_iter(), false);
+            assert_eq!(
+                search.set_query_in(&query("tok"), Some((&foreign, &foreign_end))),
+                Err(SearchError::InvalidScope)
+            );
+            assert_eq!(search.match_count(), 4);
+        });
+    }
+
+    #[test]
+    fn t051_model_scoped_query_rejects_invalid_scope() {
+        let mut marks = SearchMarks::new();
+        let text = "ab ab\nab\n";
+        assert_eq!(marks.set_query_in(text, &query("ab"), 3..5).unwrap(), 1);
+        assert_eq!(marks.matches(), std::slice::from_ref(&(3..5)));
+        assert_eq!(marks.refresh_in(text, 6..6).unwrap(), 0);
+        assert_eq!(
+            marks.set_query_in(text, &query("ab"), 2..99),
+            Err(SearchError::InvalidScope)
+        );
+        assert_eq!(marks.query(), Some(&query("ab")));
     }
 
     #[test]

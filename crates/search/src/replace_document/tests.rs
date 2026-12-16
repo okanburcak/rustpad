@@ -330,6 +330,71 @@ fn t043_next_previous_and_wrap_in_selection() {
 }
 
 #[test]
+fn t043_single_match_wraps_to_itself() {
+    let text = "x needle y";
+    let snap = DocumentSnapshot::new(
+        Version {
+            document: DocumentId(1),
+            revision: Revision(1),
+        },
+        text,
+    );
+    let q = literal("needle");
+    let c = cancel();
+
+    // Repeated forward and backward navigation from the only match wraps to
+    // that match again instead of reporting no match.
+    for (range, direction) in [
+        (2..8, crate::literal::Direction::Forward),
+        (2..8, crate::literal::Direction::Backward),
+    ] {
+        let hit = find_adjacent(
+            snap,
+            &q,
+            &ReplaceScope::Document,
+            range,
+            direction,
+            true,
+            &c,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.range, 2..8);
+        assert_eq!((hit.index, hit.total, hit.wrapped), (0, 1, true));
+    }
+
+    // A single zero-width regex match (e.g. "^" on a one-line document)
+    // also wraps to itself in both directions.
+    let line = "abc";
+    let line_snap = DocumentSnapshot::new(
+        Version {
+            document: DocumentId(1),
+            revision: Revision(1),
+        },
+        line,
+    );
+    let anchored = regex("^");
+    for direction in [
+        crate::literal::Direction::Forward,
+        crate::literal::Direction::Backward,
+    ] {
+        let hit = find_adjacent(
+            line_snap,
+            &anchored,
+            &ReplaceScope::Document,
+            0..0,
+            direction,
+            true,
+            &c,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.range, 0..0);
+        assert_eq!((hit.index, hit.total, hit.wrapped), (0, 1, true));
+    }
+}
+
+#[test]
 fn t043_replace_one_selects_then_replaces() {
     let mut buffer = FakeBuffer::new("n1 n2 n3");
     let q = regex(r"n(\d)");

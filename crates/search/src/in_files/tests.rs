@@ -423,7 +423,7 @@ where
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .unwrap_or_else(Duration::default);
+            .unwrap_or_default();
         match receiver.recv_timeout(remaining) {
             Ok(event) if predicate(&event) => return event,
             Ok(_) => {}

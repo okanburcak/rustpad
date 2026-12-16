@@ -500,15 +500,18 @@ fn t047_fingerprints_and_bounded_reads() {
     }
 
     let mut files = vec![a.clone(), c.clone(), big.clone(), foreign.clone()];
-    let mut link = None;
-    let mut fifo = None;
     #[cfg(unix)]
-    {
+    let link = {
         // A symlink inside the folder whose canonical target is outside it.
         let path = dir.0.join("link.txt");
         std::os::unix::fs::symlink(&foreign, &path).unwrap();
         files.push(path.clone());
-        link = Some(path);
+        Some(path)
+    };
+    #[cfg(not(unix))]
+    let link: Option<PathBuf> = None;
+    #[cfg(unix)]
+    let fifo = {
         // A FIFO with no writer: a blocking open would hang forever.
         let path = dir.0.join("pipe.txt");
         let status = std::process::Command::new("mkfifo")
@@ -517,8 +520,10 @@ fn t047_fingerprints_and_bounded_reads() {
             .expect("run mkfifo");
         assert!(status.success(), "mkfifo failed");
         files.push(path.clone());
-        fifo = Some(path);
-    }
+        Some(path)
+    };
+    #[cfg(not(unix))]
+    let fifo: Option<PathBuf> = None;
     let before = snapshot(&[a.as_path(), c.as_path(), big.as_path(), foreign.as_path()]);
 
     let request = PreviewRequest::new(literal("beta"), "gamma", files)
@@ -638,6 +643,138 @@ fn t047_fingerprints_and_bounded_reads() {
         assert_eq!(fs::read(&c).unwrap(), b"gamma two\n");
         assert_eq!(fs::read(&foreign).unwrap(), b"beta outside\n");
     }
+}
+
+#[test]
+fn t047_all_open_tabs_for_a_path_are_checked() {
+    let dir = TempDir::new("duplicate-tabs");
+    let path = dir.write("f.txt", b"beta\n");
+    let request = PreviewRequest::new(literal("beta"), "gamma", vec![path.clone()]);
+
+    let clean = version(1);
+    let dirty = version(2);
+    let open = vec![
+        OpenBuffer {
+            path: path.clone(),
+            version: clean,
+            dirty: false,
+            text: "beta\n".into(),
+        },
+        OpenBuffer {
+            path: path.clone(),
+            version: dirty,
+            dirty: true,
+            text: "beta draft\n".into(),
+        },
+    ];
+    let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
+    assert!(preview.files().is_empty());
+    assert_eq!(preview.excluded().len(), 1);
+    assert_eq!(preview.excluded()[0].path, path);
+    assert_eq!(
+        preview.excluded()[0].reason,
+        ExclusionReason::UnsavedChanges { version: dirty }
+    );
+
+    let stale = version(3);
+    let open = vec![
+        OpenBuffer {
+            path: path.clone(),
+            version: clean,
+            dirty: false,
+            text: "beta\n".into(),
+        },
+        OpenBuffer {
+            path: path.clone(),
+            version: stale,
+            dirty: false,
+            text: "beta in tab\n".into(),
+        },
+    ];
+    let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
+    assert!(preview.files().is_empty());
+    assert_eq!(
+        preview.excluded()[0].reason,
+        ExclusionReason::ChangedOnDisk { version: stale }
+    );
+
+    let other_clean = version(4);
+    let open = vec![
+        OpenBuffer {
+            path: path.clone(),
+            version: clean,
+            dirty: false,
+            text: "beta\n".into(),
+        },
+        OpenBuffer {
+            path: path.clone(),
+            version: other_clean,
+            dirty: false,
+            text: "beta\n".into(),
+        },
+    ];
+    let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
+    assert_eq!(preview.files().len(), 1);
+    assert_eq!(preview.files()[0].open_version(), Some(clean));
+    assert_eq!(
+        preview.files()[0].open_versions().to_vec(),
+        vec![clean, other_clean]
+    );
+    let approvals = preview.approvals();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].files[0].open_version, Some(clean));
+    assert_eq!(
+        approvals[0].files[0].open_versions,
+        vec![clean, other_clean]
+    );
+}
+
+#[test]
+fn t047_walker_skips_become_preview_exclusions() {
+    use rustpad_search::walk::{walk, WalkOptions};
+
+    let dir = TempDir::new("walker-diagnostics");
+    let good = dir.write("a.txt", b"beta\n");
+    let binary = dir.write("blob.bin", b"beta\0data");
+    let invalid = dir.write("bad.txt", b"beta \xFF\n");
+    let large = dir.write("large.txt", b"beta beta beta beta");
+    let cancel = Cancellation::default();
+    let walked = walk(
+        [dir.0.as_path()],
+        &WalkOptions::default().with_max_file_size(Some(16)),
+        &cancel,
+    )
+    .unwrap();
+    let files: Vec<PathBuf> = walked.paths().map(Path::to_path_buf).collect();
+    assert!(files.contains(&good));
+    let request = PreviewRequest::new(literal("beta"), "gamma", files)
+        .with_root(&dir.0)
+        .with_max_file_size(Some(16));
+    let mut preview = build_preview(&request, &[], &cancel).unwrap();
+    preview.add_walk_diagnostics(&walked);
+
+    assert_eq!(preview.files().len(), 1);
+    assert_eq!(preview.files()[0].path(), good.as_path());
+    let reason = |path: &Path| {
+        preview
+            .excluded()
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| entry.reason.clone())
+    };
+    assert_eq!(reason(&binary), Some(ExclusionReason::Binary));
+    assert!(matches!(
+        reason(&invalid),
+        Some(ExclusionReason::UnsupportedEncoding(_))
+    ));
+    assert_eq!(
+        reason(&large),
+        Some(ExclusionReason::TooLarge { len: 19, limit: 16 })
+    );
+    assert_eq!(preview.excluded().len(), 3);
+    // Re-applying the same diagnostics does not duplicate rows.
+    preview.add_walk_diagnostics(&walked);
+    assert_eq!(preview.excluded().len(), 3);
 }
 
 #[test]

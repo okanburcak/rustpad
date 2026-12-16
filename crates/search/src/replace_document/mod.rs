@@ -28,8 +28,10 @@
 //! Navigation rules (next/previous): forward picks the first match starting
 //! at or after the end of the current selection, backward the last match
 //! ending at or before its start. A match equal to the current selection is
-//! never picked again, so repeated zero-width matches still advance. With
-//! wraparound the search restarts from the opposite edge of the scope.
+//! skipped while another candidate exists, so repeated zero-width matches
+//! still advance. With wraparound the search restarts from the opposite edge
+//! of the scope; when the current selection is the only match in the scope,
+//! wraparound selects that same match again instead of reporting no match.
 //!
 //! Replace One: if the current selection is exactly a match in the scope it is
 //! replaced (one undoable edit) and the caller selects
@@ -314,11 +316,20 @@ fn pick(
         (Some(index), _) => Some((index, false)),
         (None, _) if !wrap => None,
         (None, Direction::Forward) => {
-            let index = matches.iter().position(|m| m.range != *current)?;
+            // Prefer another match, but a scope with a single match (or only
+            // the current match) wraps to that match rather than reporting
+            // "No matches".
+            let index = matches
+                .iter()
+                .position(|m| m.range != *current)
+                .unwrap_or(0);
             Some((index, true))
         }
         (None, Direction::Backward) => {
-            let index = matches.iter().rposition(|m| m.range != *current)?;
+            let index = matches
+                .iter()
+                .rposition(|m| m.range != *current)
+                .unwrap_or(total - 1);
             Some((index, true))
         }
     }

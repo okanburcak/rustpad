@@ -215,6 +215,10 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("find-previous", "Find Pre_vious", Edit, 7, Shell("<Shift>F3"), None),
         spec("replace", "_Replace…", Edit, 7, Shell("<Control>h"), None),
         spec("find-in-files", "Find in F_iles…", Edit, 7, Shell("<Control><Shift>f"), None),
+        // -- Search marks (T046) --
+        spec("search-mark-all", "Mark All", Edit, 8, Binding::None, None),
+        spec("search-bookmark-lines", "Bookmark Matching Lines", Edit, 8, Binding::None, None),
+        spec("search-clear-marks", "Clear Search Marks", Edit, 8, Binding::None, None),
         // -- Folding --
         spec("fold-toggle", "Toggle _Fold", View, 1, Shell("<Control>period"), None),
         spec("fold-all", "Fold _All", View, 1, Binding::None, None),

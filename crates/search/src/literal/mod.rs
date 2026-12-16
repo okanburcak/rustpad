@@ -253,7 +253,7 @@ pub fn find_all(
     let mut steps = 0usize;
     while pos < scope.end {
         steps += 1;
-        if steps % CANCEL_STRIDE == 0 {
+        if steps.is_multiple_of(CANCEL_STRIDE) {
             cancel.check()?;
         }
         let candidate = match matcher.next_candidate(text, pos, scope.end, cancel)? {

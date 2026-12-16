@@ -431,20 +431,11 @@ impl FindDialog {
                 dialog.model.borrow_mut().set_folder(folder);
             });
         });
-        let checks: [(&gtk::CheckButton, fn(&mut FindDialogModel, bool)); 4] = [
-            (&self.case_check, FindDialogModel::set_case_sensitive),
-            (&self.word_check, FindDialogModel::set_whole_word),
-            (&self.regex_check, FindDialogModel::set_regex),
-            (&self.multiline_check, FindDialogModel::set_multiline),
-        ];
-        for (check, apply) in checks {
-            let weak = Rc::downgrade(self);
-            check.connect_toggled(move |check| {
-                with(&weak, |dialog| {
-                    apply(&mut dialog.model.borrow_mut(), check.is_active());
-                });
-            });
-        }
+        let weak = Rc::downgrade(self);
+        connect_check(&weak, &self.case_check, FindDialogModel::set_case_sensitive);
+        connect_check(&weak, &self.word_check, FindDialogModel::set_whole_word);
+        connect_check(&weak, &self.regex_check, FindDialogModel::set_regex);
+        connect_check(&weak, &self.multiline_check, FindDialogModel::set_multiline);
         let weak = Rc::downgrade(self);
         self.scope_dropdown
             .connect_selected_notify(move |dropdown| {
@@ -494,6 +485,19 @@ impl FindDialog {
         });
         self.root.add_controller(keys);
     }
+}
+
+fn connect_check(
+    weak: &Weak<FindDialog>,
+    check: &gtk::CheckButton,
+    apply: fn(&mut FindDialogModel, bool),
+) {
+    let weak = weak.clone();
+    check.connect_toggled(move |check| {
+        with(&weak, |dialog| {
+            apply(&mut dialog.model.borrow_mut(), check.is_active());
+        });
+    });
 }
 
 /// Run `apply` for a widget signal unless the view itself is syncing.

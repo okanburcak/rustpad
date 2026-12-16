@@ -19,22 +19,35 @@
 //!   publish into a newer panel or dialog state.
 //! * Folder Replace All builds a read-only `ReplacePreview` off the GTK
 //!   thread, asks for explicit per-file confirmation, rechecks open buffers,
-//!   then hands that same preview (paths and fingerprints) to the injectable
-//!   [`FolderWriter`]. Editor tabs are insensitive during the write.
+//!   then hands that same preview (paths and fingerprints) to the real T048
+//!   writer by default (or to an injected [`FolderWriter`] in tests). The
+//!   default writer uses the preview's root/file identities and the live
+//!   clean/dirty tab revisions, keeps backups in a private persistent state
+//!   directory, and reports that location. Editor tabs are insensitive during
+//!   the write.
+//! * Open-tab Replace All builds the T044 per-tab replacement preview and asks
+//!   for per-tab confirmation before applying; cancelling touches no buffer,
+//!   unselected tabs stay untouched, and each edited tab is one undo step.
 //! * Escape in the dialog (and every completed jump) returns keyboard focus
 //!   to the tab and selection of the last match.
 
+mod real_writer;
 mod service;
 mod writer;
 
 #[cfg(test)]
 mod tests;
 
+pub use real_writer::default_backup_root;
 pub use service::{
     combined_edit, current_range, document_hit, find_all_hits, find_step, replace_all_step,
     replace_in_open_tabs, replace_one_step, search_error, OpenTabsReplace, Step,
 };
-pub use writer::{BackupWriter, FileWriteReport, FileWriteStatus, FolderWriter};
+#[cfg(test)]
+pub use writer::BackupWriter;
+pub use writer::{FileWriteReport, FileWriteStatus, FolderWriter};
+
+use rustpad_editor::search_marks::{LiveSearchMarks, SearchMarkAction, SearchMarkOutcome};
 
 use std::cell::{Cell, RefCell};
 use std::fs;
@@ -51,11 +64,13 @@ use rustpad_contracts::{byte_to_char, char_to_byte, CommandError, DocumentId, Ed
 use rustpad_search::in_files::{InFilesRequest, InFilesService, SearchEvent};
 use rustpad_search::literal::Direction;
 use rustpad_search::open_tabs::{
-    search_open_tabs_batched, TabSnapshot, TabTransactions, DEFAULT_BATCH_SIZE,
+    apply_approved, preview_replacements, search_open_tabs, search_open_tabs_batched,
+    ReplacementPreview, TabApplyReport, TabApplyStatus, TabApproval, TabReplacementPlan,
+    TabSnapshot, TabTransactions, DEFAULT_BATCH_SIZE,
 };
 use rustpad_search::replace_document::ReplaceScope;
 use rustpad_search::walk::{self, WalkOptions};
-use rustpad_search::{Cancellation, SearchError, SearchHit, SearchScope};
+use rustpad_search::{Cancellation, SearchError, SearchHit, SearchQuery, SearchScope};
 use rustpad_storage::files::FileState;
 
 use crate::find_dialog::{
@@ -75,6 +90,9 @@ pub const FIND_NEXT: &str = "find-next";
 pub const FIND_PREVIOUS: &str = "find-previous";
 pub const REPLACE: &str = "replace";
 pub const FIND_IN_FILES: &str = "find-in-files";
+pub const SEARCH_MARK_ALL: &str = "search-mark-all";
+pub const SEARCH_BOOKMARK_LINES: &str = "search-bookmark-lines";
+pub const SEARCH_CLEAR_MARKS: &str = "search-clear-marks";
 
 /// How the dialog is opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,10 +197,12 @@ impl FolderConfirmation {
         root.set_margin_bottom(12);
         root.set_margin_start(12);
         root.set_margin_end(12);
+        let backup_root = wiring.backup_root();
         let heading = gtk::Label::new(Some(&format!(
-            "Replace “{}” with “{}” in the selected files. A backup of every changed file is kept.",
+            "Replace “{}” with “{}” in the selected files. A verified backup of every changed file is kept in {}.",
             preview.query().text,
-            preview.replacement()
+            preview.replacement(),
+            backup_root.display()
         )));
         heading.set_wrap(true);
         heading.set_xalign(0.0);
@@ -323,6 +343,229 @@ impl FolderConfirmation {
     }
 }
 
+/// Per-tab review of an open-tab Replace All (T044 model, T051 shell hook-up).
+///
+/// Every row is keyed by the snapshot document id; labels and paths are for
+/// display only. The user can deselect whole tabs, and only checked tabs are
+/// passed to [`rustpad_search::open_tabs::apply_approved`].
+pub struct OpenTabsConfirmation {
+    request: u64,
+    window: gtk::Window,
+    preview: ReplacementPreview,
+    checks: Vec<(DocumentId, gtk::CheckButton)>,
+    summary: gtk::Label,
+    confirm: gtk::Button,
+    cancel: gtk::Button,
+}
+
+impl OpenTabsConfirmation {
+    fn build(
+        wiring: &Rc<SearchWiring>,
+        shell: &Shell,
+        request: u64,
+        preview: ReplacementPreview,
+    ) -> Rc<Self> {
+        let window = gtk::Window::builder()
+            .title("Replace in Open Tabs")
+            .transient_for(shell.window())
+            .modal(true)
+            .destroy_with_parent(true)
+            .default_width(720)
+            .default_height(480)
+            .build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        root.set_margin_top(12);
+        root.set_margin_bottom(12);
+        root.set_margin_start(12);
+        root.set_margin_end(12);
+        let heading = gtk::Label::new(Some(&format!(
+            "Replace “{}” with “{}” in the selected tabs. Each tab is one undo step.",
+            preview.query().text,
+            preview.replacement()
+        )));
+        heading.set_wrap(true);
+        heading.set_xalign(0.0);
+        root.append(&heading);
+
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let mut checks = Vec::new();
+        for plan in &preview.tabs {
+            let count = plan.edits.len();
+            let label = if plan.snapshot.label.is_empty() {
+                format!("Untitled ({})", plan.version().document.0)
+            } else {
+                plan.snapshot.label.clone()
+            };
+            let check = gtk::CheckButton::with_label(&format!(
+                "{} — {count} replacement{}",
+                label,
+                if count == 1 { "" } else { "s" }
+            ));
+            check.set_active(true);
+            match &plan.snapshot.path {
+                Some(path) => check.set_tooltip_text(Some(&path.display().to_string())),
+                None => check.set_tooltip_text(Some(&format!(
+                    "Open document {}",
+                    plan.version().document.0
+                ))),
+            }
+            list.append(&check);
+            let details = gtk::Label::new(Some(&tab_preview_text(plan)));
+            details.set_xalign(0.0);
+            details.set_margin_start(28);
+            details.add_css_class("monospace");
+            details.add_css_class("dim-label");
+            list.append(&details);
+            checks.push((plan.version().document, check));
+        }
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_vexpand(true);
+        scroller.set_child(Some(&list));
+        root.append(&scroller);
+
+        let summary = gtk::Label::new(None);
+        summary.set_xalign(0.0);
+        root.append(&summary);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        buttons.set_halign(gtk::Align::End);
+        let cancel = gtk::Button::with_mnemonic("_Cancel");
+        let confirm = gtk::Button::with_mnemonic("_Replace");
+        confirm.add_css_class("destructive-action");
+        buttons.append(&cancel);
+        buttons.append(&confirm);
+        root.append(&buttons);
+        window.set_child(Some(&root));
+
+        let confirmation = Rc::new(Self {
+            request,
+            window,
+            preview,
+            checks,
+            summary,
+            confirm,
+            cancel,
+        });
+        for (_, check) in &confirmation.checks {
+            let weak = Rc::downgrade(&confirmation);
+            check.connect_toggled(move |_| {
+                if let Some(confirmation) = weak.upgrade() {
+                    confirmation.sync();
+                }
+            });
+        }
+        let weak = Rc::downgrade(wiring);
+        confirmation.cancel.connect_clicked(move |_| {
+            if let Some(wiring) = weak.upgrade() {
+                wiring.finish_tabs_confirmation(false);
+            }
+        });
+        let weak = Rc::downgrade(wiring);
+        confirmation.confirm.connect_clicked(move |_| {
+            if let Some(wiring) = weak.upgrade() {
+                wiring.finish_tabs_confirmation(true);
+            }
+        });
+        let weak = Rc::downgrade(wiring);
+        confirmation.window.connect_close_request(move |_| {
+            if let Some(wiring) = weak.upgrade() {
+                wiring.finish_tabs_confirmation(false);
+            }
+            glib::Propagation::Stop
+        });
+        confirmation.sync();
+        confirmation
+    }
+
+    fn is_selected(&self, document: DocumentId) -> bool {
+        self.checks
+            .iter()
+            .any(|entry| entry.0 == document && entry.1.is_active())
+    }
+
+    fn sync(&self) {
+        let total = self.preview.tabs.len();
+        let mut selected = 0usize;
+        let mut replacements = 0usize;
+        for plan in &self.preview.tabs {
+            if self.is_selected(plan.version().document) {
+                selected += 1;
+                replacements += plan.edits.len();
+            }
+        }
+        self.summary.set_text(&format!(
+            "{replacements} replacements in {selected} of {total} tabs"
+        ));
+        self.confirm.set_sensitive(selected > 0);
+    }
+
+    pub fn preview(&self) -> &ReplacementPreview {
+        &self.preview
+    }
+
+    /// Documents whose tab checkbox is currently checked, in preview order.
+    pub fn selected_documents(&self) -> Vec<DocumentId> {
+        self.checks
+            .iter()
+            .filter(|entry| entry.1.is_active())
+            .map(|entry| entry.0)
+            .collect()
+    }
+
+    /// The checkbox for one tab, identified by its document id.
+    pub fn checkbox(&self, document: DocumentId) -> Option<&gtk::CheckButton> {
+        self.checks
+            .iter()
+            .find(|entry| entry.0 == document)
+            .map(|entry| &entry.1)
+    }
+
+    /// Alias matching the folder confirmation naming.
+    pub fn check(&self, document: DocumentId) -> Option<&gtk::CheckButton> {
+        self.checkbox(document)
+    }
+
+    pub fn window(&self) -> &gtk::Window {
+        &self.window
+    }
+
+    pub fn confirm_button(&self) -> &gtk::Button {
+        &self.confirm
+    }
+
+    pub fn cancel_button(&self) -> &gtk::Button {
+        &self.cancel
+    }
+}
+
+/// A bounded preview of the planned edits in one tab.
+fn tab_preview_text(plan: &TabReplacementPlan) -> String {
+    const SHOWN: usize = 3;
+    fn bounded(text: &str) -> String {
+        let mut out: String = text.chars().take(120).collect();
+        if text.chars().count() > 120 {
+            out.push('…');
+        }
+        out
+    }
+    let mut parts: Vec<String> = plan
+        .edits
+        .iter()
+        .take(SHOWN)
+        .map(|edit| {
+            format!(
+                "{:>5}: - {}\n       + {}",
+                edit.line,
+                bounded(&edit.original),
+                bounded(&edit.replacement)
+            )
+        })
+        .collect();
+    if plan.edits.len() > SHOWN {
+        parts.push(format!("       … {} more", plan.edits.len() - SHOWN));
+    }
+    parts.join("\n")
+}
+
 /// A bounded before/after summary of a file's hunks.
 fn hunk_text(file: &PreviewFile) -> String {
     const SHOWN: usize = 3;
@@ -429,14 +672,20 @@ fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The open tab showing `path`, compared by canonical path.
-fn tab_for_path(shell: &Shell, path: &Path) -> Option<Rc<Tab>> {
+/// Every open tab showing `path`, compared by canonical path.
+pub(super) fn tabs_for_path(shell: &Shell, path: &Path) -> Vec<Rc<Tab>> {
     let key = canonical(path);
     shell
         .tabs()
         .tabs()
         .into_iter()
-        .find(|tab| tab.path().is_some_and(|own| canonical(&own) == key))
+        .filter(|tab| tab.path().is_some_and(|own| canonical(&own) == key))
+        .collect()
+}
+
+/// The first open tab showing `path`, compared by canonical path.
+pub(super) fn tab_for_path(shell: &Shell, path: &Path) -> Option<Rc<Tab>> {
+    tabs_for_path(shell, path).into_iter().next()
 }
 
 fn scroll_to_cursor(tab: &Tab) {
@@ -484,7 +733,11 @@ pub struct SearchWiring {
     dialog: Rc<FindDialog>,
     panel: ResultsPanel,
     in_files: InFilesService,
-    writer: RefCell<Rc<dyn FolderWriter>>,
+    /// `None` means the production T048 writer in `real_writer`.
+    writer: RefCell<Option<Rc<dyn FolderWriter>>>,
+    /// Optional override for the persistent backup parent (used by tests).
+    backup_root: RefCell<Option<PathBuf>>,
+    last_backup_dir: RefCell<Option<PathBuf>>,
     scope_marks: RefCell<Option<ScopeMarks>>,
     last_match: Rc<RefCell<Option<LastMatch>>>,
     origin: Cell<Option<DocumentId>>,
@@ -492,19 +745,29 @@ pub struct SearchWiring {
     active: RefCell<Option<Cancellation>>,
     skipped: Cell<usize>,
     confirmation: RefCell<Option<Rc<FolderConfirmation>>>,
+    tabs_confirmation: RefCell<Option<Rc<OpenTabsConfirmation>>>,
     last_reports: RefCell<Vec<FileWriteReport>>,
+    last_tab_reports: RefCell<Vec<TabApplyReport>>,
 }
 
-/// Install search with the default [`BackupWriter`].
+/// Install search with the production T048 folder writer and persistent
+/// private state-directory backups.
 pub fn install_search(shell: &Rc<Shell>) -> Rc<SearchWiring> {
-    install_search_with(shell, Rc::new(BackupWriter::in_temp_dir()))
+    install_search_impl(shell, None)
 }
 
 /// Install search with an injected final writer. Installing twice keeps the
 /// first wiring and only replaces its writer.
 pub fn install_search_with(shell: &Rc<Shell>, writer: Rc<dyn FolderWriter>) -> Rc<SearchWiring> {
+    install_search_impl(shell, Some(writer))
+}
+
+fn install_search_impl(
+    shell: &Rc<Shell>,
+    writer: Option<Rc<dyn FolderWriter>>,
+) -> Rc<SearchWiring> {
     if let Some(existing) = shell.search() {
-        existing.set_writer(writer);
+        *existing.writer.borrow_mut() = writer;
         return existing;
     }
     let last_match = Rc::new(RefCell::new(None));
@@ -536,6 +799,8 @@ pub fn install_search_with(shell: &Rc<Shell>, writer: Rc<dyn FolderWriter>) -> R
         panel,
         in_files: InFilesService::new(),
         writer: RefCell::new(writer),
+        backup_root: RefCell::default(),
+        last_backup_dir: RefCell::default(),
         scope_marks: RefCell::default(),
         last_match,
         origin: Cell::new(None),
@@ -543,7 +808,9 @@ pub fn install_search_with(shell: &Rc<Shell>, writer: Rc<dyn FolderWriter>) -> R
         active: RefCell::default(),
         skipped: Cell::new(0),
         confirmation: RefCell::default(),
+        tabs_confirmation: RefCell::default(),
         last_reports: RefCell::default(),
+        last_tab_reports: RefCell::default(),
     });
     let weak = Rc::downgrade(&wiring);
     let service: SearchService = Rc::new(move |request: &FindRequest| match weak.upgrade() {
@@ -564,6 +831,26 @@ pub fn install_search_with(shell: &Rc<Shell>, writer: Rc<dyn FolderWriter>) -> R
         }
     });
     wiring.install_handlers(shell);
+    wiring.connect_dialog_mark_sync();
+    // Attach a LiveSearchMarks controller to every existing tab and to tabs
+    // created later. Tabs own the controller, so closing a tab drops its
+    // overlay and bookmark state with it.
+    let weak = Rc::downgrade(&wiring);
+    shell
+        .tabs()
+        .notebook()
+        .connect_page_added(move |_, page, _| {
+            if let Some(wiring) = weak.upgrade() {
+                if let Some(shell) = wiring.shell.upgrade() {
+                    if let Some(tab) = shell.tabs().tab_for_page(page) {
+                        wiring.ensure_search_marks(&tab);
+                    }
+                }
+            }
+        });
+    for tab in shell.tabs().tabs() {
+        wiring.ensure_search_marks(&tab);
+    }
     shell.set_search(wiring.clone());
     wiring
 }
@@ -577,9 +864,32 @@ impl SearchWiring {
         &self.panel
     }
 
-    /// Replace the final folder writer.
+    /// Replace the final folder writer (tests/custom integration).
     pub fn set_writer(&self, writer: Rc<dyn FolderWriter>) {
-        *self.writer.borrow_mut() = writer;
+        *self.writer.borrow_mut() = Some(writer);
+    }
+
+    /// Restore the default production T048 writer.
+    pub fn use_default_writer(&self) {
+        *self.writer.borrow_mut() = None;
+    }
+
+    /// Override the persistent backup parent directory (tests).
+    pub fn set_backup_root(&self, root: impl Into<PathBuf>) {
+        *self.backup_root.borrow_mut() = Some(root.into());
+    }
+
+    /// Effective persistent backup parent directory for the default writer.
+    pub fn backup_root(&self) -> PathBuf {
+        self.backup_root
+            .borrow()
+            .clone()
+            .unwrap_or_else(default_backup_root)
+    }
+
+    /// Backup directory created by the last confirmed folder write, if any.
+    pub fn last_backup_dir(&self) -> Option<PathBuf> {
+        self.last_backup_dir.borrow().clone()
     }
 
     /// The pending folder-write confirmation, if any.
@@ -587,13 +897,31 @@ impl SearchWiring {
         self.confirmation.borrow().clone()
     }
 
+    /// The pending open-tab replacement confirmation, if any.
+    pub fn tabs_confirmation(&self) -> Option<Rc<OpenTabsConfirmation>> {
+        self.tabs_confirmation.borrow().clone()
+    }
+
     /// Per-file statuses of the last confirmed folder write.
     pub fn last_write_reports(&self) -> Vec<FileWriteReport> {
         self.last_reports.borrow().clone()
     }
 
+    /// Per-tab statuses of the last confirmed open-tab Replace All.
+    pub fn last_tab_reports(&self) -> Vec<TabApplyReport> {
+        self.last_tab_reports.borrow().clone()
+    }
+
     pub fn last_match(&self) -> Option<LastMatch> {
         self.last_match.borrow().clone()
+    }
+
+    /// The live search-marks controller for one open tab, attaching it on
+    /// demand (it is normally attached as soon as the tab is created).
+    pub fn search_marks_for(&self, document: DocumentId) -> Option<Rc<LiveSearchMarks>> {
+        let shell = self.shell.upgrade()?;
+        let tab = shell.tabs().tab(document)?;
+        Some(self.ensure_search_marks(&tab))
     }
 
     /// Whether a background search or preview is running.
@@ -601,8 +929,175 @@ impl SearchWiring {
         self.active.borrow().is_some()
     }
 
+    fn ensure_search_marks(&self, tab: &Tab) -> Rc<LiveSearchMarks> {
+        if let Some(marks) = tab.search_marks() {
+            return marks;
+        }
+        let engine = tab.engine();
+        let marks = Rc::new(LiveSearchMarks::attach_with_view(
+            engine.buffer(),
+            engine.view(),
+        ));
+        tab.set_search_marks(marks.clone());
+        marks
+    }
+
+    /// Refresh the current tab's search marks from the Find dialog's query
+    /// and scope, or clear them when the query is empty or the scope is not
+    /// the current document.
+    fn sync_marks_from_dialog(&self) {
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        let Some(tab) = shell.current() else {
+            return;
+        };
+        let (scope, query) = {
+            let model = self.dialog.model();
+            (model.scope_kind(), model.query())
+        };
+        let marks = self.ensure_search_marks(&tab);
+        if !matches!(scope, ScopeKind::Document | ScopeKind::Selection) || query.text.is_empty() {
+            marks.clear_search_marks();
+        } else {
+            // Invalid regex queries keep the previous coherent visual state.
+            let _ = self.apply_marks_query(&tab, &marks, &query, scope == ScopeKind::Selection);
+        }
+    }
+
+    fn sync_marks_for_query(&self, tab: &Tab, query: &SearchQuery, scope: &SearchScope) {
+        let marks = self.ensure_search_marks(tab);
+        if query.text.is_empty() {
+            marks.clear_search_marks();
+        } else {
+            // Invalid regex queries keep the previous coherent visual state.
+            let _ = self.apply_marks_query(tab, &marks, query, *scope == SearchScope::Selection);
+        }
+    }
+
+    /// Activate `query` on `marks`, restricted to the anchored selection
+    /// scope when `selection` is set. The same `GtkTextMark`s that bound
+    /// Replace/Find in the selection bound the overlay and bookmark matcher,
+    /// so the scope keeps following edits. Without a scope for this tab,
+    /// Selection highlights nothing rather than the whole document.
+    fn apply_marks_query(
+        &self,
+        tab: &Tab,
+        marks: &LiveSearchMarks,
+        query: &SearchQuery,
+        selection: bool,
+    ) -> Result<usize, SearchError> {
+        if !selection {
+            return marks.set_query(query);
+        }
+        let scope = self.scope_marks.borrow();
+        match scope.as_ref().filter(|scope| scope.document == tab.id()) {
+            Some(scope) => marks.set_query_in(query, Some((&scope.start, &scope.end))),
+            None => {
+                marks.clear_search_marks();
+                Err(SearchError::InvalidScope)
+            }
+        }
+    }
+
+    fn clear_current_search_marks(&self) {
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        let Some(tab) = shell.current() else {
+            return;
+        };
+        if let Some(marks) = tab.search_marks() {
+            marks.clear_search_marks();
+        }
+    }
+
+    fn connect_dialog_mark_sync(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.dialog.query_entry().connect_changed(move |_| {
+            if let Some(wiring) = weak.upgrade() {
+                wiring.sync_marks_from_dialog();
+            }
+        });
+        for check in [
+            self.dialog.case_check(),
+            self.dialog.word_check(),
+            self.dialog.regex_check(),
+            self.dialog.multiline_check(),
+        ] {
+            let weak = Rc::downgrade(self);
+            check.connect_toggled(move |_| {
+                if let Some(wiring) = weak.upgrade() {
+                    wiring.sync_marks_from_dialog();
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.dialog
+            .scope_dropdown()
+            .connect_selected_notify(move |_| {
+                if let Some(wiring) = weak.upgrade() {
+                    wiring.sync_marks_from_dialog();
+                }
+            });
+    }
+
+    fn run_mark_action(&self, action: SearchMarkAction) {
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        let Some(tab) = shell.current() else {
+            return;
+        };
+        let marks = self.ensure_search_marks(&tab);
+        let (dialog_query, dialog_scope) = {
+            let model = self.dialog.model();
+            (model.query(), model.scope_kind())
+        };
+        if action != SearchMarkAction::ClearSearchMarks && !dialog_query.text.is_empty() {
+            // Always (re)apply with the dialog's scope so a Selection scope
+            // can never be widened to the whole document by these actions.
+            let selection = dialog_scope == ScopeKind::Selection;
+            if let Err(error) = self.apply_marks_query(&tab, &marks, &dialog_query, selection) {
+                shell.show_status(StatusKind::Error, error.to_string());
+                return;
+            }
+        }
+        match marks.run_action(action) {
+            SearchMarkOutcome::Marked(0) => {
+                shell.show_status(StatusKind::Info, "No matches");
+            }
+            SearchMarkOutcome::Marked(count) => {
+                shell.show_status(
+                    StatusKind::Info,
+                    format!("Marked {count} match{}", if count == 1 { "" } else { "es" }),
+                );
+            }
+            SearchMarkOutcome::Bookmarked(lines) if lines.is_empty() => {
+                shell.show_status(StatusKind::Info, "No matching lines to bookmark");
+            }
+            SearchMarkOutcome::Bookmarked(lines) => {
+                shell.show_status(
+                    StatusKind::Info,
+                    format!(
+                        "Bookmarked {} matching line{}",
+                        lines.len(),
+                        if lines.len() == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            SearchMarkOutcome::Cleared => {
+                shell.show_status(StatusKind::Info, "Search marks cleared");
+            }
+        }
+        if !self.dialog.widget().is_visible() {
+            shell.focus_editor();
+        }
+    }
+
     fn install_handlers(self: &Rc<Self>, shell: &Shell) {
-        let actions: [(&str, fn(&Rc<SearchWiring>)); 5] = [
+        type SearchAction = fn(&Rc<SearchWiring>);
+        let actions: [(&str, SearchAction); 5] = [
             (FIND, |wiring| wiring.open(OpenMode::Find)),
             (REPLACE, |wiring| wiring.open(OpenMode::Replace)),
             (FIND_IN_FILES, |wiring| wiring.open(OpenMode::Files)),
@@ -624,9 +1119,20 @@ impl SearchWiring {
                 }),
             );
         }
+        for action in SearchMarkAction::ALL {
+            let weak = Rc::downgrade(self);
+            let _ = shell.registry().set_handler(
+                action.action_name(),
+                Rc::new(move || {
+                    if let Some(wiring) = weak.upgrade() {
+                        wiring.run_mark_action(action);
+                    }
+                }),
+            );
+        }
     }
 
-    fn marks_for(&self, document: DocumentId) -> bool {
+    fn has_scope_marks(&self, document: DocumentId) -> bool {
         self.scope_marks
             .borrow()
             .as_ref()
@@ -651,7 +1157,7 @@ impl SearchWiring {
                 self.last_match.borrow().as_ref().is_some_and(|last| {
                     last.document == tab.id() && last.version == version && last.range == *range
                 })
-            }) && self.marks_for(tab.id());
+            }) && self.has_scope_marks(tab.id());
             if !reuse {
                 *self.scope_marks.borrow_mut() = None;
                 if let Some(range) = selection.clone() {
@@ -666,7 +1172,7 @@ impl SearchWiring {
                     *self.last_match.borrow_mut() = None;
                 }
             }
-            has_scope = self.marks_for(tab.id());
+            has_scope = self.has_scope_marks(tab.id());
             context.folder = tab.path().and_then(|p| p.parent().map(Path::to_path_buf));
             self.origin.set(Some(tab.id()));
         }
@@ -694,6 +1200,7 @@ impl SearchWiring {
                 }
             }
         });
+        self.sync_marks_from_dialog();
         if mode == OpenMode::Replace {
             self.dialog.replace_entry().grab_focus();
             self.dialog.replace_entry().select_region(0, -1);
@@ -770,6 +1277,12 @@ impl SearchWiring {
     /// later on the GTK thread.
     pub fn handle(self: &Rc<Self>, request: &FindRequest) -> Result<FindOutcome, SearchError> {
         let shell = self.shell.upgrade().ok_or(SearchError::Cancelled)?;
+        if !matches!(
+            &request.scope,
+            SearchScope::Document | SearchScope::Selection
+        ) {
+            self.clear_current_search_marks();
+        }
         match (&request.scope, request.action) {
             (SearchScope::Document | SearchScope::Selection, _) => {
                 self.handle_document(&shell, request)
@@ -824,9 +1337,11 @@ impl SearchWiring {
                 let hits = find_all_hits(engine, query, &scope)?;
                 let matches = hits.len();
                 self.publish_hits(hits);
+                self.sync_marks_for_query(&tab, query, &request.scope);
                 return Ok(FindOutcome::Listed { matches });
             }
         };
+        self.sync_marks_for_query(&tab, query, &request.scope);
         if let Some((version, range)) = step.selected {
             *self.last_match.borrow_mut() = Some(LastMatch {
                 document: tab.id(),
@@ -848,6 +1363,10 @@ impl SearchWiring {
         self.in_files.cancel();
         let pending = self.confirmation.borrow_mut().take();
         if let Some(pending) = pending {
+            close_window(&pending.window);
+        }
+        let pending_tabs = self.tabs_confirmation.borrow_mut().take();
+        if let Some(pending) = pending_tabs {
             close_window(&pending.window);
         }
         let generation = self.generation.get() + 1;
@@ -912,26 +1431,25 @@ impl SearchWiring {
     }
 
     fn replace_open_tabs(
-        &self,
+        self: &Rc<Self>,
         shell: &Shell,
         request: &FindRequest,
     ) -> Result<FindOutcome, SearchError> {
         let snapshots = tab_snapshots(shell);
-        let host = LiveTabs(self.shell.clone());
         let replacement = request.replacement.as_deref().unwrap_or("");
-        let result = replace_in_open_tabs(&snapshots, &request.query, replacement, &host)?;
-        let rejected = result.rejected();
-        if rejected > 0 {
-            shell.show_status(
-                StatusKind::Error,
-                format!(
-                    "{rejected} tab(s) changed or closed during Replace All and were not edited"
-                ),
-            );
+        let cancel = Cancellation::default();
+        let _ = self.begin_async();
+        let result = search_open_tabs(&snapshots, &request.query, &cancel)
+            .and_then(|results| preview_replacements(&results, replacement, &cancel));
+        self.active.borrow_mut().take();
+        let preview = result?;
+        if preview.tabs.is_empty() || preview.total_edits() == 0 {
+            return Ok(FindOutcome::Replaced { count: 0 });
         }
-        Ok(FindOutcome::Replaced {
-            count: result.replaced,
-        })
+        let confirmation = OpenTabsConfirmation::build(self, shell, request.id, preview);
+        *self.tabs_confirmation.borrow_mut() = Some(confirmation.clone());
+        confirmation.window.present();
+        Ok(FindOutcome::Started)
     }
 
     fn start_folder_search(
@@ -1068,7 +1586,9 @@ impl SearchWiring {
                         let files: Vec<PathBuf> = walked.paths().map(Path::to_path_buf).collect();
                         let request = PreviewRequest::new(query, replacement, files)
                             .with_root(folder.clone());
-                        build_preview(&request, &open, &token)
+                        let mut preview = build_preview(&request, &open, &token)?;
+                        preview.add_walk_diagnostics(&walked);
+                        Ok(preview)
                     });
                 let _ = sender.send(result);
             })
@@ -1110,11 +1630,17 @@ impl SearchWiring {
         if preview.files().is_empty() {
             self.complete(request, Ok(FindOutcome::Replaced { count: 0 }));
             if !preview.excluded().is_empty() {
+                let details: Vec<String> = preview
+                    .excluded()
+                    .iter()
+                    .map(|excluded| format!("{} — {}", excluded.path.display(), excluded.reason))
+                    .collect();
                 shell.show_status(
                     StatusKind::Info,
                     format!(
-                        "No file changed; {} file(s) were excluded",
-                        preview.excluded().len()
+                        "No file changed; {} file(s) were excluded: {}",
+                        preview.excluded().len(),
+                        details.join("; ")
                     ),
                 );
             }
@@ -1147,12 +1673,29 @@ impl SearchWiring {
             self.restore_editor();
             return;
         }
-        let (preview, mut reports) = recheck_open_buffers(&shell, preview);
-        let writer = self.writer.borrow().clone();
         // Editor actions stay disabled for the duration of the write.
         let notebook = shell.tabs().notebook().clone();
         notebook.set_sensitive(false);
-        reports.extend(writer.write(&preview));
+        let custom = self.writer.borrow().clone();
+        let (reports, backup_dir) = if let Some(writer) = custom {
+            let (checked, mut skipped) = recheck_open_buffers(&shell, preview);
+            let mut reports = Vec::new();
+            reports.append(&mut skipped);
+            reports.extend(writer.write(&checked));
+            let backup_dir = reports.iter().find_map(|report| match &report.status {
+                FileWriteStatus::Written {
+                    backup: Some(path), ..
+                } => path.parent().map(Path::to_path_buf),
+                _ => None,
+            });
+            (reports, backup_dir)
+        } else {
+            // Production path: the real T048 apply_approved implementation
+            // with the actual preview identities and live tab revisions.
+            let root = self.backup_root();
+            let result = real_writer::apply_preview(&shell, &preview, &root);
+            (result.reports, result.backup_dir)
+        };
         notebook.set_sensitive(true);
         reload_written(&shell, &reports);
         let replaced: usize = reports.iter().filter_map(FileWriteReport::written).sum();
@@ -1171,6 +1714,9 @@ impl SearchWiring {
             Ok(FindOutcome::Replaced { count: replaced }),
         );
         let mut text = format!("Replaced {replaced} occurrence(s) in {written} file(s)");
+        if let Some(dir) = &backup_dir {
+            text.push_str(&format!("; backups in {}", dir.display()));
+        }
         if !problems.is_empty() {
             text.push_str("; not changed: ");
             text.push_str(&problems.join(", "));
@@ -1184,7 +1730,74 @@ impl SearchWiring {
             text,
         );
         *self.last_reports.borrow_mut() = reports;
+        *self.last_backup_dir.borrow_mut() = backup_dir;
         self.restore_editor();
+    }
+
+    /// Finish the pending open-tab replacement confirmation. Cancelling
+    /// touches no buffer; confirming applies only the checked tabs through
+    /// the T044 approval model (one undo unit per modified tab).
+    pub fn finish_tabs_confirmation(&self, confirm: bool) {
+        let taken = self.tabs_confirmation.borrow_mut().take();
+        let Some(confirmation) = taken else {
+            return;
+        };
+        confirmation.sync();
+        let preview = confirmation.preview.clone();
+        close_window(&confirmation.window);
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        if !confirm {
+            self.complete(confirmation.request, Err(SearchError::Cancelled));
+            shell.show_status(
+                StatusKind::Info,
+                "Replace in open tabs cancelled; no tab was changed",
+            );
+            shell.focus_editor();
+            return;
+        }
+        let approvals: Vec<TabApproval> = confirmation
+            .checks
+            .iter()
+            .filter(|entry| entry.1.is_active())
+            .filter_map(|entry| preview.tab(entry.0))
+            .map(|plan| TabApproval::all(plan.version()))
+            .collect();
+        let host = LiveTabs(self.shell.clone());
+        let reports = apply_approved(&preview, &approvals, &host);
+        let replaced: usize = reports
+            .iter()
+            .map(|report| match report.status {
+                TabApplyStatus::Applied { replacements, .. } => replacements,
+                _ => 0,
+            })
+            .sum();
+        let rejected = reports
+            .iter()
+            .filter(|report| {
+                matches!(
+                    report.status,
+                    TabApplyStatus::Closed
+                        | TabApplyStatus::Stale { .. }
+                        | TabApplyStatus::Failed(_)
+                )
+            })
+            .count();
+        *self.last_tab_reports.borrow_mut() = reports;
+        self.complete(
+            confirmation.request,
+            Ok(FindOutcome::Replaced { count: replaced }),
+        );
+        if rejected > 0 {
+            shell.show_status(
+                StatusKind::Error,
+                format!(
+                    "{rejected} tab(s) changed or closed during Replace All and were not edited"
+                ),
+            );
+        }
+        shell.focus_editor();
     }
 }
 
@@ -1201,18 +1814,30 @@ fn recheck_open_buffers(
     shell: &Shell,
     mut preview: ReplacePreview,
 ) -> (ReplacePreview, Vec<FileWriteReport>) {
-    let selected: Vec<(PathBuf, Option<Version>)> = preview
+    let selected: Vec<(PathBuf, Vec<Version>)> = preview
         .selected_files()
-        .map(|file| (file.path().to_path_buf(), file.open_version()))
+        .map(|file| {
+            let expected = if file.open_versions().is_empty() {
+                file.open_version().into_iter().collect()
+            } else {
+                file.open_versions().to_vec()
+            };
+            (file.path().to_path_buf(), expected)
+        })
         .collect();
     let mut reports = Vec::new();
-    for (path, open_version) in selected {
-        let Some(tab) = tab_for_path(shell, &path) else {
+    for (path, open_versions) in selected {
+        let tabs = tabs_for_path(shell, &path);
+        if tabs.is_empty() {
             continue;
-        };
-        let reason = if tab.is_dirty() {
+        }
+        let reason = if tabs.iter().any(|tab| tab.is_dirty()) {
             Some("open with unsaved changes")
-        } else if open_version.is_some_and(|version| version != tab.engine().version()) {
+        } else if !open_versions.is_empty()
+            && tabs
+                .iter()
+                .any(|tab| !open_versions.contains(&tab.engine().version()))
+        {
             Some("the open document changed after the preview")
         } else {
             None
@@ -1228,19 +1853,18 @@ fn recheck_open_buffers(
     (preview, reports)
 }
 
-/// Reload clean tabs whose file was rewritten so they show the new text.
+/// Reload every clean tab whose file was rewritten so they show the new text.
 fn reload_written(shell: &Shell, reports: &[FileWriteReport]) {
     let store = shell.store();
     for report in reports.iter().filter(|r| r.written().is_some()) {
-        let Some(tab) = tab_for_path(shell, &report.path) else {
-            continue;
-        };
-        if tab.is_dirty() {
-            continue;
-        }
-        let path = tab.path().unwrap_or_else(|| report.path.clone());
-        if let Ok((state, text)) = FileState::open(store.as_ref(), &path) {
-            tab.load_file(state, &text);
+        for tab in tabs_for_path(shell, &report.path) {
+            if tab.is_dirty() {
+                continue;
+            }
+            let path = tab.path().unwrap_or_else(|| report.path.clone());
+            if let Ok((state, text)) = FileState::open(store.as_ref(), &path) {
+                tab.load_file(state, &text);
+            }
         }
     }
     shell.tabs().changed();

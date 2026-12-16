@@ -871,7 +871,7 @@ fn check_probe(bytes: &[u8], truncated: bool) -> Result<(), SkipReason> {
         },
         Encoding::Utf16LeBom | Encoding::Utf16BeBom => {
             let usable = body.len() & !1;
-            let units = body[..usable].chunks_exact(2).map(|pair| {
+            let units = body[..usable].as_chunks::<2>().0.iter().map(|pair| {
                 if encoding == Encoding::Utf16LeBom {
                     u16::from_le_bytes([pair[0], pair[1]])
                 } else {

@@ -489,7 +489,7 @@ mod tests {
                 fake.revealed.borrow().as_slice(),
                 [(version(2, 0), start..start + 4)]
             );
-            assert_eq!(fake.opened.borrow().as_slice(), [b.clone()]);
+            assert_eq!(fake.opened.borrow().as_slice(), std::slice::from_ref(&b));
             assert_eq!(reports.borrow().len(), 1);
             assert_eq!(reports.borrow()[0].as_ref().unwrap().row, second.added[0]);
 

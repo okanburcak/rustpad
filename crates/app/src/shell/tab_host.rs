@@ -25,6 +25,9 @@ pub struct Tab {
     /// wiring.  Owned by the tab so closing it drops the controller (and its
     /// buffer references) with no global strong retention.
     selection: RefCell<Option<Rc<crate::wiring::selection::SelectionController>>>,
+    /// Per-tab search highlighting and search-created bookmark controller
+    /// installed by the search wiring. Dropped with the tab.
+    search_marks: RefCell<Option<Rc<rustpad_editor::search_marks::LiveSearchMarks>>>,
 }
 
 impl Tab {
@@ -92,6 +95,25 @@ impl Tab {
         controller: Rc<crate::wiring::selection::SelectionController>,
     ) {
         *self.selection.borrow_mut() = Some(controller);
+    }
+
+    /// The live search marks controller for this tab, if attached.
+    pub fn search_marks(&self) -> Option<Rc<rustpad_editor::search_marks::LiveSearchMarks>> {
+        self.search_marks.borrow().clone()
+    }
+
+    /// Attach the per-tab search marks controller.
+    pub fn set_search_marks(&self, marks: Rc<rustpad_editor::search_marks::LiveSearchMarks>) {
+        *self.search_marks.borrow_mut() = Some(marks);
+    }
+
+    /// Sorted zero-based lines carrying search-created bookmarks on this tab.
+    pub fn search_bookmark_lines(&self) -> Vec<usize> {
+        self.search_marks
+            .borrow()
+            .as_ref()
+            .map(|marks| marks.search_bookmark_lines())
+            .unwrap_or_default()
     }
 
     pub fn path(&self) -> Option<PathBuf> {
@@ -308,6 +330,7 @@ impl TabHost {
             file: RefCell::new(FileState::untitled()),
             primary_released: Cell::new(false),
             selection: RefCell::default(),
+            search_marks: RefCell::default(),
         });
         // GtkTextView attaches PRIMARY in its realize handler; detach again
         // right after when the tab is not current.

@@ -169,8 +169,11 @@ pub struct ApprovedFile {
     pub identity: Option<FileIdentity>,
     /// Encoding and line endings seen by the preview.
     pub format: FileFormat,
-    /// Version of the clean tab showing the file at preview time.
+    /// Version of the first clean tab showing the file at preview time.
     pub open_version: Option<Version>,
+    /// Every clean tab revision showing the file at preview time (including
+    /// `open_version` when present). The same file can be open in several tabs.
+    pub open_versions: Vec<Version>,
     /// Sorted, non-overlapping edits.
     pub edits: Vec<FileEdit>,
 }
@@ -189,6 +192,7 @@ impl ApprovedFile {
             identity: None,
             format,
             open_version: None,
+            open_versions: Vec::new(),
             edits,
         }
     }
@@ -200,6 +204,18 @@ impl ApprovedFile {
 
     pub fn with_open_version(mut self, version: Option<Version>) -> Self {
         self.open_version = version;
+        self.open_versions = version.into_iter().collect();
+        self
+    }
+
+    /// Record every clean tab revision that was open for this file at preview
+    /// time. `open_version` remains the first entry for compatibility.
+    pub fn with_open_versions<I>(mut self, versions: I) -> Self
+    where
+        I: IntoIterator<Item = Version>,
+    {
+        self.open_versions = versions.into_iter().collect();
+        self.open_version = self.open_versions.first().copied();
         self
     }
 
@@ -241,10 +257,19 @@ impl ApprovalSet {
 }
 
 /// Live state of an editor buffer for a path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BufferState {
     Closed,
-    Open { version: Version, dirty: bool },
+    Open {
+        version: Version,
+        dirty: bool,
+    },
+    /// The path is open in more than one tab. Every entry must be checked
+    /// before writing; the file is safe only when all tabs are clean and
+    /// their revisions match the preview snapshot.
+    OpenMany {
+        tabs: Vec<(Version, bool)>,
+    },
 }
 
 /// Queried before reading and again just before the rename.
@@ -787,7 +812,30 @@ fn buffer_gate(
                         }));
                     }
                 }
-                reload = Some(version);
+                reload.get_or_insert(version);
+            }
+            BufferState::OpenMany { tabs } => {
+                if let Some((version, _)) = tabs.iter().find(|(_, dirty)| *dirty) {
+                    return Err(skip(SkipReason::DirtyBuffer { version: *version }));
+                }
+                let has_expected = file.open_version.is_some() || !file.open_versions.is_empty();
+                for (version, _) in &tabs {
+                    if has_expected {
+                        let expected = if file.open_versions.is_empty() {
+                            // Legacy approvals only carry the single old field.
+                            file.open_version == Some(*version)
+                        } else {
+                            file.open_versions.contains(version)
+                        };
+                        if !expected {
+                            return Err(skip(SkipReason::BufferChanged {
+                                expected: file.open_version,
+                                found: *version,
+                            }));
+                        }
+                    }
+                    reload.get_or_insert(*version);
+                }
             }
         }
     }

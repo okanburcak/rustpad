@@ -322,6 +322,66 @@ fn t048_external_edits_buffers_and_selection_decide_per_file_status() {
     assert_eq!(fs::read(&unselected).unwrap(), b"old\n");
 }
 
+#[test]
+fn t048_multiple_open_tabs_are_checked_together() {
+    let scratch = Scratch::new("multi-buffers");
+    let root = scratch.join("root");
+    let ok = scratch.write("root/ok.txt", b"old\n");
+    let changed = scratch.write("root/changed.txt", b"old\n");
+    let dirty = scratch.write("root/dirty.txt", b"old\n");
+    let first = version(1, 1);
+    let second = version(2, 1);
+    let stale = version(2, 2);
+    let approval = ApprovalSet::new(
+        &root,
+        vec![
+            approve(&ok, "old", "new").with_open_versions([first, second]),
+            approve(&changed, "old", "new").with_open_versions([first, second]),
+            approve(&dirty, "old", "new").with_open_versions([first, second]),
+        ],
+    );
+    let buffers = |path: &Path| match path.file_name().and_then(|name| name.to_str()) {
+        Some("ok.txt") => BufferState::OpenMany {
+            tabs: vec![(first, false), (second, false)],
+        },
+        Some("changed.txt") => BufferState::OpenMany {
+            tabs: vec![(first, false), (stale, false)],
+        },
+        Some("dirty.txt") => BufferState::OpenMany {
+            tabs: vec![(first, false), (second, true)],
+        },
+        _ => BufferState::Closed,
+    };
+    let report = apply_approved(
+        &approval,
+        &ApplyOptions::new(scratch.join("backups")),
+        &buffers,
+        &Cancellation::default(),
+    );
+    assert!(matches!(
+        status(&report, &ok),
+        FileStatus::Replaced {
+            replacements: 1,
+            ..
+        }
+    ));
+    assert_eq!(report.outcome(&ok).unwrap().reload_buffer, Some(first));
+    assert_eq!(
+        status(&report, &changed),
+        &FileStatus::Skipped(SkipReason::BufferChanged {
+            expected: Some(first),
+            found: stale,
+        })
+    );
+    assert_eq!(
+        status(&report, &dirty),
+        &FileStatus::Skipped(SkipReason::DirtyBuffer { version: second })
+    );
+    assert_eq!(fs::read(&ok).unwrap(), b"new\n");
+    assert_eq!(fs::read(&changed).unwrap(), b"old\n");
+    assert_eq!(fs::read(&dirty).unwrap(), b"old\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn t048_changed_path_identity_with_identical_text_is_rejected() {

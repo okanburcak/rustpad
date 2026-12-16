@@ -688,8 +688,8 @@ pub fn file_labels(paths: &[&Path]) -> Vec<String> {
     };
     loop {
         let mut by_label: HashMap<String, Vec<usize>> = HashMap::new();
-        for i in 0..paths.len() {
-            by_label.entry(label(i, depth[i])).or_default().push(i);
+        for (i, &d) in depth.iter().enumerate() {
+            by_label.entry(label(i, d)).or_default().push(i);
         }
         let mut grew = false;
         let mut ambiguous = Vec::new();
@@ -978,7 +978,7 @@ pub(crate) mod tests {
         let jumped = model.activate(added[1], &fake).unwrap();
         assert_eq!(jumped.version, version(22, 0));
         assert_eq!(&MAIN_B[jumped.range.clone()], "İstanbul");
-        assert_eq!(fake.opened.borrow().as_slice(), [b.clone()]);
+        assert_eq!(fake.opened.borrow().as_slice(), std::slice::from_ref(&b));
 
         let jumped = model.activate(added[0], &fake).unwrap();
         let expected = MAIN_A.match_indices("İstanbul").nth(1).unwrap().0;

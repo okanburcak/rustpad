@@ -51,7 +51,7 @@ use rustpad_contracts::Version;
 use rustpad_search::replace_files::{
     ApprovalSet, ApprovedFile, ContentFingerprint, FileEdit, FileIdentity,
 };
-use rustpad_search::walk::{open_candidate_file, DEFAULT_MAX_FILE_SIZE};
+use rustpad_search::walk::{open_candidate_file, SkipReason, WalkResult, DEFAULT_MAX_FILE_SIZE};
 use rustpad_search::{literal, regex, Cancellation, SearchError, SearchQuery};
 use rustpad_storage::{FileFormat, LoadedText, StorageError};
 
@@ -228,6 +228,7 @@ pub struct PreviewFile {
     fingerprint: TargetFingerprint,
     format: FileFormat,
     open_version: Option<Version>,
+    open_versions: Vec<Version>,
     edits: Vec<PlannedEdit>,
     hunks: Vec<Hunk>,
     selected: bool,
@@ -253,9 +254,14 @@ impl PreviewFile {
         self.format
     }
 
-    /// Version of the clean open tab for this file, if any.
+    /// Version of the first clean open tab for this file, if any.
     pub fn open_version(&self) -> Option<Version> {
         self.open_version
+    }
+
+    /// Every clean open tab revision for this file at preview time.
+    pub fn open_versions(&self) -> &[Version] {
+        &self.open_versions
     }
 
     pub fn edits(&self) -> &[PlannedEdit] {
@@ -290,15 +296,20 @@ impl PreviewFile {
             .iter()
             .map(|edit| FileEdit::new(edit.range.clone(), edit.replacement.clone()))
             .collect();
-        ApprovedFile::new(
+        let mut approved = ApprovedFile::new(
             self.path.clone(),
             self.fingerprint.content(),
             self.format,
             edits,
         )
         .with_identity(self.fingerprint.identity)
-        .with_open_version(self.open_version)
-        .with_selected(self.selected)
+        .with_selected(self.selected);
+        if self.open_versions.is_empty() {
+            approved = approved.with_open_version(self.open_version);
+        } else {
+            approved = approved.with_open_versions(self.open_versions.iter().copied());
+        }
+        approved
     }
 
     /// The full proposed text (no BOM) for this file given its raw bytes.
@@ -402,6 +413,50 @@ impl ReplacePreview {
 
     pub fn excluded(&self) -> &[ExcludedFile] {
         &self.excluded
+    }
+
+    /// Carry walker skip/error diagnostics into the preview's excluded list.
+    /// Content and I/O problems (binary, oversized, invalid encoding,
+    /// unreadable/non-regular entries) become typed exclusions; policy skips
+    /// such as hidden names or excluded globs stay out of the confirmation.
+    pub fn add_walk_diagnostics(&mut self, walked: &WalkResult) {
+        for skipped in &walked.skipped {
+            let reason = match &skipped.reason {
+                SkipReason::TooLarge { size, limit } => Some(ExclusionReason::TooLarge {
+                    len: *size,
+                    limit: *limit,
+                }),
+                SkipReason::Binary => Some(ExclusionReason::Binary),
+                SkipReason::UnsupportedEncoding { .. } => Some(
+                    ExclusionReason::UnsupportedEncoding(skipped.reason.to_string()),
+                ),
+                SkipReason::BrokenSymlink | SkipReason::NotRegularFile => {
+                    Some(ExclusionReason::Unreadable(skipped.reason.to_string()))
+                }
+                SkipReason::Hidden
+                | SkipReason::Excluded
+                | SkipReason::NotMatchingMask
+                | SkipReason::SymlinkDirectory
+                | SkipReason::SymlinkCycle { .. }
+                | SkipReason::DepthLimit => None,
+            };
+            if let Some(reason) = reason {
+                if !self.excluded.iter().any(|entry| entry.path == skipped.path) {
+                    self.excluded.push(ExcludedFile {
+                        path: skipped.path.clone(),
+                        reason,
+                    });
+                }
+            }
+        }
+        for error in &walked.errors {
+            if !self.excluded.iter().any(|entry| entry.path == error.path) {
+                self.excluded.push(ExcludedFile {
+                    path: error.path.clone(),
+                    reason: ExclusionReason::Unreadable(error.message.clone()),
+                });
+            }
+        }
     }
 
     /// Readable candidates without an effective change.
@@ -691,11 +746,12 @@ pub fn build_preview(
                 reason,
             })
         };
-        let buffer = open
+        let buffers: Vec<&OpenBuffer> = open
             .iter()
-            .find(|(open_key, _)| *open_key == key)
-            .map(|(_, buffer)| *buffer);
-        if let Some(buffer) = buffer.filter(|buffer| buffer.dirty) {
+            .filter(|(open_key, _)| *open_key == key)
+            .map(|(_, buffer)| *buffer)
+            .collect();
+        if let Some(buffer) = buffers.iter().copied().find(|buffer| buffer.dirty) {
             exclude(ExclusionReason::UnsavedChanges {
                 version: buffer.version,
             });
@@ -732,13 +788,15 @@ pub fn build_preview(
             exclude(ExclusionReason::Binary);
             continue;
         }
-        if let Some(buffer) = buffer {
-            if buffer.text != loaded.text {
-                exclude(ExclusionReason::ChangedOnDisk {
-                    version: buffer.version,
-                });
-                continue;
-            }
+        if let Some(buffer) = buffers
+            .iter()
+            .copied()
+            .find(|buffer| buffer.text != loaded.text)
+        {
+            exclude(ExclusionReason::ChangedOnDisk {
+                version: buffer.version,
+            });
+            continue;
         }
         let edits = match plan_edits(&loaded.text, request, compiled.as_ref(), cancel) {
             Ok(edits) => edits,
@@ -758,7 +816,8 @@ pub fn build_preview(
             path,
             fingerprint,
             format: loaded.format,
-            open_version: buffer.map(|buffer| buffer.version),
+            open_version: buffers.first().map(|buffer| buffer.version),
+            open_versions: buffers.iter().map(|buffer| buffer.version).collect(),
             edits,
             hunks,
             selected: true,

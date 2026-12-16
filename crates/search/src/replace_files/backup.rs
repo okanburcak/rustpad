@@ -191,6 +191,55 @@ pub(super) struct BackupSession {
     counter: usize,
 }
 
+/// Refuse backup roots that traverse an existing symbolic link: a link could
+/// redirect private backups outside the intended state directory.
+fn reject_symlink_components(path: &Path) -> io::Result<()> {
+    let mut probe = PathBuf::new();
+    for component in path.components() {
+        probe.push(component.as_os_str());
+        match fs::symlink_metadata(&probe) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is a symbolic link", probe.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Create the private backup parent below `root`, rejecting symlinks and
+/// restricting the directory to the current user on Unix.
+fn ensure_private_root(root: &Path) -> io::Result<()> {
+    reject_symlink_components(root)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(root)?;
+    reject_symlink_components(root)?;
+    let metadata = fs::symlink_metadata(root)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a private backup directory", root.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 impl BackupSession {
     pub(super) fn new(root: PathBuf) -> Self {
         Self {
@@ -206,7 +255,7 @@ impl BackupSession {
             return Ok(dir.clone());
         }
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(&self.root)?;
+        ensure_private_root(&self.root)?;
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
@@ -369,7 +418,7 @@ fn path_to_hex(path: &Path) -> String {
 }
 
 fn hex_to_path(text: &str) -> Option<PathBuf> {
-    if text.len() % 2 != 0 || !text.is_ascii() {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }
     let bytes = (0..text.len())

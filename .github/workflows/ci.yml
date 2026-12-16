@@ -1,4 +1,4 @@
-# RustPad v0.2 — Ubuntu CI
+# RustPad v0.3 — Ubuntu CI
 #
 # Builds the workspace, runs lint checks, executes all tests under Xvfb,
 # builds the release binary and runs the --self-test probe.
@@ -8,7 +8,7 @@
 name: RustPad CI
 on:
   push:
-    branches: ["main", "v0.2.*"]
+    branches: ["main", "v0.3.*"]
   pull_request:
     branches: ["main"]
 
@@ -34,10 +34,12 @@ jobs:
       - name: CI checks
         run: bash scripts/ci/check.sh
 
-      - name: T036 release gate — output summary
+      - name: T051 release gate — output summary
         if: always()
         run: |
-          echo "=== T036 Release Gate ==="
-          echo "Workspace version: 0.2.0"
+          echo "=== T051 Release Gate ==="
+          echo "Workspace version: 0.3.0"
           echo "Search fixtures: $(test -f fixtures/search/index.json && echo present || echo missing)"
-          echo "Ubuntu evidence: recorded in t036_ubuntu_evidence test"
+          echo "Search reference corpus: $(test -f fixtures/search/reference.json && echo present || echo missing)"
+          echo "T051 live search/replace coverage: tests/releases/v03/mod.rs"
+          echo "Ubuntu evidence: recorded in t036_ubuntu_evidence and the t051 release tests"
