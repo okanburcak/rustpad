@@ -10,5 +10,5 @@ pub mod wiring;
 
 pub mod appearance;
 pub mod find_dialog;
-pub mod results;
 pub mod replace_preview;
+pub mod results;

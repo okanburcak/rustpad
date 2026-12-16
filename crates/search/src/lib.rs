@@ -82,7 +82,9 @@ pub enum SearchError {
 impl fmt::Display for SearchError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidQuery(message) | Self::InvalidReplacement(message) => out.write_str(message),
+            Self::InvalidQuery(message) | Self::InvalidReplacement(message) => {
+                out.write_str(message)
+            }
             Self::InvalidScope => out.write_str("Invalid search scope"),
             Self::Cancelled => out.write_str("Search cancelled"),
             Self::MatchLimit => out.write_str("Regular expression exceeded its work limit"),
@@ -91,10 +93,10 @@ impl fmt::Display for SearchError {
 }
 
 impl std::error::Error for SearchError {}
-pub mod literal;
-pub mod regex;
-pub mod walk;
-pub mod replace_document;
-pub mod open_tabs;
 pub mod in_files;
+pub mod literal;
+pub mod open_tabs;
+pub mod regex;
+pub mod replace_document;
 pub mod replace_files;
+pub mod walk;

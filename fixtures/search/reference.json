@@ -1,0 +1,832 @@
+{
+  "version": "0.3.0",
+  "description": "T042 repeatable search reference corpus. Every offset is a zero-based half-open UTF-8 byte range. Small cases are checked in; the stress generator only writes into temporary directories.",
+  "semantics": {
+    "offsets": "Zero-based half-open UTF-8 byte ranges on valid scalar boundaries.",
+    "regex_groups": "CapturedMatch.groups[0] is the whole match range; later entries are capture groups in PCRE2 order and unmatched groups are null.",
+    "regex_names": "Named captures map to their 1-based PCRE2 group index.",
+    "literal_folding": "Case-insensitive literal search folds one Unicode scalar at a time. ASCII I/i fold together; U+0130 dotted capital I and U+0131 dotless i stay distinct from ASCII i/I. Other Unicode pairs such as s/S and ş/Ş fold together.",
+    "whole_word": "whole_word rejects a match adjacent to a Unicode alphanumeric scalar or underscore.",
+    "directory": "Directory cases decode by storage BOM rules; binary or invalid byte input is skipped with a diagnostic and contributes no hits.",
+    "open_tabs": "Open-tab targets are identified by document id plus revision, never by the display label.",
+    "changed_file": "A changed file or changed document revision makes a search snapshot and its replacement plan stale even when the path or display label is unchanged.",
+    "stress": "Large folders are generated deterministically from stress_generator into a temporary directory and never stored in fixtures/search."
+  },
+  "literal": [
+    {
+      "id": "literal_ascii_case_sensitive",
+      "text": "The quick brown fox jumps over the lazy dog. The fox is quick.",
+      "query": {
+        "text": "fox",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 62],
+      "expected_count": 2,
+      "expected_matches": [
+        [16, 19],
+        [49, 52]
+      ]
+    },
+    {
+      "id": "literal_ascii_case_insensitive",
+      "text": "Alpha alpha ALPHA alphabet",
+      "query": {
+        "text": "alpha",
+        "case_sensitive": false,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 26],
+      "expected_count": 4,
+      "expected_matches": [
+        [0, 5],
+        [6, 11],
+        [12, 17],
+        [18, 23]
+      ],
+      "notes": "Without whole_word the prefix in alphabet is included."
+    },
+    {
+      "id": "literal_whole_word",
+      "text": "cat catalog cat. _cat cat2",
+      "query": {
+        "text": "cat",
+        "case_sensitive": true,
+        "whole_word": true,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 26],
+      "expected_count": 2,
+      "expected_matches": [
+        [0, 3],
+        [12, 15]
+      ],
+      "notes": "catalog, _cat and cat2 are rejected because a word scalar is adjacent."
+    },
+    {
+      "id": "literal_multibyte_emoji",
+      "text": "a😀b😀c😀d",
+      "query": {
+        "text": "😀",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 16],
+      "expected_count": 3,
+      "expected_matches": [
+        [1, 5],
+        [6, 10],
+        [11, 15]
+      ]
+    },
+    {
+      "id": "literal_turkish_case_insensitive",
+      "text": "Şemsiye ve şeker. Şimdi şık.",
+      "query": {
+        "text": "ş",
+        "case_sensitive": false,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 32],
+      "expected_count": 4,
+      "expected_matches": [
+        [0, 2],
+        [12, 14],
+        [20, 22],
+        [27, 29]
+      ]
+    },
+    {
+      "id": "literal_dotted_dotless_i_case_sensitive",
+      "text": "I i İ ı I",
+      "query": {
+        "text": "i",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 11],
+      "expected_count": 1,
+      "expected_matches": [
+        [2, 3]
+      ]
+    },
+    {
+      "id": "literal_dotted_dotless_i_case_insensitive",
+      "text": "I i İ ı I",
+      "query": {
+        "text": "I",
+        "case_sensitive": false,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 11],
+      "expected_count": 3,
+      "expected_matches": [
+        [0, 1],
+        [2, 3],
+        [10, 11]
+      ],
+      "notes": "U+0130 at [4,6] and U+0131 at [7,9] do not fold to ASCII i/I."
+    },
+    {
+      "id": "literal_non_overlapping",
+      "text": "aaaaa",
+      "query": {
+        "text": "aa",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 5],
+      "expected_count": 2,
+      "expected_matches": [
+        [0, 2],
+        [2, 4]
+      ],
+      "notes": "v0.3 find_all returns sorted non-overlapping matches left to right."
+    },
+    {
+      "id": "literal_crlf_offsets",
+      "text": "first\r\nneedle\r\nneedle\r\n",
+      "query": {
+        "text": "needle",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 23],
+      "expected_count": 2,
+      "expected_matches": [
+        [7, 13],
+        [15, 21]
+      ]
+    },
+    {
+      "id": "literal_not_found",
+      "text": "Hello World",
+      "query": {
+        "text": "xyz",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 11],
+      "expected_count": 0,
+      "expected_matches": []
+    },
+    {
+      "id": "literal_empty_query",
+      "text": "Any text here",
+      "query": {
+        "text": "",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "scope": [0, 13],
+      "expected_count": 0,
+      "expected_matches": []
+    }
+  ],
+  "regex": [
+    {
+      "id": "regex_named_captures",
+      "text": "2024-03-07 and 2025-12-31",
+      "query": {
+        "text": "(?P<year>\\d{4})-(?P<month>\\d{2})-(?P<day>\\d{2})",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": false
+      },
+      "scope": [0, 25],
+      "expected_count": 2,
+      "expected_matches": [
+        {
+          "range": [0, 10],
+          "groups": [
+            [0, 10],
+            [0, 4],
+            [5, 7],
+            [8, 10]
+          ],
+          "names": {
+            "year": 1,
+            "month": 2,
+            "day": 3
+          }
+        },
+        {
+          "range": [15, 25],
+          "groups": [
+            [15, 25],
+            [15, 19],
+            [20, 22],
+            [23, 25]
+          ],
+          "names": {
+            "year": 1,
+            "month": 2,
+            "day": 3
+          }
+        }
+      ],
+      "replacement": "${day}/${month}/${year}",
+      "expected_expansion": "07/03/2024"
+    },
+    {
+      "id": "regex_zero_width_boundaries",
+      "text": "ab cd",
+      "query": {
+        "text": "\\b",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": false
+      },
+      "scope": [0, 5],
+      "expected_count": 4,
+      "expected_matches": [
+        {
+          "range": [0, 0],
+          "groups": [
+            [0, 0]
+          ],
+          "names": {}
+        },
+        {
+          "range": [2, 2],
+          "groups": [
+            [2, 2]
+          ],
+          "names": {}
+        },
+        {
+          "range": [3, 3],
+          "groups": [
+            [3, 3]
+          ],
+          "names": {}
+        },
+        {
+          "range": [5, 5],
+          "groups": [
+            [5, 5]
+          ],
+          "names": {}
+        }
+      ],
+      "notes": "After a zero-width match the next search starts one scalar later."
+    },
+    {
+      "id": "regex_unicode_properties",
+      "text": "İstanbul 😀 café",
+      "query": {
+        "text": "\\p{L}+",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": false
+      },
+      "scope": [0, 20],
+      "expected_count": 2,
+      "expected_matches": [
+        {
+          "range": [0, 9],
+          "groups": [
+            [0, 9]
+          ],
+          "names": {}
+        },
+        {
+          "range": [15, 20],
+          "groups": [
+            [15, 20]
+          ],
+          "names": {}
+        }
+      ]
+    },
+    {
+      "id": "regex_multiline_enabled",
+      "text": "start\nmiddle\nend",
+      "query": {
+        "text": "^[a-z]+$",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": true
+      },
+      "scope": [0, 16],
+      "expected_count": 3,
+      "expected_matches": [
+        {
+          "range": [0, 5],
+          "groups": [
+            [0, 5]
+          ],
+          "names": {}
+        },
+        {
+          "range": [6, 12],
+          "groups": [
+            [6, 12]
+          ],
+          "names": {}
+        },
+        {
+          "range": [13, 16],
+          "groups": [
+            [13, 16]
+          ],
+          "names": {}
+        }
+      ]
+    },
+    {
+      "id": "regex_multiline_disabled",
+      "text": "start\nmiddle\nend",
+      "query": {
+        "text": "^[a-z]+$",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": false
+      },
+      "scope": [0, 16],
+      "expected_count": 0,
+      "expected_matches": []
+    },
+    {
+      "id": "regex_optional_capture",
+      "text": "a1 b2 c",
+      "query": {
+        "text": "(?P<letter>[a-z])(?P<digit>[0-9])?",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": false
+      },
+      "scope": [0, 7],
+      "expected_count": 3,
+      "expected_matches": [
+        {
+          "range": [0, 2],
+          "groups": [
+            [0, 2],
+            [0, 1],
+            [1, 2]
+          ],
+          "names": {
+            "letter": 1,
+            "digit": 2
+          }
+        },
+        {
+          "range": [3, 5],
+          "groups": [
+            [3, 5],
+            [3, 4],
+            [4, 5]
+          ],
+          "names": {
+            "letter": 1,
+            "digit": 2
+          }
+        },
+        {
+          "range": [6, 7],
+          "groups": [
+            [6, 7],
+            [6, 7],
+            null
+          ],
+          "names": {
+            "letter": 1,
+            "digit": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "regex_invalid_query",
+      "text": "abc",
+      "query": {
+        "text": "(",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": false
+      },
+      "scope": [0, 3],
+      "expected_count": 0,
+      "expected_matches": [],
+      "expected_error": "InvalidQuery"
+    }
+  ],
+  "selection": [
+    {
+      "id": "selection_literal_outside_excluded",
+      "kind": "literal",
+      "text": "one target two target three target",
+      "query": {
+        "text": "target",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "selection": [5, 22],
+      "expected_document_count": 3,
+      "expected_document_matches": [
+        [4, 10],
+        [15, 21],
+        [28, 34]
+      ],
+      "expected_selection_count": 1,
+      "expected_selection_matches": [
+        [15, 21]
+      ],
+      "notes": "The first match starts before the selection; the third starts after it."
+    },
+    {
+      "id": "selection_regex_capture_offsets",
+      "kind": "regex",
+      "text": "id=12 id=345 id=6",
+      "query": {
+        "text": "id=(\\d+)",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": true,
+        "multiline": false
+      },
+      "selection": [6, 12],
+      "expected_document_count": 3,
+      "expected_document_matches": [
+        {
+          "range": [0, 5],
+          "groups": [
+            [0, 5],
+            [3, 5]
+          ],
+          "names": {}
+        },
+        {
+          "range": [6, 12],
+          "groups": [
+            [6, 12],
+            [9, 12]
+          ],
+          "names": {}
+        },
+        {
+          "range": [13, 17],
+          "groups": [
+            [13, 17],
+            [16, 17]
+          ],
+          "names": {}
+        }
+      ],
+      "expected_selection_count": 1,
+      "expected_selection_matches": [
+        {
+          "range": [6, 12],
+          "groups": [
+            [6, 12],
+            [9, 12]
+          ],
+          "names": {}
+        }
+      ],
+      "notes": "Capture offsets are absolute in the original document, not relative to the selection."
+    },
+    {
+      "id": "selection_multibyte_bounds",
+      "kind": "literal",
+      "text": "İstanbul target 😀 target",
+      "query": {
+        "text": "target",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "selection": [3, 21],
+      "expected_document_count": 2,
+      "expected_document_matches": [
+        [10, 16],
+        [22, 28]
+      ],
+      "expected_selection_count": 1,
+      "expected_selection_matches": [
+        [10, 16]
+      ],
+      "notes": "Selection endpoints [3,21] are scalar boundaries around a multibyte emoji."
+    },
+    {
+      "id": "selection_empty_range",
+      "kind": "literal",
+      "text": "target",
+      "query": {
+        "text": "target",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "selection": [3, 3],
+      "expected_document_count": 1,
+      "expected_document_matches": [
+        [0, 6]
+      ],
+      "expected_selection_count": 0,
+      "expected_selection_matches": []
+    },
+    {
+      "id": "selection_invalid_boundary",
+      "kind": "literal",
+      "text": "a😀b",
+      "query": {
+        "text": "b",
+        "case_sensitive": true,
+        "whole_word": false,
+        "regex": false,
+        "multiline": false
+      },
+      "selection": [1, 2],
+      "expected_error": "InvalidScope",
+      "expected_document_count": 1,
+      "expected_document_matches": [
+        [5, 6]
+      ]
+    }
+  ],
+  "directory": {
+    "description": "Materialize this small tree in a temporary directory. Search query is shared by all files.",
+    "query": {
+      "text": "needle",
+      "case_sensitive": true,
+      "whole_word": false,
+      "regex": false,
+      "multiline": false
+    },
+    "files": [
+      {
+        "path": "src/main.rs",
+        "encoding": "utf-8",
+        "status": "text",
+        "content": "fn main() {\n    let needle = 1;\n    println!(\"needle\");\n}\n",
+        "expected_count": 2,
+        "expected_matches": [
+          [20, 26],
+          [46, 52]
+        ]
+      },
+      {
+        "path": "docs/notes.txt",
+        "encoding": "utf-8",
+        "status": "text",
+        "content": "needle\nneedle needle\nno match here\n",
+        "expected_count": 3,
+        "expected_matches": [
+          [0, 6],
+          [7, 13],
+          [14, 20]
+        ]
+      },
+      {
+        "path": "docs/crlf.txt",
+        "encoding": "utf-8",
+        "status": "text",
+        "content": "first\r\nneedle here\r\nlast\r\n",
+        "expected_count": 1,
+        "expected_matches": [
+          [7, 13]
+        ]
+      },
+      {
+        "path": "docs/utf16le.txt",
+        "encoding": "utf-16le-bom",
+        "status": "text",
+        "content": "needle 😀 needle",
+        "expected_count": 2,
+        "expected_matches": [
+          [0, 6],
+          [12, 18]
+        ],
+        "notes": "Offsets refer to the decoded UTF-8 text; the BOM is not part of the text."
+      },
+      {
+        "path": "unicode/emoji.txt",
+        "encoding": "utf-8",
+        "status": "text",
+        "content": "alpha 😀 needle 😀 needle\n",
+        "expected_count": 2,
+        "expected_matches": [
+          [11, 17],
+          [23, 29]
+        ]
+      },
+      {
+        "path": "empty.txt",
+        "encoding": "utf-8",
+        "status": "text",
+        "content": "",
+        "expected_count": 0,
+        "expected_matches": []
+      },
+      {
+        "path": "binary.bin",
+        "hex": "6e6565646c6500fffe6e6565646c65",
+        "status": "skipped_binary",
+        "expected_count": 0,
+        "expected_matches": [],
+        "notes": "Contains ASCII letters, NUL and invalid UTF-8; it must be skipped without hits."
+      },
+      {
+        "path": "invalid_utf16.bin",
+        "hex": "fffe6e00650000d8",
+        "status": "skipped_invalid_encoding",
+        "expected_count": 0,
+        "expected_matches": [],
+        "notes": "Starts with a UTF-16LE BOM but ends with an unpaired surrogate."
+      }
+    ],
+    "symlinks": [
+      {
+        "path": "loop",
+        "target": "."
+      }
+    ],
+    "expected_searched_files": 6,
+    "expected_files_with_matches": 5,
+    "expected_skipped_binary": 1,
+    "expected_skipped_invalid_encoding": 1,
+    "expected_total_matches": 10
+  },
+  "open_tabs": {
+    "description": "Labels intentionally repeat; identity is the Document(Version) target.",
+    "query": {
+      "text": "needle",
+      "case_sensitive": true,
+      "whole_word": false,
+      "regex": false,
+      "multiline": false
+    },
+    "tabs": [
+      {
+        "document": 1,
+        "revision": 3,
+        "label": "scratch.txt",
+        "path": "notes.txt",
+        "text": "needle in tab one\nsecond needle\n",
+        "expected_count": 2,
+        "expected_matches": [
+          [0, 6],
+          [25, 31]
+        ]
+      },
+      {
+        "document": 2,
+        "revision": 9,
+        "label": "scratch.txt",
+        "path": null,
+        "text": "needle in tab one\nsecond needle\n",
+        "expected_count": 2,
+        "expected_matches": [
+          [0, 6],
+          [25, 31]
+        ]
+      },
+      {
+        "document": 3,
+        "revision": 1,
+        "label": "empty.txt",
+        "path": "empty.txt",
+        "text": "nothing here",
+        "expected_count": 0,
+        "expected_matches": []
+      },
+      {
+        "document": 4,
+        "revision": 5,
+        "label": "unicode.txt",
+        "path": "unicode.txt",
+        "text": "İstanbul needle 😀 needle\r\nneedle",
+        "expected_count": 3,
+        "expected_matches": [
+          [10, 16],
+          [22, 28],
+          [30, 36]
+        ]
+      }
+    ],
+    "expected_total_matches": 7,
+    "expected_documents_with_hits": 3
+  },
+  "changed_file": {
+    "description": "Search once, then change the file or document; the old targets and offsets are stale and must not be used for replacement.",
+    "query": {
+      "text": "target",
+      "case_sensitive": true,
+      "whole_word": false,
+      "regex": false,
+      "multiline": false
+    },
+    "file": {
+      "path": "changed/notes.txt",
+      "unchanged_sibling": {
+        "path": "changed/keep.txt",
+        "content": "untouched sibling\n"
+      },
+      "before": {
+        "revision": 1,
+        "content": "target one target",
+        "expected_count": 2,
+        "expected_matches": [
+          [0, 6],
+          [11, 17]
+        ]
+      },
+      "after": {
+        "revision": 2,
+        "content": "target changed target target",
+        "expected_count": 3,
+        "expected_matches": [
+          [0, 6],
+          [15, 21],
+          [22, 28]
+        ]
+      },
+      "stale_plan_rejected": true,
+      "old_second_range_now": "ged ta"
+    },
+    "open_tab": {
+      "document": 4,
+      "path": "changed/notes.txt",
+      "label": "notes.txt",
+      "before": {
+        "revision": 5,
+        "text": "target one target",
+        "expected_count": 2,
+        "expected_matches": [
+          [0, 6],
+          [11, 17]
+        ]
+      },
+      "after": {
+        "revision": 6,
+        "text": "target changed target target",
+        "expected_count": 3,
+        "expected_matches": [
+          [0, 6],
+          [15, 21],
+          [22, 28]
+        ]
+      },
+      "stale_target_rejected": true
+    }
+  },
+  "stress_generator": {
+    "description": "Deterministic generator. Each text file has an 18-byte header and eight 38-byte rows containing one needle each. Binary files carry the seed plus NUL and invalid bytes; empty files are zero bytes; a symlink loop must not be followed.",
+    "seed": 20260303,
+    "folders": 16,
+    "files_per_folder": 20,
+    "lines_per_file": 8,
+    "binary_files_per_folder": 1,
+    "empty_files_per_folder": 1,
+    "symlink_loop": true,
+    "query": {
+      "text": "needle",
+      "case_sensitive": true,
+      "whole_word": false,
+      "regex": false,
+      "multiline": false
+    },
+    "expected_text_files": 320,
+    "expected_matches": 2560,
+    "expected_binary_files": 16,
+    "expected_empty_files": 16,
+    "expected_regular_files": 352,
+    "expected_first_match": [49, 55],
+    "expected_last_match": [315, 321],
+    "expected_file_length": 322
+  }
+}
