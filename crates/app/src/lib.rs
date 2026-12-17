@@ -39,3 +39,6 @@ mod release_v05 {
     use crate as rustpad_app;
     include!("../../../tests/releases/v05/mod.rs");
 }
+pub mod jobs;
+pub mod startup;
+pub mod jobs_ui;

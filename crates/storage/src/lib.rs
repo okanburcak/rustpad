@@ -280,3 +280,6 @@ mod tests {
 }
 pub mod codec;
 pub mod watch;
+pub mod async_open;
+pub mod windows;
+pub mod line_index;
