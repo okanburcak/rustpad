@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "name": "rustpad-v0.6-ubuntu-baseline",
+  "description": "Repeatable Ubuntu launch, idle, input-latency, search and peak-memory benchmark recipe for RustPad. Fixture definitions, measurement settings and targets are versioned here so baseline and release runs use identical inputs.",
+  "settings": {
+    "samples": 10,
+    "warmup": 1,
+    "ui_iterations": 10,
+    "search_iterations": 5,
+    "idle_ms": 250,
+    "settle_ms": 80,
+    "poll_ms": 5,
+    "timeout_ms": 15000,
+    "query": "needle",
+    "window_title": "RustPad",
+    "environment": {
+      "GDK_BACKEND": "x11",
+      "GSK_RENDERER": "cairo",
+      "GSETTINGS_BACKEND": "memory",
+      "GTK_THEME": "Adwaita",
+      "NO_AT_BRIDGE": "1",
+      "LANG": "C.UTF-8",
+      "LC_ALL": "C.UTF-8"
+    }
+  },
+  "default_fixture": "standard",
+  "fixtures": {
+    "small": {
+      "description": "64 KiB / 1024-line quick regression fixture.",
+      "size_bytes": 65536,
+      "lines": 1024
+    },
+    "standard": {
+      "description": "1 MiB / 16384-line comparison fixture for the v0.6 baseline.",
+      "size_bytes": 1048576,
+      "lines": 16384
+    },
+    "large": {
+      "description": "10 MiB / 131072-line comparison fixture for large-file regressions.",
+      "size_bytes": 10485760,
+      "lines": 131072
+    }
+  },
+  "targets": {
+    "cold": {
+      "launch_to_first_input_ms": 2500.0,
+      "time_to_first_editable_frame_ms": 2000.0,
+      "idle_rss_kib": 262144.0,
+      "ui_latency_ms": 60.0,
+      "search_speed_ms": 250.0,
+      "peak_rss_kib": 524288.0
+    },
+    "warm": {
+      "launch_to_first_input_ms": 1800.0,
+      "time_to_first_editable_frame_ms": 1500.0,
+      "idle_rss_kib": 262144.0,
+      "ui_latency_ms": 60.0,
+      "search_speed_ms": 250.0,
+      "peak_rss_kib": 524288.0
+    }
+  }
+}

@@ -94,10 +94,10 @@ impl fmt::Display for SearchError {
 
 impl std::error::Error for SearchError {}
 pub mod in_files;
+pub mod large;
 pub mod literal;
 pub mod open_tabs;
 pub mod regex;
 pub mod replace_document;
 pub mod replace_files;
 pub mod walk;
-pub mod large;

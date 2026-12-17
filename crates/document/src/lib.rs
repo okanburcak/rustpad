@@ -295,5 +295,5 @@ mod tests {
         assert_eq!(d.revision(), branch);
     }
 }
-pub mod readonly;
 pub mod cache;
+pub mod readonly;

@@ -40,5 +40,5 @@ mod release_v05 {
     include!("../../../tests/releases/v05/mod.rs");
 }
 pub mod jobs;
-pub mod startup;
 pub mod jobs_ui;
+pub mod startup;

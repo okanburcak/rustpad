@@ -278,8 +278,8 @@ mod tests {
         assert_eq!(LineEnding::CrLf.as_str(), "\r\n");
     }
 }
-pub mod codec;
-pub mod watch;
 pub mod async_open;
-pub mod windows;
+pub mod codec;
 pub mod line_index;
+pub mod watch;
+pub mod windows;

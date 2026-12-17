@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "generator": "rustpad-fixtures",
+  "description": "Reproducible RustPad v0.6 performance fixture recipes. Generated files are never checked in; pass a size and an output directory to generate them on demand.",
+  "sizes": {
+    "10MB": {
+      "bytes": 10000000,
+      "label": "10 MB"
+    },
+    "100MB": {
+      "bytes": 100000000,
+      "label": "100 MB"
+    },
+    "1GB": {
+      "bytes": 1000000000,
+      "label": "1 GB"
+    }
+  },
+  "fixtures": {
+    "short_lines": {
+      "kind": "short_lines",
+      "title": "Many short lines",
+      "description": "Fixed-width 64-byte lines with a deterministic search token every eighth line.",
+      "filename": "short_lines.txt",
+      "line_bytes": 64,
+      "block_lines": 64,
+      "token": "T084_NEEDLE",
+      "token_period": 8,
+      "queries": [
+        {
+          "name": "token",
+          "text": "T084_NEEDLE",
+          "case_sensitive": true,
+          "literal": true
+        }
+      ]
+    },
+    "giant_json": {
+      "kind": "giant_json",
+      "title": "Giant JSON line",
+      "description": "One valid JSON line with a very large string payload containing repeated search tokens.",
+      "filename": "giant_json.json",
+      "prefix": "{\"schema\":\"rustpad-t084\",\"fixture\":\"giant_json\",\"payload\":\"",
+      "suffix": "\"}",
+      "pattern": "T084_NEEDLE,",
+      "padding_byte": "x",
+      "queries": [
+        {
+          "name": "token",
+          "text": "T084_NEEDLE",
+          "case_sensitive": true,
+          "literal": true
+        }
+      ]
+    },
+    "mixed_utf8": {
+      "kind": "mixed_utf8",
+      "title": "Mixed-width UTF-8",
+      "description": "Lines mixing 1-byte ASCII with 2-, 3- and 4-byte UTF-8 scalars, including Turkish dotted/dotless letters, Japanese text and emoji.",
+      "filename": "mixed_utf8.txt",
+      "block_bytes": 1000,
+      "queries": [
+        {
+          "name": "token",
+          "text": "T084_NEEDLE",
+          "case_sensitive": true,
+          "literal": true
+        },
+        {
+          "name": "turkish",
+          "text": "İstanbul",
+          "case_sensitive": true,
+          "literal": true
+        }
+      ]
+    },
+    "live_grow_rotate": {
+      "kind": "live_grow_rotate",
+      "title": "Growing and rotating log",
+      "description": "A live log input plus a deterministic event plan. Run --live-step repeatedly to append deterministic chunks and rotate the active file.",
+      "filename": "live.log",
+      "plan_filename": "live.plan.json",
+      "rotated_filename": "live.log.1",
+      "line_bytes": 64,
+      "block_lines": 64,
+      "token": "T084_NEEDLE",
+      "token_period": 8,
+      "grow_bytes": 4096,
+      "grow_percent": 1,
+      "events": [
+        "grow",
+        "grow",
+        "rotate",
+        "grow"
+      ],
+      "header_template": "# rustpad-t084 live log generation={generation}\n",
+      "queries": [
+        {
+          "name": "token",
+          "text": "T084_NEEDLE",
+          "case_sensitive": true,
+          "literal": true
+        }
+      ]
+    }
+  }
+}

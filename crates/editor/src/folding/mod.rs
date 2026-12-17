@@ -833,7 +833,7 @@ pub fn compute_fold_regions(text: &str, line_count: usize) -> Vec<RawFold> {
     let brace_regions = find_brace_regions(&lines, actual_lines);
 
     // Phase 2: indentation regions (for languages without braces)
-    let indent_regions = find_indent_regions(&lines, actual_lines);
+    let indent_regions = find_indent_regions(&lines);
 
     // Merge, preferring brace regions when they overlap and using indent
     // regions for the rest.
@@ -921,62 +921,39 @@ fn find_brace_regions(lines: &[&str], _line_count: usize) -> Vec<(u32, u32)> {
 
 /// Find foldable blocks based on indentation changes.
 /// Returns (start_line, end_line) one-based.
-fn find_indent_regions(lines: &[&str], line_count: usize) -> Vec<(u32, u32)> {
-    if lines.is_empty() {
-        return Vec::new();
-    }
+fn find_indent_regions(lines: &[&str]) -> Vec<(u32, u32)> {
+    let mut regions = Vec::new();
+    let mut pending = Vec::new();
+    let mut previous = None;
 
-    // Compute indentation for each line (number of leading spaces/tabs).
-    let indent: Vec<usize> = lines
-        .iter()
-        .map(|line| line.chars().take_while(|c| *c == ' ' || *c == '\t').count())
-        .collect();
-
-    let mut regions: Vec<(u32, u32)> = Vec::new();
-    // Stack of (start_line, indent_level) for pending blocks.
-    let mut stack: Vec<(u32, usize)> = Vec::new();
-
-    for (i, &level) in indent.iter().enumerate() {
-        let line_no = (i + 1) as u32;
-        let is_empty = lines[i].trim().is_empty();
-
-        if is_empty {
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
             continue;
         }
-
-        // Dedent: pop stack and create regions.
-        while let Some(&(start_line, start_level)) = stack.last() {
-            if level <= start_level && start_line < line_no {
-                stack.pop();
-                if line_no - start_line > 1 {
-                    // End of block is the previous line.
-                    regions.push((start_line, line_no - 1));
+        let number = (index + 1) as u32;
+        let level = line
+            .chars()
+            .take_while(|ch| *ch == ' ' || *ch == '\t')
+            .count();
+        if let Some((previous_line, previous_level)) = previous {
+            while let Some(&(header, body_level)) = pending.last() {
+                if level >= body_level {
+                    break;
                 }
-            } else {
-                break;
+                pending.pop();
+                regions.push((header, previous_line));
+            }
+            if level > previous_level {
+                pending.push((previous_line, level));
             }
         }
-
-        // Indent: push onto stack if this line is more indented than the
-        // previous line.
-        if i > 0 && (stack.is_empty() || level > indent[i - 1]) {
-            stack.push((line_no, level));
-        }
+        previous = Some((number, level));
     }
 
-    // Close any remaining open blocks.
-    while let Some((start_line, _start_level)) = stack.pop() {
-        let end_line = line_count as u32;
-        if end_line - start_line > 1 {
-            regions.push((start_line, end_line));
-        }
+    if let Some((last_line, _)) = previous {
+        regions.extend(pending.into_iter().map(|(header, _)| (header, last_line)));
     }
-
-    // Deduplicate and clean.
-    regions.sort();
-    regions.dedup();
-    regions.retain(|&(s, e)| e > s);
-
+    regions.sort_unstable();
     regions
 }
 
@@ -1409,6 +1386,37 @@ mod tests {
         let regions = compute_fold_regions(text, 4);
         // Should find at least one indentation region.
         assert!(!regions.is_empty(), "indent regions should be found");
+    }
+
+    #[test]
+    fn t081_indentation_fold_keeps_siblings_and_ignores_blank_headers() {
+        let lines = [
+            "outer:",
+            "  first",
+            "",
+            "  inner:",
+            "    child",
+            "  second",
+            "",
+            "done",
+        ];
+        assert_eq!(find_indent_regions(&lines), vec![(1, 6), (4, 5)]);
+        assert!(find_indent_regions(&["  snippet", "  sibling"]).is_empty());
+        assert!(find_indent_regions(&vec!["log line"; 5200]).is_empty());
+    }
+
+    /// A block whose body is one line still produces a region covering its
+    /// header and child (as in a small XML document).
+    #[test]
+    fn t081_indentation_region_covers_header_and_single_child_line() {
+        let text = "<root>\n  <item>small</item>\n</root>\n";
+        let regions = compute_fold_regions(text, 3);
+        assert!(
+            regions
+                .iter()
+                .any(|&(start, end, _)| start == 1 && end >= 2),
+            "expected a region spanning header and child, got {regions:?}"
+        );
     }
 
     // ------------------------------------------------------------------
