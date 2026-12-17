@@ -1,5 +1,14 @@
 # RustPad 0.5.0 release notes
 
+## 0.5.1 patch
+
+Follow diff source links after GTK finishes switching tabs. A revision change
+before the selection is applied cancels the jump. The GTK test suite covers
+the cross-tab selection and a revision change during the jump.
+
+On X11, editor tools keep their replacement text selected and available for
+middle-click paste. Encoding and decoding still apply as separate undo steps.
+
 RustPad 0.5.0 is the developer-tools release. It keeps all v0.1–v0.4 behaviour
 and tests and wires the shipped developer tools into the real GTK **Tools**
 menu with unique, non-shadowing shortcuts.

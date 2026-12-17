@@ -6,6 +6,7 @@
 // uniqueness, unchanged default highlighting/formatting and the absence of
 // unexpected file writes.
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -495,8 +496,18 @@ fn t078_live_reversible_text_tools() {
         // ---- Base64 encode/decode, invalid syntax/binary/non-UTF-8 ----
         let base_text = "Başlık\r\nselam dünya 😀\r\nSon";
         engine.load(base_text);
+        pump();
         let selected = "selam dünya 😀";
         select_needle(&tab, base_text, selected);
+        let primary = engine.view().primary_clipboard();
+        assert!(primary.content().is_some());
+        let primary_lost = Rc::new(Cell::new(false));
+        let lost = primary_lost.clone();
+        let clipboard_change = primary.connect_changed(move |clipboard| {
+            if clipboard.content().is_none() {
+                lost.set(true);
+            }
+        });
         activate(&window, "win.base64-encode");
         let encoded = rustpad_tools::base64::encode(selected);
         let after_encode = format!("Başlık\r\n{encoded}\r\nSon");
@@ -506,7 +517,16 @@ fn t078_live_reversible_text_tools() {
             Some("Başlık\r\n".len().."Başlık\r\n".len() + encoded.len())
         );
         activate(&window, "win.base64-decode");
+        primary.disconnect(clipboard_change);
+        assert!(
+            !primary_lost.get(),
+            "replacing selected text must keep X11 PRIMARY ownership"
+        );
         assert_eq!(engine.text(), base_text);
+        assert_eq!(
+            engine.selection(),
+            Some("Başlık\r\n".len().."Başlık\r\n".len() + selected.len())
+        );
         activate(&window, "win.undo");
         assert_eq!(engine.text(), after_encode);
         activate(&window, "win.undo");
@@ -1278,7 +1298,7 @@ fn t078_live_diff_navigation_links_source() {
 
         // A changed document revision rejects the stale source jump.
         let edited_right = "alpha\nBETA\ngamma\ndelta\nchanged\n";
-        right.engine().load(edited_right);
+        append_user_edit(&right, "changed\n");
         right.engine().select(0..1).unwrap();
         let kept_selection = right.engine().selection();
         let kept_version = right.engine().version();
@@ -1295,10 +1315,24 @@ fn t078_live_diff_navigation_links_source() {
             .text()
             .contains("changed since the comparison"));
 
-        left.engine().load("alpha\nbeta\ngamma\nchanged\n");
+        // A source revision can also change after the click, while GTK is
+        // finishing the tab switch. Leave the user's new selection intact.
+        preview
+            .source_link(changed_row, rustpad_tools::diff::DiffSide::Left)
+            .unwrap()
+            .emit_clicked();
+        append_user_edit(&left, "changed\n");
         left.engine().select(0..1).unwrap();
         let kept_left_selection = left.engine().selection();
         let kept_left_version = left.engine().version();
+        pump();
+        assert_eq!(left.engine().selection(), kept_left_selection);
+        assert_eq!(left.engine().version(), kept_left_version);
+        assert!(shell
+            .status_label()
+            .text()
+            .contains("changed since the comparison"));
+
         preview
             .source_link(changed_row, rustpad_tools::diff::DiffSide::Left)
             .unwrap()

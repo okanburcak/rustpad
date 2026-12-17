@@ -237,19 +237,31 @@ impl EditorEngine for SourceEngine {
         let last = Self::offset(&text, edit.range.end)?;
         let inserted = i32::try_from(edit.replacement.chars().count())
             .map_err(|_| CommandError::InvalidSelection)?;
-        let mut start = self.buffer.iter_at_offset(first);
-        let mut end = self.buffer.iter_at_offset(last);
+        let select_replacement = selection_after(edit, text.len()).is_some();
         self.buffer.begin_user_action();
-        self.buffer.delete(&mut start, &mut end);
-        if !edit.replacement.is_empty() {
-            self.buffer.insert(&mut start, &edit.replacement);
+        if select_replacement && first != last {
+            // Keep a nonempty selection through the transaction. Releasing
+            // PRIMARY during deletion can clear a newly made X11 selection.
+            let mut inserted_end = self.buffer.iter_at_offset(last);
+            self.buffer.insert(&mut inserted_end, &edit.replacement);
+            let mut inserted_start = self.buffer.iter_at_offset(last);
+            self.buffer.select_range(&inserted_start, &inserted_end);
+            let mut original_start = self.buffer.iter_at_offset(first);
+            self.buffer.delete(&mut original_start, &mut inserted_start);
+        } else {
+            let mut start = self.buffer.iter_at_offset(first);
+            let mut end = self.buffer.iter_at_offset(last);
+            self.buffer.delete(&mut start, &mut end);
+            if !edit.replacement.is_empty() {
+                self.buffer.insert(&mut start, &edit.replacement);
+            }
         }
         self.buffer.end_user_action();
         let begin = self.buffer.iter_at_offset(first);
-        if selection_after(edit, text.len()).is_some() {
+        if select_replacement && first == last {
             self.buffer
                 .select_range(&begin, &self.buffer.iter_at_offset(first + inserted));
-        } else {
+        } else if !select_replacement {
             self.buffer.place_cursor(&begin);
         }
         Ok(self.version())
