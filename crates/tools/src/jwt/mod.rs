@@ -964,8 +964,8 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use rustpad_contracts::{DocumentId, Revision, Snapshot, Version};
+    use base64::Engine as _;
+    use rustpad_contracts::{DocumentId, Revision, Version};
 
     fn b64(bytes: &[u8]) -> String {
         URL_SAFE_NO_PAD.encode(bytes)
