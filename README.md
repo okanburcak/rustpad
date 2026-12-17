@@ -22,6 +22,8 @@
 
 Diff source links select the requested line after GTK finishes switching tabs.
 RustPad checks the revision again before applying the selection.
+Text tools keep replacement text selected on X11, so you can run another tool
+on the result immediately.
 
 ## What you can do
 
