@@ -110,7 +110,7 @@ fi
 # ────────────────────────────────────────────────────────────────────────
 echo "=== cargo test --workspace (one thread, under Xvfb) ==="
 # Use one thread so GTK initialisation works correctly.
-if with_display cargo test --locked --workspace -- --test-threads=1 2>&1; then
+if with_display cargo test --locked --workspace -- --test-threads=1 --nocapture 2>&1; then
     pass "All workspace tests passed"
 else
     fail "Some workspace tests failed"

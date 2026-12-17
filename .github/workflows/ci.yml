@@ -39,7 +39,7 @@ jobs:
         if: always()
         run: |
           echo "=== T078 Release Gate ==="
-          echo "Workspace version: 0.5.0"
+          echo "Workspace version: 0.5.1"
           echo "Search fixtures: $(test -f fixtures/search/index.json && echo present || echo missing)"
           echo "Search reference corpus: $(test -f fixtures/search/reference.json && echo present || echo missing)"
           echo "T051 live search/replace coverage: tests/releases/v03/mod.rs"

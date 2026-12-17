@@ -1988,27 +1988,38 @@ impl ToolsWiring {
             shell.focus_editor();
             return;
         }
-        let text = tab.engine().text();
-        if text.get(range.clone()).is_none() {
-            shell.show_status(
-                StatusKind::Error,
-                format!(
-                    "Diff source: {} source range is no longer valid",
-                    source.label
-                ),
-            );
-            shell.focus_editor();
-            return;
-        }
         shell.show_tab(&tab);
-        match tab.engine().select(range) {
-            Ok(()) => shell.show_status(
-                StatusKind::Info,
-                format!("Selected source in {}", source.label),
-            ),
-            Err(error) => shell.show_status(StatusKind::Error, format!("Diff source: {error}")),
-        }
         shell.focus_editor();
+
+        // Let the notebook finish switching pages and transferring the X11
+        // primary selection before selecting text in the incoming buffer.
+        let weak_shell = Rc::downgrade(shell);
+        let source = source.clone();
+        glib::idle_add_local_once(move || {
+            let Some(shell) = weak_shell.upgrade() else {
+                return;
+            };
+            let Some(tab) = shell.current().filter(|tab| tab.id() == source.document) else {
+                return;
+            };
+            if tab.engine().version() != source.version {
+                shell.show_status(
+                    StatusKind::Error,
+                    format!(
+                        "Diff source: {} changed since the comparison; refresh the diff",
+                        source.label
+                    ),
+                );
+                return;
+            }
+            match tab.engine().select(range) {
+                Ok(()) => shell.show_status(
+                    StatusKind::Info,
+                    format!("Selected source in {}", source.label),
+                ),
+                Err(error) => shell.show_status(StatusKind::Error, format!("Diff source: {error}")),
+            }
+        });
     }
 }
 

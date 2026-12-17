@@ -5,7 +5,7 @@
 <h1 align="center">RustPad</h1>
 
 <p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views and built-in developer tools.</strong></p>
-<p align="center">v0.5.0 · Rust · GTK 4 · GtkSourceView 5</p>
+<p align="center">v0.5.1 · Rust · GTK 4 · GtkSourceView 5</p>
 <p align="center">
   <a href="#what-you-can-do">Features</a> ·
   <a href="#build-and-install-on-ubuntu">Build and install</a> ·
@@ -17,6 +17,11 @@
 <p align="center">
   <img src="docs/images/rustpad-v0.1.png" width="960" alt="RustPad with settings.json and workspace.xml open in tabs, showing syntax-highlighted JSON with line numbers">
 </p>
+
+## What changed in v0.5.1
+
+Diff source links select the requested line after GTK finishes switching tabs.
+RustPad checks the revision again before applying the selection.
 
 ## What you can do
 
@@ -201,7 +206,7 @@ not installed yet.
 3. Clone and build the release binary:
 
    ```bash
-   git clone --branch v0.5.0 https://github.com/okanburcak/rustpad.git
+   git clone --branch v0.5.1 https://github.com/okanburcak/rustpad.git
    cd rustpad
    cargo build --locked --release --bin rustpad
    ```
@@ -378,7 +383,7 @@ These commands are available from the menu bar using the same `win.*` actions
 
 ## Verification
 
-RustPad v0.5.0 keeps the v0.1–v0.4 release suites and adds the T078 live
+RustPad v0.5.1 keeps the v0.1–v0.4 release suites and adds the T078 live
 developer-tools tests in [tests/releases/v05/mod.rs](tests/releases/v05/mod.rs),
 run through `crates/app/tests/release_v05.rs` and the library test target:
 

@@ -1295,10 +1295,24 @@ fn t078_live_diff_navigation_links_source() {
             .text()
             .contains("changed since the comparison"));
 
+        // A source revision can also change after the click, while GTK is
+        // finishing the tab switch. Leave the user's new selection intact.
+        preview
+            .source_link(changed_row, rustpad_tools::diff::DiffSide::Left)
+            .unwrap()
+            .emit_clicked();
         left.engine().load("alpha\nbeta\ngamma\nchanged\n");
         left.engine().select(0..1).unwrap();
         let kept_left_selection = left.engine().selection();
         let kept_left_version = left.engine().version();
+        pump();
+        assert_eq!(left.engine().selection(), kept_left_selection);
+        assert_eq!(left.engine().version(), kept_left_version);
+        assert!(shell
+            .status_label()
+            .text()
+            .contains("changed since the comparison"));
+
         preview
             .source_link(changed_row, rustpad_tools::diff::DiffSide::Left)
             .unwrap()
