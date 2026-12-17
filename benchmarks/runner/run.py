@@ -522,13 +522,23 @@ def stderr_tail(path: Path, limit: int = 800) -> str:
     return text
 
 
-def wait_window(client: X11Client, process: subprocess.Popen, pid: int, settings: dict, stderr_path: Path):
+def wait_window(
+    client: X11Client,
+    process: subprocess.Popen,
+    pid: int,
+    settings: dict,
+    stderr_path: Path,
+    document_name: str,
+):
     timeout = settings["timeout_ms"] / 1000.0
     poll = settings["poll_ms"] / 1000.0
     deadline = time.monotonic() + timeout
     while True:
         window = client.find_window_now(pid, settings["window_title"])
-        if window:
+        # An asynchronous launch may map a blank untitled buffer before its
+        # requested document loads. Time the named fixture, and send input
+        # only after the open has installed it in the tab.
+        if window and client._window_title(window).startswith(f"{document_name} - "):
             return window
         code = process.poll()
         if code is not None:
@@ -540,7 +550,7 @@ def wait_window(client: X11Client, process: subprocess.Popen, pid: int, settings
         if time.monotonic() >= deadline:
             tail = stderr_tail(stderr_path)
             message = (
-                f"rustpad window did not appear within {settings['timeout_ms']} ms"
+                f"rustpad did not open {document_name} within {settings['timeout_ms']} ms"
             )
             if tail:
                 message += f": {tail}"
@@ -618,7 +628,7 @@ def measure_sample(
             close_fds=True,
         )
         pid = process.pid
-        window = wait_window(client, process, pid, settings, stderr_path)
+        window = wait_window(client, process, pid, settings, stderr_path, fixture_path.name)
         client.focus(window)
         first_frame = capture_stable(client, window, process, settings)
         first_frame_at = time.perf_counter()

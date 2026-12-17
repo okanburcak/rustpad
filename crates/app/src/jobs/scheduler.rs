@@ -298,6 +298,33 @@ impl SchedulerStats {
 
 type JobTask = Box<dyn FnOnce(JobContext) -> Result<(), JobError> + Send + 'static>;
 
+// Declare this before locking scheduler state so releases and closure
+// destructors run after the lock is dropped, including on early returns.
+#[derive(Default)]
+struct CancelledWork {
+    tasks: Vec<JobTask>,
+    resources: Vec<Arc<dyn JobResource>>,
+}
+
+impl CancelledWork {
+    fn take_pending(&mut self, entry: &JobEntry) {
+        self.tasks.extend(entry.take_task());
+        self.take_resources(entry);
+    }
+
+    fn take_resources(&mut self, entry: &JobEntry) {
+        self.resources.extend(entry.take_resources());
+    }
+}
+
+impl Drop for CancelledWork {
+    fn drop(&mut self) {
+        for resource in self.resources.drain(..) {
+            resource.release();
+        }
+    }
+}
+
 struct JobRecord {
     phase: JobPhase,
     outcome: Option<JobOutcome>,
@@ -442,12 +469,6 @@ impl JobEntry {
         std::mem::take(&mut *resources)
     }
 
-    fn release_resources(&self) {
-        for resource in self.take_resources() {
-            resource.release();
-        }
-    }
-
     fn unregister_resources(&self) {
         drop(self.take_resources());
     }
@@ -467,8 +488,12 @@ impl JobEntry {
     }
 
     /// Finalize a job that has never started (cancel, supersede or eviction).
-    /// The closure and any registered resources are dropped before returning.
-    fn finalize_pending(&self, phase: JobPhase, outcome: JobOutcome) -> JobProgress {
+    fn finalize_pending(
+        &self,
+        phase: JobPhase,
+        outcome: JobOutcome,
+        cancelled: &mut CancelledWork,
+    ) -> JobProgress {
         self.token.cancel();
         let snapshot = {
             let mut record = lock_record(self);
@@ -478,9 +503,7 @@ impl JobEntry {
             record.cancel_accounted = true;
             self.snapshot_from(&record)
         };
-        let task = self.take_task();
-        drop(task);
-        self.release_resources();
+        cancelled.take_pending(self);
         self.done_cv.notify_all();
         snapshot
     }
@@ -617,7 +640,11 @@ impl SchedulerState {
             .retain(|recent| recent.job != progress.job);
         self.recent_progress.push_back(progress);
         while self.recent_progress.len() > limit {
-            self.recent_progress.pop_front();
+            if let Some(expired) = self.recent_progress.pop_front() {
+                if self.dirty_progress_set.remove(&expired.job) {
+                    self.dirty_progress.retain(|id| *id != expired.job);
+                }
+            }
         }
     }
 }
@@ -668,6 +695,7 @@ impl Shared {
     }
 
     fn submit(shared: &Arc<Self>, spec: JobSpec, task: JobTask) -> Result<JobHandle, SubmitError> {
+        let mut cancelled = CancelledWork::default();
         let mut state = lock_state(shared);
         if state.shutdown {
             state.counters.rejected += 1;
@@ -681,8 +709,11 @@ impl Shared {
                         JobPhase::Queued => {
                             state.remove_pending(old_id);
                             state.counters.superseded += 1;
-                            let snapshot =
-                                old.finalize_pending(JobPhase::Superseded, JobOutcome::Superseded);
+                            let snapshot = old.finalize_pending(
+                                JobPhase::Superseded,
+                                JobOutcome::Superseded,
+                                &mut cancelled,
+                            );
                             state.active.remove(&old_id);
                             remove_active_key(&mut state, &old);
                             state.remember_progress(snapshot, shared.budget.recent_progress_limit);
@@ -690,7 +721,7 @@ impl Shared {
                         }
                         JobPhase::Running => {
                             if old.request_running_cancel(JobPhase::Superseded) {
-                                old.release_resources();
+                                cancelled.take_resources(&old);
                                 state.running_cancelling += 1;
                                 state.counters.superseded += 1;
                                 state.mark_dirty(old_id);
@@ -714,6 +745,7 @@ impl Shared {
                         JobOutcome::Rejected(
                             "evicted from the queue by an interactive job".to_owned(),
                         ),
+                        &mut cancelled,
                     );
                     state.active.remove(&victim.id);
                     remove_active_key(&mut state, &victim);
@@ -749,11 +781,13 @@ impl Shared {
         state.counters.peak_pending_jobs = state.counters.peak_pending_jobs.max(pending);
         let handle = JobHandle { entry };
         drop(state);
+        drop(cancelled);
         shared.cv.notify_all();
         Ok(handle)
     }
 
     fn cancel(&self, id: JobId) -> bool {
+        let mut cancelled = CancelledWork::default();
         let mut state = lock_state(self);
         let Some(entry) = state.active.get(&id).cloned() else {
             return false;
@@ -762,23 +796,29 @@ impl Shared {
             JobPhase::Queued => {
                 state.remove_pending(id);
                 state.counters.cancelled += 1;
-                let snapshot = entry.finalize_pending(JobPhase::Cancelled, JobOutcome::Cancelled);
+                let snapshot = entry.finalize_pending(
+                    JobPhase::Cancelled,
+                    JobOutcome::Cancelled,
+                    &mut cancelled,
+                );
                 state.active.remove(&id);
                 remove_active_key(&mut state, &entry);
                 state.remember_progress(snapshot, self.budget.recent_progress_limit);
                 state.mark_dirty(id);
                 drop(state);
+                drop(cancelled);
                 self.cv.notify_all();
                 true
             }
             JobPhase::Running => {
                 if entry.request_running_cancel(JobPhase::Cancelling) {
-                    entry.release_resources();
+                    cancelled.take_resources(&entry);
                     state.running_cancelling += 1;
                     state.counters.cancelled += 1;
                     remove_active_key(&mut state, &entry);
                     state.mark_dirty(id);
                     drop(state);
+                    drop(cancelled);
                     self.cv.notify_all();
                     true
                 } else {
@@ -937,6 +977,7 @@ impl Shared {
     }
 
     fn begin_shutdown(&self) {
+        let mut cancelled = CancelledWork::default();
         let mut state = lock_state(self);
         if state.shutdown {
             drop(state);
@@ -951,6 +992,7 @@ impl Shared {
             let snapshot = entry.finalize_pending(
                 JobPhase::Rejected,
                 JobOutcome::Rejected("scheduler shut down".to_owned()),
+                &mut cancelled,
             );
             state.active.remove(&entry.id);
             remove_active_key(&mut state, &entry);
@@ -962,7 +1004,7 @@ impl Shared {
             if entry.phase() == JobPhase::Running
                 && entry.request_running_cancel(JobPhase::Cancelling)
             {
-                entry.release_resources();
+                cancelled.take_resources(&entry);
                 state.running_cancelling += 1;
                 state.counters.cancelled += 1;
                 remove_active_key(&mut state, &entry);
@@ -970,6 +1012,7 @@ impl Shared {
             }
         }
         drop(state);
+        drop(cancelled);
         self.cv.notify_all();
     }
 
@@ -1483,5 +1526,100 @@ impl fmt::Debug for ProgressReporter {
         out.debug_struct("ProgressReporter")
             .field("job", &self.job_id())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn t083_progress_queue_retains_only_recent_completed_jobs() {
+        let scheduler = JobScheduler::new(JobBudget {
+            recent_progress_limit: 2,
+            ..JobBudget::default()
+        });
+
+        let mut completed = Vec::new();
+        for index in 0..40 {
+            let handle = scheduler
+                .submit(JobSpec::background(format!("job {index}")), |_| Ok(()))
+                .unwrap();
+            assert_eq!(handle.wait_timeout(TIMEOUT), Some(JobOutcome::Completed));
+            completed.push(handle.id());
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        while scheduler.stats().completed != 40 {
+            assert!(
+                Instant::now() < deadline,
+                "terminal snapshots were not recorded"
+            );
+            thread::yield_now();
+        }
+        let state = lock_state(&scheduler.inner.shared);
+        assert_eq!(state.dirty_progress.len(), 2);
+        assert_eq!(state.dirty_progress_set.len(), 2);
+        drop(state);
+        let reported: Vec<_> = scheduler
+            .take_progress(10)
+            .into_iter()
+            .map(|progress| progress.job)
+            .collect();
+        assert_eq!(reported, completed[38..]);
+    }
+
+    struct ReadStatsOnDrop {
+        scheduler: JobScheduler,
+        sender: mpsc::Sender<usize>,
+    }
+
+    impl Drop for ReadStatsOnDrop {
+        fn drop(&mut self) {
+            let _ = self.sender.send(self.scheduler.stats().pending);
+        }
+    }
+
+    #[test]
+    fn t083_cancelled_task_releases_captures_outside_scheduler_lock() {
+        let (complete, completed) = mpsc::channel();
+        thread::spawn(move || {
+            let scheduler = JobScheduler::new(JobBudget {
+                max_workers: 1,
+                ..JobBudget::default()
+            });
+            let (started, running) = mpsc::channel();
+            let blocker = scheduler
+                .submit(JobSpec::background("blocking"), move |ctx| {
+                    started.send(()).unwrap();
+                    while !ctx.is_cancelled() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            running.recv_timeout(TIMEOUT).unwrap();
+            let (send_stats, stats) = mpsc::channel();
+            let on_drop = ReadStatsOnDrop {
+                scheduler: scheduler.clone(),
+                sender: send_stats,
+            };
+            let queued = scheduler
+                .submit(JobSpec::background("queued"), move |_| {
+                    drop(on_drop);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(scheduler.cancel(queued.id()));
+            assert_eq!(queued.wait_timeout(TIMEOUT), Some(JobOutcome::Cancelled));
+            assert_eq!(stats.recv_timeout(TIMEOUT).unwrap(), 0);
+            assert!(scheduler.cancel(blocker.id()));
+            complete.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(TIMEOUT)
+            .expect("cancellation must allow destructors to query the scheduler");
     }
 }

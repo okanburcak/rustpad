@@ -109,6 +109,15 @@ pub struct Tab {
     /// Per-tab search highlighting and search-created bookmark controller
     /// installed by the search wiring. Dropped with the tab.
     search_marks: RefCell<Option<Rc<rustpad_editor::search_marks::LiveSearchMarks>>>,
+    /// Per-tab rendering budget controller installed by the performance
+    /// wiring (T088). Dropped with the tab; it automatically pauses/restores
+    /// syntax highlighting, folding, wrapping and match overlays.
+    render_budget: RefCell<Option<Rc<rustpad_editor::budgets::RenderBudgetController>>>,
+    /// Large-file policy: a file above the configured viewer threshold opens
+    /// read-only so expensive editing is not permitted until another (small)
+    /// file replaces the tab's content. This is separate from the user's
+    /// explicit read-only mode and filesystem restrictions.
+    large_file_mode: Cell<bool>,
 }
 
 fn codec_encoding_from_legacy(encoding: LegacyEncoding) -> Encoding {
@@ -275,6 +284,34 @@ impl Tab {
         *self.search_marks.borrow_mut() = Some(marks);
     }
 
+    /// The per-tab rendering budget controller, if performance wiring is
+    /// attached.
+    pub fn render_budget(&self) -> Option<Rc<rustpad_editor::budgets::RenderBudgetController>> {
+        self.render_budget.borrow().clone()
+    }
+
+    /// Attach the per-tab rendering budget controller.
+    pub fn attach_render_budget(
+        &self,
+        budget: Rc<rustpad_editor::budgets::RenderBudgetController>,
+    ) {
+        *self.render_budget.borrow_mut() = Some(budget);
+    }
+
+    /// Whether this tab is currently in the read-only large-file policy mode.
+    pub fn is_large_file_mode(&self) -> bool {
+        self.large_file_mode.get()
+    }
+
+    /// Set or clear the large-file policy mode and apply the edit guard to
+    /// every view of this document. Loading new content clears it first, so a
+    /// later small file opens in normal editable mode.
+    pub fn set_large_file_mode(&self, large: bool) {
+        if self.large_file_mode.replace(large) != large {
+            self.apply_edit_permissions();
+        }
+    }
+
     /// Sorted zero-based lines carrying search-created bookmarks on this tab.
     pub fn search_bookmark_lines(&self) -> Vec<usize> {
         self.search_marks
@@ -349,7 +386,9 @@ impl Tab {
     /// read-only mode, a filesystem restriction on the current file, or an
     /// active log follow.
     pub fn is_read_only(&self) -> bool {
-        self.permissions.get().is_read_only() || self.follow.borrow().is_some()
+        self.permissions.get().is_read_only()
+            || self.follow.borrow().is_some()
+            || self.large_file_mode.get()
     }
 
     /// The T063 permission state of this document (without the follow
@@ -657,6 +696,9 @@ impl Tab {
         let path = state.path().map(Path::to_path_buf);
         let encoding = codec_encoding_from_legacy(state.format().encoding);
         *self.file.borrow_mut() = state;
+        // New content always leaves the large-file policy mode; the caller
+        // may apply it again after inspecting the new file's size.
+        self.large_file_mode.set(false);
         self.engine.load(text);
         self.recovered.set(false);
         self.engine.view().set_editable(!self.is_read_only());
@@ -676,6 +718,7 @@ impl Tab {
         let encoding = codec_encoding_from_legacy(file_state.format().encoding);
         let is_dirty = file_state.is_dirty(text);
         *self.file.borrow_mut() = file_state;
+        self.large_file_mode.set(false);
         self.engine.load(text);
         self.recovered.set(false);
         if is_dirty {
@@ -694,7 +737,9 @@ impl Tab {
 
     /// Replace the content with a loaded file, outside the undo history.
     pub fn replace_loaded_text(&self, text: &str) {
+        self.large_file_mode.set(false);
         self.engine.load(text);
+        self.apply_edit_permissions();
         self.refresh();
     }
 
@@ -1684,6 +1729,8 @@ impl TabHost {
             primary_released: Cell::new(false),
             selection: RefCell::default(),
             search_marks: RefCell::default(),
+            render_budget: RefCell::default(),
+            large_file_mode: Cell::new(false),
         });
         // GtkTextView attaches PRIMARY in its realize handler; detach again
         // right after when the tab is not current.

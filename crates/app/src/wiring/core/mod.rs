@@ -24,12 +24,17 @@ use crate::appearance::{ThemeController, ThemeMode};
 use crate::ports::{EditorEngine, Language, StatusKind};
 use crate::shell::Shell;
 
-/// Install all core wiring into `shell`. Must be called after the shell has
-/// been created with `CommandRegistry::with_builtin()`.
-pub fn install_wiring(shell: &Rc<Shell>) {
+/// Register the language menu and syntax toggle for the first editor frame.
+pub(crate) fn install_document_view_actions(shell: &Rc<Shell>) {
     register_language_actions(shell);
     populate_language_menu(shell);
     wire_view_preferences(shell);
+}
+
+/// Install all core wiring into `shell`. Must be called after the shell has
+/// been created with `CommandRegistry::with_builtin()`.
+pub fn install_wiring(shell: &Rc<Shell>) {
+    install_document_view_actions(shell);
     // The shell's own `install_default_handlers` already wires file and edit
     // commands (new-tab, open, save, save-as, close-tab, quit, undo, redo,
     // cut, copy, paste, select-all, pretty-print, minify, validate).
@@ -62,6 +67,10 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     // the conflict/log-follow entry points. Installed after file modes so the
     // Follow Log submenu exists when Filter Log… is attached to it.
     crate::wiring::tools::install_tools(shell);
+    // T088: async ordinary open, shared background progress/cancellation and
+    // per-tab rendering/edit budgets for every document.
+    let performance = crate::wiring::performance::install_performance(shell);
+    performance.sync_tabs(shell);
 }
 
 fn guard_editing_actions(shell: &Rc<Shell>) {

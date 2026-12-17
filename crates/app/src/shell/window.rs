@@ -40,6 +40,7 @@ pub struct Shell {
     toolbar: gtk::Box,
     tabs: Rc<TabHost>,
     panel_slot: gtk::Box,
+    status_body: gtk::Box,
     status: gtk::Label,
     store: Rc<dyn FileStore>,
     detector: rustpad_editor::languages::LanguageDetector,
@@ -67,6 +68,9 @@ pub struct Shell {
     retry_after_failed_save: RefCell<HashMap<DocumentId, PathBuf>>,
     /// T078 developer tools state, output previews and log/JWT local views.
     tools: RefCell<Option<Rc<crate::wiring::tools::ToolsWiring>>>,
+    /// T088 performance wiring: asynchronous loading, background progress,
+    /// shared cancellation and per-tab rendering/edit budgets.
+    performance: RefCell<Option<Rc<crate::wiring::performance::PerformanceWiring>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +187,7 @@ impl Shell {
             toolbar,
             tabs,
             panel_slot,
+            status_body: status_bar,
             status,
             store,
             detector: rustpad_editor::languages::LanguageDetector::new(),
@@ -201,6 +206,7 @@ impl Shell {
             session_controller: RefCell::default(),
             retry_after_failed_save: RefCell::default(),
             tools: RefCell::default(),
+            performance: RefCell::default(),
         });
         shell.connect_signals();
         shell.install_default_handlers();
@@ -274,6 +280,31 @@ impl Shell {
 
     pub fn status_label(&self) -> &gtk::Label {
         &self.status
+    }
+
+    /// Append the background-work progress widget to the status area.
+    pub(crate) fn attach_jobs_ui(&self, ui: &crate::jobs_ui::JobsUi) {
+        if ui.widget().parent().is_none() {
+            self.status_body.append(ui.widget());
+        }
+    }
+
+    /// The installed T088 performance wiring, if any.
+    pub fn performance(&self) -> Option<Rc<crate::wiring::performance::PerformanceWiring>> {
+        self.performance.borrow().clone()
+    }
+
+    /// The installed background progress/cancel widget, if any.
+    pub fn jobs_ui(&self) -> Option<crate::jobs_ui::JobsUi> {
+        self.performance()
+            .map(|performance| performance.jobs_ui().clone())
+    }
+
+    pub(crate) fn attach_performance(
+        &self,
+        performance: Rc<crate::wiring::performance::PerformanceWiring>,
+    ) {
+        *self.performance.borrow_mut() = Some(performance);
     }
 
     pub fn show_status(&self, kind: StatusKind, text: impl Into<String>) {
@@ -489,52 +520,11 @@ impl Shell {
     ) -> Result<Rc<Tab>, String> {
         match crate::encoding::open_document(self.store.as_ref(), path, encoding) {
             Ok(opened) => {
-                let opened_encoding = opened.encoding;
-                let tab = match self.current().filter(|t| t.is_pristine()) {
+                let tab = match self.current().filter(|tab| tab.is_pristine()) {
                     Some(tab) => tab,
                     None => self.tabs.add_untitled(),
                 };
-                tab.load_file(opened.state, &opened.text);
-                tab.set_document_encoding_with_origin(
-                    crate::encoding::DocumentEncoding::new(opened_encoding),
-                    encoding.is_some(),
-                );
-                // Every baseline comes from the one read the buffer was
-                // decoded from, never from a second read of the file.
-                if let Some(bytes) = opened.bytes.as_deref() {
-                    tab.adopt_loaded_bytes(path, bytes);
-                }
-                let language = self.detect_language(path, &opened.text);
-                tab.apply_language_choice(&rustpad_session::state::LanguageChoice::Auto, language);
-                let document = tab.id();
-                let _ = self.conflicts.borrow_mut().track_loaded_with_encoding(
-                    document,
-                    self.store.as_ref(),
-                    path,
-                    opened.bytes.as_deref(),
-                    Some(opened_encoding),
-                );
-                crate::wiring::core::update_language_state(self, tab.engine().language());
-                if let Some(recents) = self.recents.borrow().as_ref() {
-                    if path.exists() || self.direct_disk {
-                        recents.note_opened_with_encoding(path, Some(opened_encoding));
-                    }
-                }
-                if let Some(workspace) = self.workspace() {
-                    workspace.follow_active_file(path);
-                }
-                self.tabs.changed();
-                let suffix = if tab.is_read_only() {
-                    " (read-only)"
-                } else {
-                    ""
-                };
-                self.show_status(
-                    StatusKind::Info,
-                    format!("Opened {}{suffix}", path.display()),
-                );
-                self.schedule_state_after_change();
-                self.focus_editor();
+                self.install_opened_document(&tab, path, opened, encoding.is_some());
                 Ok(tab)
             }
             Err(error) => {
@@ -543,6 +533,132 @@ impl Shell {
                 self.focus_editor();
                 Err(text)
             }
+        }
+    }
+
+    /// Ordinary asynchronous open used by Open/chooser and startup callers.
+    /// Completion is bound to the target tab and operation; the returned tab
+    /// is the placeholder/reused tab that will receive the decoded document.
+    pub fn open_path_async(self: &Rc<Self>, path: impl AsRef<Path>) -> Result<Rc<Tab>, String> {
+        self.open_path_async_with_encoding(path.as_ref(), None)
+    }
+
+    /// Asynchronous open with an optional explicit codec. Without performance
+    /// wiring this falls back to the existing synchronous store path.
+    pub fn open_path_async_with_encoding(
+        self: &Rc<Self>,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<Rc<Tab>, String> {
+        if let Some(performance) = self.performance() {
+            return match performance.start_open(self, path, encoding) {
+                Ok(tab) => Ok(tab),
+                Err(error) => {
+                    let text = format!("Could not open {}: {error}", path.display());
+                    self.show_status(StatusKind::Error, text.clone());
+                    self.focus_editor();
+                    Err(text)
+                }
+            };
+        }
+        self.open_path_with_encoding(path, encoding)
+    }
+
+    /// Cancel every asynchronous open and background search together. All
+    /// progress indicators clear immediately and stale completions are
+    /// rejected before they can update a tab.
+    pub fn cancel_background_work(&self) -> bool {
+        if let Some(performance) = self.performance() {
+            return performance.cancel_all();
+        }
+        if let Some(search) = self.search() {
+            return search.cancel_all();
+        }
+        false
+    }
+
+    /// Install a completed asynchronous open into `tab` with the same decoded
+    /// document, encoding, line endings, watcher baseline, conflict tracking,
+    /// recent-file entry and save semantics as a synchronous open.
+    pub(crate) fn install_async_opened(
+        &self,
+        tab: &Rc<Tab>,
+        opened: rustpad_storage::async_open::OpenedFile,
+        explicit_encoding: bool,
+    ) {
+        let path = opened.path;
+        self.install_opened_document(
+            tab,
+            &path,
+            crate::encoding::OpenedDocument {
+                state: opened.state,
+                text: opened.text,
+                encoding: opened.encoding,
+                bytes: Some(opened.bytes),
+            },
+            explicit_encoding,
+        );
+    }
+
+    fn install_opened_document(
+        &self,
+        tab: &Rc<Tab>,
+        path: &Path,
+        opened: crate::encoding::OpenedDocument,
+        explicit_encoding: bool,
+    ) {
+        let encoding = opened.encoding;
+        tab.load_file(opened.state, &opened.text);
+        tab.set_document_encoding_with_origin(
+            crate::encoding::DocumentEncoding::new(encoding),
+            explicit_encoding,
+        );
+        // Use the bytes decoded by the open to preserve the same watcher and
+        // save baseline even if the file changed on disk during the call.
+        if let Some(bytes) = opened.bytes.as_deref() {
+            tab.adopt_loaded_bytes(path, bytes);
+        }
+        let language = self.detect_language(path, &opened.text);
+        tab.apply_language_choice(&rustpad_session::state::LanguageChoice::Auto, language);
+        let _ = self.conflicts.borrow_mut().track_loaded_with_encoding(
+            tab.id(),
+            self.store.as_ref(),
+            path,
+            opened.bytes.as_deref(),
+            Some(encoding),
+        );
+        if let Some(recents) = self.recents.borrow().as_ref() {
+            if path.exists() || self.direct_disk {
+                recents.note_opened_with_encoding(path, Some(encoding));
+            }
+        }
+        let opened_bytes = opened
+            .bytes
+            .as_ref()
+            .map_or(opened.text.len() as u64, |bytes| bytes.len() as u64);
+        if let Some(performance) = self.performance() {
+            performance.apply_large_file_policy(tab, path, opened_bytes);
+        }
+        self.tabs.changed();
+        self.schedule_state_after_change();
+
+        if self.current().is_some_and(|active| active.id() == tab.id()) {
+            crate::wiring::core::update_language_state(self, tab.engine().language());
+            if let Some(workspace) = self.workspace() {
+                workspace.follow_active_file(path);
+            }
+            let suffix = if tab.is_large_file_mode() {
+                " (large file, read-only)"
+            } else if tab.is_read_only() {
+                " (read-only)"
+            } else {
+                ""
+            };
+            self.show_status(
+                StatusKind::Info,
+                format!("Opened {}{suffix}", path.display()),
+            );
+            self.focus_editor();
         }
     }
 
@@ -1016,6 +1132,24 @@ impl Shell {
         });
 
         let weak = Rc::downgrade(self);
+        self.tabs
+            .notebook()
+            .connect_page_removed(move |_, page, _| {
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                let Some(tab) = shell.tabs.tab_for_page(page) else {
+                    return;
+                };
+                let document = tab.id();
+                shell.with_conflicts(|manager| manager.forget_document(document));
+                shell.retry_after_failed_save.borrow_mut().remove(&document);
+                if let Some(modes) = shell.file_modes() {
+                    modes.clear_conflict(document);
+                }
+            });
+
+        let weak = Rc::downgrade(self);
         self.window.connect_close_request(move |_| {
             let Some(shell) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
@@ -1405,7 +1539,14 @@ impl Shell {
             if response == gtk::ResponseType::Accept {
                 match chooser.file().and_then(|file| file.path()) {
                     Some(path) => {
-                        let _ = shell.open_path_with_encoding(&path, encoding);
+                        // The production filesystem shell loads in the
+                        // background so Open never blocks the GTK thread;
+                        // injected stores keep their existing synchronous path.
+                        if shell.uses_direct_disk() && shell.performance().is_some() {
+                            let _ = shell.open_path_async_with_encoding(&path, encoding);
+                        } else {
+                            let _ = shell.open_path_with_encoding(&path, encoding);
+                        }
                     }
                     None => shell.show_status(StatusKind::Error, "Only local files can be opened"),
                 }

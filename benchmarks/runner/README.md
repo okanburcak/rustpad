@@ -6,7 +6,8 @@ desktop session), uses only the Python standard library (`ctypes` against
 `libX11` and optional `libXtst`), and writes both `report.json` and
 `baseline.md` into a private mode-`0700` directory.
 
-Run from the repository root:
+Install Ubuntu’s `libxtst6` for XTest keyboard input. The runner waits for the
+fixture tab to open before typing. Run from the repository root:
 
 ```bash
 python3 benchmarks/runner/run.py \

@@ -533,6 +533,27 @@ mod tests {
     }
 
     #[test]
+    fn t086_closing_documents_releases_saved_disk_baselines() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("close-baselines");
+            let (window, shell) = new_shell(&scratch);
+            let path = scratch.path("doc.txt");
+            fs::write(&path, "original\n".repeat(8192)).unwrap();
+
+            for _ in 0..4 {
+                let tab = shell.open_path(&path).unwrap();
+                let document = tab.id();
+                assert!(shell.conflict_manager().baseline(document).is_some());
+                window.activate_action("win.close-tab", None).unwrap();
+                assert!(shell.tabs().tab(document).is_none());
+                assert!(shell.conflict_manager().baseline(document).is_none());
+                assert!(shell.conflict_manager().pending(document).is_none());
+            }
+            window.destroy();
+        });
+    }
+
+    #[test]
     fn t065_encoding_roundtrip_and_read_only_guard() {
         gtk_thread::run(|| {
             let scratch = Scratch::new("encoding");

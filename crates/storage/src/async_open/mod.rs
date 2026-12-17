@@ -364,17 +364,15 @@ fn lock_state(shared: &Shared) -> MutexGuard<'_, State> {
 }
 
 fn cancel_operation_in_state(state: &mut State, operation: OperationId) -> bool {
-    let mut changed = false;
-    if let Some(entry) = state.workers.remove(&operation) {
-        entry.cancel.store(true, Ordering::Release);
-        changed = true;
-    }
+    // A worker still owns its slot until it actually returns, even if a
+    // file read or decode delays cooperative cancellation.
+    let cancelled_worker = state
+        .workers
+        .get(&operation)
+        .is_some_and(|entry| !entry.cancel.swap(true, Ordering::AcqRel));
     let before = state.handoff.len();
     state.handoff.retain(|result| result.operation != operation);
-    if state.handoff.len() != before {
-        changed = true;
-    }
-    changed
+    cancelled_worker || state.handoff.len() != before
 }
 
 /// Bounded asynchronous-open service. All methods are safe to call from the
@@ -528,7 +526,7 @@ impl AsyncOpenService {
     }
 
     /// Cancel one operation and detach its worker. Returns whether an active
-    /// worker or ready result was removed. A later completion from that worker
+    /// worker was signalled or a ready result was removed. A later completion from that worker
     /// is rejected.
     pub fn cancel(&self, operation: OperationId) -> bool {
         let mut state = lock_state(&self.shared);
@@ -564,7 +562,7 @@ impl AsyncOpenService {
 
     /// Close `tab`: reject future starts, cancel its active worker, and drop
     /// any ready result that has not been presented. Returns the number of
-    /// queued results/workers removed. Idempotent.
+    /// queued results removed or workers signalled. Idempotent.
     pub fn close_tab(&self, tab: TabId) -> usize {
         let mut state = lock_state(&self.shared);
         state.closed.insert(tab);
@@ -789,49 +787,24 @@ fn run_worker(
     cancel: Arc<AtomicBool>,
     progress: SyncSender<OpenProgress>,
 ) {
-    if cancel.load(Ordering::Acquire) {
-        return;
-    }
     let outcome = read_and_decode(&path, encoding, limits, tab, operation, &cancel, &progress);
-    let Some(outcome) = outcome else {
-        // Cancelled during read/decode. The service already removed our worker
-        // slot and result; make sure no stale entry survives.
-        let mut state = lock_state(&shared);
-        if let Some(entry) = state.workers.remove(&operation) {
-            entry.cancel.store(true, Ordering::Release);
-        }
-        if state.latest.get(&tab) == Some(&operation) {
-            state.latest.remove(&tab);
-        }
-        return;
-    };
-    if cancel.load(Ordering::Acquire) {
-        let mut state = lock_state(&shared);
-        if let Some(entry) = state.workers.remove(&operation) {
-            entry.cancel.store(true, Ordering::Release);
-        }
-        if state.latest.get(&tab) == Some(&operation) {
-            state.latest.remove(&tab);
-        }
-        return;
-    }
-
     let mut state = lock_state(&shared);
-    let active = !cancel.load(Ordering::Acquire)
-        && !state.closed.contains(&tab)
-        && state.latest.get(&tab) == Some(&operation)
-        && state.workers.contains_key(&operation);
-    if !active {
-        if let Some(entry) = state.workers.remove(&operation) {
-            entry.cancel.store(true, Ordering::Release);
+    let registered = state.workers.remove(&operation).is_some();
+    let latest = state.latest.get(&tab) == Some(&operation);
+    let active =
+        registered && latest && !cancel.load(Ordering::Acquire) && !state.closed.contains(&tab);
+    let outcome = match outcome {
+        Some(outcome) if active => outcome,
+        outcome => {
+            if latest {
+                state.latest.remove(&tab);
+            }
+            if outcome.is_some() {
+                state.counters.stale_rejected += 1;
+            }
+            return;
         }
-        if state.latest.get(&tab) == Some(&operation) {
-            state.latest.remove(&tab);
-        }
-        state.counters.stale_rejected += 1;
-        return;
-    }
-    state.workers.remove(&operation);
+    };
     if state.handoff.len() >= limits.handoff_capacity {
         // Unreachable under the combined worker+handoff bound, but never
         // exceed the handoff budget even if invariants are violated.
@@ -1528,6 +1501,60 @@ mod tests {
         assert_eq!(stats.ready_results, 0);
         assert_eq!(stats.counters.started, 2);
         assert_eq!(stats.counters.delivered_ok, 2);
+    }
+
+    #[test]
+    fn t080_cancelled_worker_occupies_capacity_until_it_returns() {
+        let scratch = Scratch::new("cancel-capacity");
+        let path = scratch.path("worker.txt");
+        fs::write(&path, "ready\n").unwrap();
+        let service = AsyncOpenService::new(AsyncOpenLimits {
+            max_in_flight: 1,
+            ..AsyncOpenLimits::default()
+        });
+        let tab = TabId(1);
+        let operation = OperationId(1);
+        let cancellation = Arc::new(AtomicBool::new(false));
+        // Register a worker that is blocked in a read until the test lets it
+        // finish. This makes the cancellation window deterministic.
+        {
+            let mut state = lock_state(&service.shared);
+            state.latest.insert(tab, operation);
+            state.workers.insert(
+                operation,
+                WorkerEntry {
+                    tab,
+                    cancel: cancellation.clone(),
+                },
+            );
+            service.shared.next_operation.store(1, Ordering::Relaxed);
+        }
+
+        assert!(service.cancel(operation));
+        assert!(cancellation.load(Ordering::Acquire));
+        assert!(!service.cancel(operation));
+        assert_eq!(service.stats().workers, 1);
+        assert_eq!(
+            service.open(TabId(2), &path, None),
+            Err(StartError::TooManyInFlight { limit: 1 })
+        );
+
+        run_worker(
+            service.shared.clone(),
+            tab,
+            operation,
+            path.clone(),
+            None,
+            service.limits(),
+            cancellation,
+            service.progress_tx.clone(),
+        );
+        assert_eq!(service.stats().workers, 0);
+        assert!(service.try_complete().is_none());
+        let next = service.open(TabId(2), &path, None).unwrap();
+        let completion = wait_completion(&service, Duration::from_secs(3)).unwrap();
+        assert_eq!(completion.operation, next);
+        assert_eq!(completion.result.unwrap().text, "ready\n");
     }
 
     #[test]

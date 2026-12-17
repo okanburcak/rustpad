@@ -494,6 +494,11 @@ impl ConflictManager {
         }
     }
 
+    pub(crate) fn forget_document(&mut self, document: DocumentId) {
+        self.take_pending(document);
+        self.baselines.remove(&document);
+    }
+
     pub fn baseline(&self, document: DocumentId) -> Option<&DiskBaseline> {
         self.baselines.get(&document)
     }

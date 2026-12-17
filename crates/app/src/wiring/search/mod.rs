@@ -61,7 +61,7 @@ use std::time::Duration;
 use gtk::glib;
 use gtk::prelude::*;
 use rustpad_contracts::{byte_to_char, char_to_byte, CommandError, DocumentId, Edit, Version};
-use rustpad_search::in_files::{InFilesRequest, InFilesService, SearchEvent};
+use rustpad_search::in_files::{search_folder, InFilesRequest, SearchEvent};
 use rustpad_search::literal::Direction;
 use rustpad_search::open_tabs::{
     apply_approved, preview_replacements, search_open_tabs, search_open_tabs_batched,
@@ -77,6 +77,7 @@ use crate::find_dialog::{
     Field, FindAction, FindContext, FindDialog, FindOutcome, FindRequest, ScopeKind, SearchService,
     StatusKind as DialogStatus,
 };
+use crate::jobs::{JobError, JobSpec};
 use crate::ports::{EditorEngine, StatusKind};
 use crate::replace_preview::{
     build_preview, OpenBuffer, PreviewFile, PreviewRequest, ReplacePreview,
@@ -151,6 +152,20 @@ impl Drop for ScopeMarks {
         for mark in [&self.start, &self.end] {
             if !mark.is_deleted() {
                 self.buffer.delete_mark(mark);
+            }
+        }
+    }
+}
+
+const QUEUED_SEARCH_MESSAGES: usize = 8;
+
+fn deliver_search_message<T>(sender: &mpsc::SyncSender<T>, cancel: &Cancellation, mut message: T) {
+    while !cancel.is_cancelled() {
+        match sender.try_send(message) {
+            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return,
+            Err(mpsc::TrySendError::Full(pending)) => {
+                message = pending;
+                thread::sleep(Duration::from_millis(2));
             }
         }
     }
@@ -742,7 +757,6 @@ pub struct SearchWiring {
     shell: Weak<Shell>,
     dialog: Rc<FindDialog>,
     panel: ResultsPanel,
-    in_files: InFilesService,
     /// `None` means the production T048 writer in `real_writer`.
     writer: RefCell<Option<Rc<dyn FolderWriter>>>,
     /// Optional override for the persistent backup parent (used by tests).
@@ -753,6 +767,13 @@ pub struct SearchWiring {
     origin: Cell<Option<DocumentId>>,
     generation: Cell<u64>,
     active: RefCell<Option<Cancellation>>,
+    /// Job progress activity id in the shared jobs/perf UI for the running
+    /// asynchronous search or folder preview (T088).
+    activity: Cell<Option<u64>>,
+    /// Dialog request id being completed asynchronously, so shared
+    /// cancellation can settle the dialog status instead of leaving it
+    /// "Searching…".
+    pending_request: Cell<Option<u64>>,
     skipped: Cell<usize>,
     confirmation: RefCell<Option<Rc<FolderConfirmation>>>,
     tabs_confirmation: RefCell<Option<Rc<OpenTabsConfirmation>>>,
@@ -807,7 +828,6 @@ fn install_search_impl(
         shell: Rc::downgrade(shell),
         dialog,
         panel,
-        in_files: InFilesService::new(),
         writer: RefCell::new(writer),
         backup_root: RefCell::default(),
         last_backup_dir: RefCell::default(),
@@ -816,6 +836,8 @@ fn install_search_impl(
         origin: Cell::new(None),
         generation: Cell::new(0),
         active: RefCell::default(),
+        activity: Cell::new(None),
+        pending_request: Cell::new(None),
         skipped: Cell::new(0),
         confirmation: RefCell::default(),
         tabs_confirmation: RefCell::default(),
@@ -837,7 +859,7 @@ fn install_search_impl(
     let weak = Rc::downgrade(&wiring);
     wiring.panel.connect_cancel(move || {
         if let Some(wiring) = weak.upgrade() {
-            wiring.in_files.cancel();
+            wiring.cancel_active();
         }
     });
     wiring.install_handlers(shell);
@@ -939,6 +961,51 @@ impl SearchWiring {
         self.active.borrow().is_some()
     }
 
+    fn begin_search_activity(&self, label: impl Into<String>) -> Option<u64> {
+        let performance = self.shell.upgrade()?.performance()?;
+        Some(performance.begin_activity(label))
+    }
+
+    fn update_search_activity(&self, fraction: Option<f64>, detail: Option<String>) {
+        if let Some(id) = self.activity.get() {
+            if let Some(performance) = self.shell.upgrade().and_then(|shell| shell.performance()) {
+                performance.update_activity(id, fraction, detail);
+            }
+        }
+    }
+
+    fn finish_search_activity(&self) {
+        if let Some(id) = self.activity.take() {
+            if let Some(performance) = self.shell.upgrade().and_then(|shell| shell.performance()) {
+                performance.finish_activity(id);
+            }
+        }
+    }
+
+    /// Cancel every active search/preview, clear its progress and settle any
+    /// pending dialog request as cancelled. Used both by the results-panel
+    /// Cancel button path and the shell-wide cancel action.
+    pub fn cancel_all(&self) -> bool {
+        let had_active =
+            self.active.borrow().is_some() || self.panel.with_model(|model| model.is_running());
+        if !self.panel.cancel() {
+            self.cancel_active();
+        }
+        had_active
+    }
+
+    fn cancel_active(&self) {
+        if let Some(token) = self.active.borrow_mut().take() {
+            token.cancel();
+        }
+        self.generation.set(self.generation.get() + 1);
+        self.finish_search_activity();
+        if let Some(request) = self.pending_request.take() {
+            self.complete(request, Err(SearchError::Cancelled));
+            self.mirror_status();
+        }
+    }
+
     fn ensure_search_marks(&self, tab: &Tab) -> Rc<LiveSearchMarks> {
         if let Some(marks) = tab.search_marks() {
             return marks;
@@ -949,6 +1016,9 @@ impl SearchWiring {
             engine.view(),
         ));
         tab.set_search_marks(marks.clone());
+        if let Some(budget) = tab.render_budget() {
+            budget.track_search_marks(marks.clone());
+        }
         marks
     }
 
@@ -1371,11 +1441,12 @@ impl SearchWiring {
 
     /// Cancel any running work and start a new generation.
     fn begin_async(&self) -> (u64, Cancellation) {
+        self.finish_search_activity();
+        self.pending_request.set(None);
         let previous = self.active.borrow_mut().take();
         if let Some(previous) = previous {
             previous.cancel();
         }
-        self.in_files.cancel();
         let pending = self.confirmation.borrow_mut().take();
         if let Some(pending) = pending {
             close_window(&pending.window);
@@ -1390,6 +1461,38 @@ impl SearchWiring {
         let token = Cancellation::default();
         *self.active.borrow_mut() = Some(token.clone());
         (generation, token)
+    }
+
+    fn start_worker(
+        &self,
+        name: &'static str,
+        token: Cancellation,
+        task: impl FnOnce(Cancellation) + Send + 'static,
+    ) -> Result<(), SearchError> {
+        if let Some(performance) = self.shell.upgrade().and_then(|shell| shell.performance()) {
+            return performance
+                .scheduler()
+                .submit(
+                    JobSpec::background(name).with_supersede_key("search"),
+                    move |ctx| {
+                        if ctx.is_cancelled() || token.is_cancelled() {
+                            return Err(JobError::Cancelled);
+                        }
+                        task(token.clone());
+                        if ctx.is_cancelled() || token.is_cancelled() {
+                            return Err(JobError::Cancelled);
+                        }
+                        Ok(())
+                    },
+                )
+                .map(|_| ())
+                .map_err(|_| SearchError::Cancelled);
+        }
+        thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || task(token))
+            .map(|_| ())
+            .map_err(|_| SearchError::Cancelled)
     }
 
     fn show_panel(&self) {
@@ -1415,32 +1518,42 @@ impl SearchWiring {
         let (generation, token) = self.begin_async();
         let run = self.panel.begin(token.clone());
         self.show_panel();
+        self.pending_request.set(Some(request.id));
+        let label = format!("Searching open tabs for “{}”", request.query.text);
+        self.activity.set(self.begin_search_activity(label));
         let snapshots = tab_snapshots(shell);
         let query = request.query.clone();
-        let (sender, receiver) = mpsc::channel();
-        thread::Builder::new()
-            .name("rustpad-open-tabs-search".into())
-            .spawn(move || {
-                let result = search_open_tabs_batched(
-                    &snapshots,
-                    &query,
-                    &token,
-                    DEFAULT_BATCH_SIZE,
-                    &mut |progress| {
-                        let _ = sender.send(WorkerMsg::Progress {
+        let (sender, receiver) = mpsc::sync_channel(QUEUED_SEARCH_MESSAGES);
+        let started = self.start_worker("Search open tabs", token, move |token| {
+            let result = search_open_tabs_batched(
+                &snapshots,
+                &query,
+                &token,
+                DEFAULT_BATCH_SIZE,
+                &mut |progress| {
+                    deliver_search_message(
+                        &sender,
+                        &token,
+                        WorkerMsg::Progress {
                             searched: progress.searched_tabs,
                             total: Some(progress.total_tabs),
-                        });
-                        if !progress.hits.is_empty() {
-                            let _ = sender.send(WorkerMsg::Hits(progress.hits));
-                        }
-                    },
-                );
-                let _ = sender.send(WorkerMsg::Finished(
-                    result.map(|results| results.total_matches()),
-                ));
-            })
-            .map_err(|_| SearchError::Cancelled)?;
+                        },
+                    );
+                    if !progress.hits.is_empty() {
+                        deliver_search_message(&sender, &token, WorkerMsg::Hits(progress.hits));
+                    }
+                },
+            );
+            deliver_search_message(
+                &sender,
+                &token,
+                WorkerMsg::Finished(result.map(|results| results.total_matches())),
+            );
+        });
+        if let Err(error) = started {
+            self.finish_run(run, request.id, Err(error.clone()));
+            return Err(error);
+        }
         self.poll(generation, run, request.id, receiver);
         Ok(FindOutcome::Started)
     }
@@ -1478,12 +1591,21 @@ impl SearchWiring {
         let (generation, token) = self.begin_async();
         let run = self.panel.begin(token.clone());
         self.show_panel();
-        let (sender, receiver) = mpsc::channel();
-        // Dropping the handle does not stop the run; the panel's token does.
-        let _ = self.in_files.start_with_cancellation(
-            InFilesRequest::new(folder, request.query.clone()),
-            token,
-            move |event| {
+        self.pending_request.set(Some(request.id));
+        let label = format!(
+            "Searching {} for “{}”",
+            folder.display(),
+            request.query.text
+        );
+        self.activity.set(self.begin_search_activity(label));
+        let (sender, receiver) = mpsc::sync_channel(QUEUED_SEARCH_MESSAGES);
+        let mut in_files_request = InFilesRequest::new(folder, request.query.clone());
+        if let Some(performance) = self.shell.upgrade().and_then(|shell| shell.performance()) {
+            in_files_request.options.walk.max_file_size =
+                Some(performance.policy().search_max_file_bytes);
+        }
+        let started = self.start_worker("Find in files", token, move |token| {
+            let result = search_folder(&in_files_request, &token, |event| {
                 let message = match event {
                     SearchEvent::Progress { progress, .. } => WorkerMsg::Progress {
                         searched: progress.searched,
@@ -1493,13 +1615,20 @@ impl SearchWiring {
                     SearchEvent::Unsupported { .. } | SearchEvent::IoError { .. } => {
                         WorkerMsg::Skipped
                     }
-                    SearchEvent::Finished { result, .. } => {
-                        WorkerMsg::Finished(result.map(|summary| summary.matches))
-                    }
+                    SearchEvent::Finished { .. } => return,
                 };
-                let _ = sender.send(message);
-            },
-        );
+                deliver_search_message(&sender, &token, message);
+            });
+            deliver_search_message(
+                &sender,
+                &token,
+                WorkerMsg::Finished(result.map(|summary| summary.matches)),
+            );
+        });
+        if let Err(error) = started {
+            self.finish_run(run, request.id, Err(error.clone()));
+            return Err(error);
+        }
         self.poll(generation, run, request.id, receiver);
         Ok(FindOutcome::Started)
     }
@@ -1521,7 +1650,7 @@ impl SearchWiring {
             if wiring.generation.get() != generation {
                 return glib::ControlFlow::Break;
             }
-            loop {
+            for _ in 0..QUEUED_SEARCH_MESSAGES {
                 match receiver.try_recv() {
                     Ok(WorkerMsg::Hits(hits)) => {
                         for chunk in hits.chunks(MAX_BATCH) {
@@ -1533,6 +1662,14 @@ impl SearchWiring {
                         let _ = wiring
                             .panel
                             .set_progress(run, results::Progress { searched, total });
+                        let fraction = total
+                            .filter(|total| *total > 0)
+                            .map(|total| searched as f64 / total as f64);
+                        let detail = match total {
+                            Some(total) => format!("{searched}/{total} files"),
+                            None => format!("{searched} files searched"),
+                        };
+                        wiring.update_search_activity(fraction, Some(detail));
                     }
                     Ok(WorkerMsg::Skipped) => wiring.skipped.set(wiring.skipped.get() + 1),
                     Ok(WorkerMsg::Finished(result)) => {
@@ -1546,10 +1683,13 @@ impl SearchWiring {
                     }
                 }
             }
+            glib::ControlFlow::Continue
         });
     }
 
     fn finish_run(&self, run: RunId, request: u64, result: Result<usize, SearchError>) {
+        self.finish_search_activity();
+        self.pending_request.set(None);
         let _ = self.panel.finish(run, result.clone().map(|_| ()));
         self.active.borrow_mut().take();
         let cancelled = self
@@ -1588,26 +1728,33 @@ impl SearchWiring {
             return Err(SearchError::InvalidScope);
         }
         let (generation, token) = self.begin_async();
+        self.pending_request.set(Some(request.id));
+        self.activity
+            .set(self.begin_search_activity("Preparing replacement preview…"));
         let open = open_buffers(shell);
         let folder = folder.to_path_buf();
         let query = request.query.clone();
         let replacement = request.replacement.clone().unwrap_or_default();
-        let (sender, receiver) = mpsc::channel();
-        thread::Builder::new()
-            .name("rustpad-replace-preview".into())
-            .spawn(move || {
-                let result = walk::walk([folder.as_path()], &WalkOptions::default(), &token)
-                    .and_then(|walked| {
-                        let files: Vec<PathBuf> = walked.paths().map(Path::to_path_buf).collect();
-                        let request = PreviewRequest::new(query, replacement, files)
-                            .with_root(folder.clone());
-                        let mut preview = build_preview(&request, &open, &token)?;
-                        preview.add_walk_diagnostics(&walked);
-                        Ok(preview)
-                    });
-                let _ = sender.send(result);
-            })
-            .map_err(|_| SearchError::Cancelled)?;
+        let mut walk_options = WalkOptions::default();
+        if let Some(performance) = shell.performance() {
+            walk_options.max_file_size = Some(performance.policy().search_max_file_bytes);
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let started = self.start_worker("Prepare replacement preview", token, move |token| {
+            let result = walk::walk([folder.as_path()], &walk_options, &token).and_then(|walked| {
+                let files: Vec<PathBuf> = walked.paths().map(Path::to_path_buf).collect();
+                let request =
+                    PreviewRequest::new(query, replacement, files).with_root(folder.clone());
+                let mut preview = build_preview(&request, &open, &token)?;
+                preview.add_walk_diagnostics(&walked);
+                Ok(preview)
+            });
+            deliver_search_message(&sender, &token, result);
+        });
+        if let Err(error) = started {
+            self.cancel_all();
+            return Err(error);
+        }
         shell.show_status(StatusKind::Info, "Preparing replacement preview…");
         let weak = Rc::downgrade(self);
         let id = request.id;
@@ -1620,6 +1767,8 @@ impl SearchWiring {
             }
             match receiver.try_recv() {
                 Ok(result) => {
+                    wiring.finish_search_activity();
+                    wiring.pending_request.set(None);
                     wiring.active.borrow_mut().take();
                     match result {
                         Ok(preview) => wiring.preview_ready(id, preview),
@@ -1629,6 +1778,8 @@ impl SearchWiring {
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    wiring.finish_search_activity();
+                    wiring.pending_request.set(None);
                     wiring.active.borrow_mut().take();
                     wiring.complete(id, Err(SearchError::Cancelled));
                     glib::ControlFlow::Break
