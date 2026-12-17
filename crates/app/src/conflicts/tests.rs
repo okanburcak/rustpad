@@ -502,6 +502,49 @@ fn t060_dirty_rename_tracks_conflict_and_adopts_new_path() {
 }
 
 #[test]
+fn t066_keep_local_unreadable_rename_drops_stale_old_baseline() {
+    let scratch = Scratch::new("unreadable_rename_keep");
+    let old = scratch.path("old.txt");
+    let new = scratch.path("new.txt");
+    fs::write(&old, b"base\n").unwrap();
+    let watcher = FileWatcher::new(&old);
+    let engine = MemoryEngine::new();
+    engine.load("base\n");
+    append_edit(&engine, "local\n");
+    let document = engine.version().document;
+    let mut manager = ConflictManager::new();
+    manager.track_opened(document, &LocalFiles, &old).unwrap();
+    assert_eq!(manager.baseline(document).unwrap().path, old);
+
+    fs::rename(&old, &new).unwrap();
+    fs::write(&new, b"bad\xFF\n").unwrap();
+    let event = watcher.poll().expect("rename reported");
+    let outcome = manager.on_watch_event(document, &old, &engine, true, &LocalFiles, &event);
+    let conflict = match outcome {
+        ChangeOutcome::NeedsChoice(conflict) => conflict,
+        other => panic!("expected unreadable rename conflict, got {other:?}"),
+    };
+    assert_eq!(conflict.destination_path(), new.as_path());
+    assert!(conflict.disk.is_none());
+    assert!(conflict.disk_error.is_some());
+
+    let kept = manager
+        .resolve(document, ConflictChoice::KeepLocal, &engine)
+        .unwrap();
+    match kept {
+        ResolutionOutcome::KeptLocal { path, .. } => assert_eq!(path, new),
+        other => panic!("expected keep local, got {other:?}"),
+    }
+    assert!(
+        manager.baseline(document).is_none(),
+        "an unreadable rename must not leave the old path's baseline behind"
+    );
+    assert_eq!(engine.text(), "base\nlocal\n");
+    assert_eq!(fs::read(&new).unwrap(), b"bad\xFF\n");
+    assert!(!old.exists());
+}
+
+#[test]
 fn t060_unreadable_external_file_is_not_auto_reloaded() {
     let scratch = Scratch::new("unreadable");
     let path = scratch.path("bad.txt");
@@ -723,6 +766,243 @@ fn t060_save_as_expectations_catch_new_or_changed_target() {
     .unwrap();
     assert!(matches!(blocked, WriteResult::Conflict(_)));
     assert_eq!(fs::read_to_string(&target).unwrap(), "external\n");
+}
+
+#[test]
+fn t066_save_as_over_existing_windows1254_target_uses_exact_bytes() {
+    let scratch = Scratch::new("save_as_1254");
+    let target = scratch.path("old1254.txt");
+    let old: &[u8] = b"eski \xFE\n"; // Windows-1254 "eski ş", not UTF-8.
+    fs::write(&target, old).unwrap();
+    assert!(
+        LocalFiles.load(&target).is_err(),
+        "fixture must be undecodable by the BOM/UTF-8 store"
+    );
+    let document = DocumentId(9100);
+
+    // Capture succeeds for the undecodable target and records exact bytes.
+    let captured = WriteExpectation::capture(&LocalFiles, &target).unwrap();
+    assert_eq!(captured, WriteExpectation::ExactBytes(old.to_vec()));
+    let written = save_with_recheck(
+        document,
+        &LocalFiles,
+        &target,
+        "yeni ş\n",
+        FileFormat::default(),
+        &captured,
+    )
+    .unwrap();
+    assert!(matches!(written, WriteResult::Written(_)), "{written:?}");
+    assert_eq!(fs::read(&target).unwrap(), "yeni ş\n".as_bytes());
+
+    // Changed bytes after the capture still block the overwrite.
+    fs::write(&target, old).unwrap();
+    let captured = WriteExpectation::capture(&LocalFiles, &target).unwrap();
+    fs::write(&target, b"degisti \xFD\n").unwrap();
+    let blocked = save_with_recheck(
+        document,
+        &LocalFiles,
+        &target,
+        "yeni ş\n",
+        FileFormat::default(),
+        &captured,
+    )
+    .unwrap();
+    match blocked {
+        WriteResult::Conflict(conflict) => {
+            assert_eq!(conflict.change, ExternalChange::Modified);
+            assert!(conflict.disk.is_none());
+            assert!(conflict.disk_error.is_some());
+        }
+        other => panic!("expected a blocked Save As, got {other:?}"),
+    }
+    assert_eq!(fs::read(&target).unwrap(), b"degisti \xFD\n");
+
+    // A target removed after the capture is reported, not silently created.
+    fs::remove_file(&target).unwrap();
+    let blocked = save_with_recheck(
+        document,
+        &LocalFiles,
+        &target,
+        "yeni ş\n",
+        FileFormat::default(),
+        &WriteExpectation::ExactBytes(old.to_vec()),
+    )
+    .unwrap();
+    assert!(
+        matches!(&blocked, WriteResult::Conflict(c) if c.change == ExternalChange::Removed),
+        "{blocked:?}"
+    );
+    assert!(!target.exists());
+}
+
+#[test]
+fn t066_raw_expectation_check_keeps_physical_disk_probes() {
+    let scratch = Scratch::new("raw_probe");
+    let path = scratch.path("raw-probe.txt");
+    let document = DocumentId(9102);
+
+    // The abstraction does not expose raw bytes and reports the path missing,
+    // while a physical file exists for a raw custom-codec write.
+    struct EmptyStore;
+    impl FileStore for EmptyStore {
+        fn load(&self, _path: &Path) -> Result<LoadedText, StorageError> {
+            Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not visible through this store",
+            )))
+        }
+
+        fn save(&self, _path: &Path, _text: &str, _format: FileFormat) -> Result<(), StorageError> {
+            panic!("the expectation check must never write")
+        }
+    }
+
+    let old: &[u8] = b"eski \xFE\n";
+    fs::write(&path, old).unwrap();
+
+    // ExactBytes matches the physical bytes even when the store abstraction
+    // cannot read them.
+    assert_eq!(
+        check_expectation(
+            document,
+            &path,
+            "local\n",
+            &WriteExpectation::ExactBytes(old.to_vec()),
+            rustpad_storage::files::read_exact,
+            |path| EmptyStore.load(path),
+            AbsentProbe::RawBytes,
+        ),
+        Ok(())
+    );
+
+    // Absent with the raw probe sees the physical file and blocks creation.
+    match check_expectation(
+        document,
+        &path,
+        "local\n",
+        &WriteExpectation::Absent,
+        rustpad_storage::files::read_exact,
+        |path| EmptyStore.load(path),
+        AbsentProbe::RawBytes,
+    ) {
+        Err(conflict) => {
+            assert_eq!(conflict.path, path);
+            assert_eq!(conflict.change, ExternalChange::Unreadable);
+        }
+        Ok(()) => panic!("raw absent probe must not overwrite a physical file"),
+    }
+
+    // Store-backed Absent behavior is unchanged: absence is probed through the
+    // decoded store load, which reports NotFound here.
+    assert_eq!(
+        check_expectation(
+            document,
+            &path,
+            "local\n",
+            &WriteExpectation::Absent,
+            rustpad_storage::files::read_exact,
+            |path| EmptyStore.load(path),
+            AbsentProbe::Decoded,
+        ),
+        Ok(())
+    );
+
+    // A physical change after capture is still reported as a conflict.
+    fs::write(&path, b"degisti \xFD\n").unwrap();
+    match check_expectation(
+        document,
+        &path,
+        "local\n",
+        &WriteExpectation::ExactBytes(old.to_vec()),
+        rustpad_storage::files::read_exact,
+        |path| EmptyStore.load(path),
+        AbsentProbe::RawBytes,
+    ) {
+        Err(conflict) => {
+            assert_eq!(conflict.change, ExternalChange::Modified);
+            assert!(conflict.disk.is_none());
+            assert!(conflict.disk_error.is_some());
+        }
+        Ok(()) => panic!("changed raw bytes must block the overwrite"),
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"degisti \xFD\n");
+}
+
+#[test]
+fn t066_save_as_target_conflict_never_touches_source_document() {
+    let scratch = Scratch::new("save_as_source");
+    let own = scratch.path("own.txt");
+    fs::write(&own, b"base\n").unwrap();
+    let watcher = FileWatcher::new(&own);
+    let engine = MemoryEngine::new();
+    engine.load("base\n");
+    let document = engine.version().document;
+    let mut manager = ConflictManager::new();
+    manager.track_opened(document, &LocalFiles, &own).unwrap();
+
+    let target = scratch.path("target.txt");
+    let block_save_as = |manager: &mut ConflictManager| {
+        fs::write(&target, b"eski \xFE\n").unwrap();
+        let captured = WriteExpectation::capture(&LocalFiles, &target).unwrap();
+        fs::write(&target, b"changed while choosing\n").unwrap();
+        let result = manager
+            .save_as_with_expectation(
+                document,
+                &LocalFiles,
+                &target,
+                &engine.text(),
+                FileFormat::default(),
+                captured,
+            )
+            .unwrap();
+        assert!(matches!(result, WriteResult::Conflict(_)), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"changed while choosing\n");
+    };
+
+    block_save_as(&mut manager);
+    assert!(manager.is_save_as_conflict(document));
+    assert!(manager.pending(document).is_some());
+    // Reload Disk would load the unrelated target into the buffer: refused.
+    assert_eq!(
+        manager.resolve(document, ConflictChoice::ReloadDisk, &engine),
+        Err(ConflictError::SaveAsTarget)
+    );
+    assert_eq!(engine.text(), "base\n");
+    assert_eq!(manager.baseline(document).unwrap().path, own);
+    // Keep Local dismisses it without moving the source baseline.
+    let kept = manager
+        .resolve(document, ConflictChoice::KeepLocal, &engine)
+        .unwrap();
+    assert!(matches!(kept, ResolutionOutcome::KeptLocal { .. }));
+    assert!(manager.pending(document).is_none());
+    assert!(!manager.is_save_as_conflict(document));
+    assert_eq!(manager.baseline(document).unwrap().path, own);
+    assert_eq!(manager.baseline(document).unwrap().text, "base\n");
+
+    // A still-pending Save As conflict does not turn a clean external change
+    // of the document's own file into a prompt.
+    block_save_as(&mut manager);
+    fs::write(&own, b"external\n").unwrap();
+    let event = watcher.poll().expect("own file change");
+    let outcome = manager.on_watch_event(document, &own, &engine, false, &LocalFiles, &event);
+    assert!(
+        matches!(outcome, ChangeOutcome::Reloaded { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(engine.text(), "external\n");
+    assert!(manager.pending(document).is_none());
+    assert!(!manager.is_save_as_conflict(document));
+
+    // A pending own-file conflict is never replaced by a Save As conflict.
+    append_edit(&engine, "local\n");
+    fs::write(&own, b"external two\n").unwrap();
+    let event = watcher.poll().expect("own file change while dirty");
+    let outcome = manager.on_watch_event(document, &own, &engine, true, &LocalFiles, &event);
+    assert!(matches!(outcome, ChangeOutcome::NeedsChoice(_)));
+    block_save_as(&mut manager);
+    assert!(!manager.is_save_as_conflict(document));
+    assert_eq!(manager.pending(document).unwrap().path, own);
 }
 
 #[test]

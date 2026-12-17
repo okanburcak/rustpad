@@ -9,6 +9,7 @@
 //! coordinator can later move them into the common registry without changing
 //! the panel.
 
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -33,8 +34,12 @@ pub const OPEN_SELECTED_ACTION: &str = "workspace-open-selected";
 pub const OPEN_IN_TAB_ACTION: &str = "workspace-open-in-tab";
 /// Toggle hidden dot-files in the tree.
 pub const HIDDEN_ACTION: &str = "workspace-toggle-hidden";
+/// Choose a different folder root for the folder panel.
+pub const OPEN_FOLDER_ACTION: &str = "workspace-open-folder";
+/// Aliases for changing the workspace root folder.
+pub const CHANGE_ROOT_ACTION: &str = "workspace-change-root";
 
-const ALIASES: [(&str, &str); 9] = [
+const ALIASES: [(&str, &str); 12] = [
     ("toggle-workspace-panel", TOGGLE_ACTION),
     ("refresh-workspace", REFRESH_ACTION),
     ("workspace-reveal-active-file", REVEAL_ACTION),
@@ -44,12 +49,19 @@ const ALIASES: [(&str, &str); 9] = [
     ("open-in-tab", OPEN_SELECTED_ACTION),
     ("toggle-hidden-files", HIDDEN_ACTION),
     ("workspace-toggle-hidden-files", HIDDEN_ACTION),
+    ("open-folder", OPEN_FOLDER_ACTION),
+    ("open-workspace-folder", OPEN_FOLDER_ACTION),
+    (CHANGE_ROOT_ACTION, OPEN_FOLDER_ACTION),
 ];
 
 /// Live folder panel attached to one shell window.
 pub struct WorkspaceWiring {
     shell: Weak<Shell>,
     panel: WorkspacePanel,
+    chooser: RefCell<Option<gtk::FileChooserNative>>,
+    /// True for the default panel until the user or saved session picks a
+    /// root; opening a file then roots the panel at that file's folder.
+    auto_follow: Cell<bool>,
 }
 
 impl WorkspaceWiring {
@@ -67,6 +79,103 @@ impl WorkspaceWiring {
 
     pub fn toggle_hidden(&self) {
         self.panel.toggle_hidden();
+    }
+
+    /// Change the folder root without touching persisted state (used while
+    /// restoring the saved session).
+    pub fn apply_root(&self, root: impl AsRef<Path>) -> Result<(), WorkspaceError> {
+        self.panel.set_root(root)?;
+        self.auto_follow.set(false);
+        if let Some(shell) = self.shell.upgrade() {
+            shell.set_workspace_root(Some(self.panel.root()));
+        }
+        Ok(())
+    }
+
+    /// While the default panel has no chosen root, follow the folder of the
+    /// first file opened in the window.
+    pub fn follow_active_file(&self, path: &Path) {
+        if !self.auto_follow.get() {
+            return;
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if self.panel.root().as_path() == parent {
+            return;
+        }
+        if self.panel.set_root(parent).is_ok() {
+            self.auto_follow.set(false);
+            if let Some(shell) = self.shell.upgrade() {
+                shell.set_workspace_root(Some(self.panel.root()));
+            }
+        }
+    }
+
+    /// Change the folder root and record it in the session state.
+    pub fn set_root(&self, root: impl AsRef<Path>) -> Result<(), WorkspaceError> {
+        match self.apply_root(root) {
+            Ok(()) => {
+                if let Some(shell) = self.shell.upgrade() {
+                    shell.show_status(
+                        StatusKind::Info,
+                        format!("Folder workspace: {}", self.panel.root().display()),
+                    );
+                    shell.schedule_state_after_change();
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(shell) = self.shell.upgrade() {
+                    shell.show_status(StatusKind::Error, format!("Could not open folder: {error}"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Open the native folder chooser and make the selected folder the panel
+    /// root. A selected folder is validated before the panel changes.
+    pub fn choose_folder(&self) {
+        if self.chooser.borrow().is_some() {
+            return;
+        }
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        let chooser = gtk::FileChooserNative::new(
+            Some("Open Folder"),
+            Some(shell.window()),
+            gtk::FileChooserAction::SelectFolder,
+            Some("_Open"),
+            Some("_Cancel"),
+        );
+        chooser.set_modal(true);
+        let weak_shell = self.shell.clone();
+        chooser.connect_response(move |chooser, response| {
+            let Some(shell) = weak_shell.upgrade() else {
+                return;
+            };
+            if let Some(wiring) = shell.workspace() {
+                wiring.chooser.borrow_mut().take();
+                if response == gtk::ResponseType::Accept {
+                    match chooser.file().and_then(|file| file.path()) {
+                        Some(path) => {
+                            let _ = wiring.set_root(&path);
+                        }
+                        None => shell.show_status(
+                            StatusKind::Error,
+                            "Choose a local folder for the folder workspace",
+                        ),
+                    }
+                } else {
+                    shell.show_status(StatusKind::Info, "Open folder cancelled");
+                }
+            }
+            shell.focus_editor();
+        });
+        *self.chooser.borrow_mut() = Some(chooser.clone());
+        chooser.show();
     }
 
     /// Reveal the current tab's file. Reporting goes to both the panel status
@@ -139,6 +248,7 @@ impl WorkspaceWiring {
                 let _ = self.open_selected();
             }
             HIDDEN_ACTION => self.panel.toggle_hidden(),
+            OPEN_FOLDER_ACTION => self.choose_folder(),
             _ => {}
         }
     }
@@ -150,6 +260,7 @@ impl WorkspaceWiring {
             REVEAL_ACTION,
             OPEN_SELECTED_ACTION,
             HIDDEN_ACTION,
+            OPEN_FOLDER_ACTION,
         ];
         for (alias, _) in ALIASES {
             names.push(alias);
@@ -174,17 +285,23 @@ impl WorkspaceWiring {
 
 fn add_panel_menu_item(shell: &Shell) {
     let menu = shell.panels_menu();
-    let action = format!("win.{TOGGLE_ACTION}");
-    for index in 0..menu.n_items() {
-        let present = menu
-            .item_attribute_value(index, "action", None)
-            .is_some_and(|existing| existing.str() == Some(action.as_str()));
-        if present {
-            return;
+    for (label, action) in [
+        ("_Folder Panel", TOGGLE_ACTION),
+        ("Open _Folder…", OPEN_FOLDER_ACTION),
+        ("_Refresh Folder", REFRESH_ACTION),
+        ("Reveal _Active File", REVEAL_ACTION),
+        ("_Hidden Files", HIDDEN_ACTION),
+    ] {
+        let detailed = format!("win.{action}");
+        let present = (0..menu.n_items()).any(|index| {
+            menu.item_attribute_value(index, "action", None)
+                .is_some_and(|existing| existing.str() == Some(detailed.as_str()))
+        });
+        if !present {
+            let item = gio::MenuItem::new(Some(label), Some(detailed.as_str()));
+            menu.append_item(&item);
         }
     }
-    let item = gio::MenuItem::new(Some("_Folder Panel"), Some(action.as_str()));
-    menu.append_item(&item);
 }
 
 fn attach_side_panel(shell: &Shell, panel: &WorkspacePanel) {
@@ -203,7 +320,7 @@ fn attach_side_panel(shell: &Shell, panel: &WorkspacePanel) {
         child = widget.next_sibling();
         children.push(widget);
     }
-    if !children.iter().any(|widget| *widget == notebook) {
+    if !children.contains(&notebook) {
         shell.add_panel(panel.widget());
         return;
     }
@@ -225,7 +342,8 @@ fn attach_side_panel(shell: &Shell, panel: &WorkspacePanel) {
 }
 
 /// Install a workspace panel rooted at the active file's folder, or at the
-/// current working directory when no file tab is active.
+/// current working directory when no file tab is active. The default panel
+/// follows the first file opened while no saved root has been restored.
 pub fn install(shell: &Rc<Shell>) -> Rc<WorkspaceWiring> {
     let root = shell
         .current()
@@ -233,7 +351,7 @@ pub fn install(shell: &Rc<Shell>) -> Rc<WorkspaceWiring> {
         .and_then(|path| path.parent().map(Path::to_path_buf))
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    install_at(shell, root)
+    install_mode(shell, root, EnumerationOptions::default(), true)
 }
 
 /// Install a workspace panel rooted at `root` with default safeguards.
@@ -249,19 +367,39 @@ pub fn install_with(
     root: impl AsRef<Path>,
     options: EnumerationOptions,
 ) -> Rc<WorkspaceWiring> {
+    install_mode(shell, root, options, false)
+}
+
+fn install_mode(
+    shell: &Rc<Shell>,
+    root: impl AsRef<Path>,
+    options: EnumerationOptions,
+    auto_follow: bool,
+) -> Rc<WorkspaceWiring> {
     let panel = WorkspacePanel::with_options(root, options);
     let weak_shell = Rc::downgrade(shell);
     panel.set_open_handler(move |path| {
         let Some(shell) = weak_shell.upgrade() else {
             return Err("the window was closed".to_owned());
         };
-        shell.open_path(path).map(|_| ())
+        // Reuse the explicit encoding remembered for this path (for example a
+        // Windows-1254 file opened earlier) so the folder panel does not fall
+        // back to strict UTF-8 auto-detection and lose it.
+        let encoding = shell
+            .recents()
+            .and_then(|recents| recents.encoding_for(path));
+        shell.open_path_with_encoding(path, encoding).map(|_| ())
     });
     let wiring = Rc::new(WorkspaceWiring {
         shell: Rc::downgrade(shell),
         panel,
+        chooser: RefCell::default(),
+        auto_follow: Cell::new(auto_follow),
     });
     wiring.install_handlers(shell);
     attach_side_panel(shell, &wiring.panel);
+    if !auto_follow {
+        shell.set_workspace_root(Some(wiring.panel.root()));
+    }
     wiring
 }

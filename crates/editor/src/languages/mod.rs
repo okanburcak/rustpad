@@ -299,7 +299,7 @@ impl LanguageRegistry {
     fn plain_extension(glob: &str) -> Option<String> {
         let ext = glob.strip_prefix("*.")?;
         let plain = !ext.is_empty() && !ext.contains(['*', '?', '[', ']', '.', '/']);
-        plain.then(|| ext.to_owned())
+        plain.then_some(ext.to_owned())
     }
 
     fn content_patterns_for(id: &str) -> Vec<String> {

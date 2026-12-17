@@ -53,7 +53,8 @@ pub fn install_wiring(shell: &Rc<Shell>) {
         shell.attach_recents(recents);
     }
     // T062: Folder browser side panel and workspace actions.
-    crate::workspace::install(shell);
+    let workspace = crate::workspace::install(shell);
+    shell.attach_workspace(workspace);
     // T065: encodings, split views, read-only guards, log following and
     // shared per-document watchers/conflicts.
     crate::wiring::session::install_file_modes(shell);

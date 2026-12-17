@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use rustpad_contracts::Version;
+use rustpad_storage::codec::{DecodedText, Encoding as CodecEncoding};
 use rustpad_storage::files::encode_checked;
 use rustpad_storage::{Encoding, FileFormat, LineEnding, LoadedText};
 
@@ -169,6 +170,11 @@ pub struct ApprovedFile {
     pub identity: Option<FileIdentity>,
     /// Encoding and line endings seen by the preview.
     pub format: FileFormat,
+    /// Explicit codec selected by an open document when the legacy formats
+    /// cannot represent it (for example Windows-1254 on an ASCII file, or a
+    /// BOM-less UTF-16 document). When set, the writer decodes and encodes
+    /// with exactly this codec instead of the legacy BOM/UTF-8 rules.
+    pub codec: Option<CodecEncoding>,
     /// Version of the first clean tab showing the file at preview time.
     pub open_version: Option<Version>,
     /// Every clean tab revision showing the file at preview time (including
@@ -191,10 +197,17 @@ impl ApprovedFile {
             fingerprint,
             identity: None,
             format,
+            codec: None,
             open_version: None,
             open_versions: Vec::new(),
             edits,
         }
+    }
+
+    /// Carry an explicit document codec that the folder writer must preserve.
+    pub fn with_codec_encoding(mut self, codec: Option<CodecEncoding>) -> Self {
+        self.codec = codec;
+        self
     }
 
     pub fn with_identity(mut self, identity: Option<FileIdentity>) -> Self {
@@ -685,26 +698,54 @@ impl Context<'_> {
             return Err(skip(SkipReason::ContentChanged));
         }
 
-        // Re-plan on the verified bytes with the same encoding.
-        let loaded =
-            LoadedText::from_bytes(&bytes).map_err(|_| skip(SkipReason::UndecodableText))?;
-        if loaded.format.encoding != file.format.encoding {
-            return Err(skip(SkipReason::EncodingChanged {
-                expected: file.format.encoding,
-                found: loaded.format.encoding,
-            }));
+        // Re-plan on the verified bytes with the same encoding. A document
+        // whose codec is not one of the legacy BOM/UTF-8 formats (for example
+        // an ASCII file explicitly opened as Windows-1254) is decoded and
+        // encoded with its selected codec so a non-ASCII replacement is
+        // written in that codec, never silently as UTF-8 bytes.
+        let old_text;
+        let new_text;
+        let new_bytes;
+        if let Some(codec) = file.codec {
+            let decoded = DecodedText::decode_explicit(&bytes, codec)
+                .map_err(|_| skip(SkipReason::UndecodableText))?;
+            // The approved bytes must be canonical for this codec so a
+            // round-trip never changes bytes outside the planned edits.
+            match codec.encode_checked(&decoded.text) {
+                Ok(round_trip) if round_trip == bytes => {}
+                _ => return Err(skip(SkipReason::UndecodableText)),
+            }
+            old_text = decoded.text;
+            new_text = apply_file_edits(&old_text, &file.edits)
+                .ok_or_else(|| skip(SkipReason::EditMismatch))?;
+            if new_text == old_text {
+                return Err(skip(SkipReason::NoChange));
+            }
+            new_bytes = codec
+                .encode_checked(&new_text)
+                .map_err(|e| failed(FailureStage::Encode, e))?;
+        } else {
+            let loaded =
+                LoadedText::from_bytes(&bytes).map_err(|_| skip(SkipReason::UndecodableText))?;
+            if loaded.format.encoding != file.format.encoding {
+                return Err(skip(SkipReason::EncodingChanged {
+                    expected: file.format.encoding,
+                    found: loaded.format.encoding,
+                }));
+            }
+            old_text = loaded.text;
+            new_text = apply_file_edits(&old_text, &file.edits)
+                .ok_or_else(|| skip(SkipReason::EditMismatch))?;
+            if new_text == old_text {
+                return Err(skip(SkipReason::NoChange));
+            }
+            let format = FileFormat {
+                encoding: loaded.format.encoding,
+                line_ending: LineEnding::detect(&new_text),
+            };
+            new_bytes =
+                encode_checked(&new_text, format).map_err(|e| failed(FailureStage::Encode, e))?;
         }
-        let new_text = apply_file_edits(&loaded.text, &file.edits)
-            .ok_or_else(|| skip(SkipReason::EditMismatch))?;
-        if new_text == loaded.text {
-            return Err(skip(SkipReason::NoChange));
-        }
-        let format = FileFormat {
-            encoding: loaded.format.encoding,
-            line_ending: LineEnding::detect(&new_text),
-        };
-        let new_bytes =
-            encode_checked(&new_text, format).map_err(|e| failed(FailureStage::Encode, e))?;
         if new_bytes == bytes {
             return Err(skip(SkipReason::NoChange));
         }

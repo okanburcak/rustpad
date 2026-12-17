@@ -526,7 +526,7 @@ mod tests {
             let counter = cancelled.clone();
             panel.connect_cancel(move || *counter.borrow_mut() += 1);
             let doc = version(5, 2);
-            panel.set_document_namer(|id| (id == DocumentId(5)).then(|| "scratch.txt".into()));
+            panel.set_document_namer(|id| (id == DocumentId(5)).then_some("scratch.txt".into()));
 
             let token = Cancellation::default();
             let run = panel.begin(token.clone());

@@ -52,7 +52,7 @@ pub fn draft_id_for(key: TabKey) -> DraftId {
 
 /// The tab key a draft ID was derived from, if it was derived from one.
 pub fn tab_key_of(id: DraftId) -> Option<TabKey> {
-    (id.0 >> 64 == TAB_NAMESPACE).then(|| TabKey(id.0 as u64))
+    (id.0 >> 64 == TAB_NAMESPACE).then_some(TabKey(id.0 as u64))
 }
 
 // ---------------------------------------------------------------------------
@@ -122,7 +122,12 @@ pub struct RecoveryCandidate {
 
 impl RecoveryCandidate {
     pub fn origin(&self) -> Option<&Path> {
-        self.snapshot.meta.origin.as_deref()
+        // After a restored tab followed a moved file this is the current
+        // path; otherwise it is the draft's recorded origin.
+        self.tab
+            .path
+            .as_deref()
+            .or(self.snapshot.meta.origin.as_deref())
     }
 
     pub fn text(&self) -> &str {
@@ -259,21 +264,42 @@ pub fn join(state: &WorkspaceState, recovery: &Recovery) -> RecoveryOffer {
                 (synthesize_tab(key, meta), false)
             }
         };
-        // The draft's own origin is authoritative for where its text belongs.
-        if tab.path != meta.origin {
-            tab.path = meta.origin.clone();
-            tab.title = meta
-                .origin
+        // The draft's own origin is authoritative for where its text belongs,
+        // except when the saved tab followed a moved file: the original path
+        // is gone while the tab's current path holds the same file. In that
+        // case classify the draft against the current path so the moved disk
+        // copy stays linked to the recovered text.
+        let mut effective_path = meta.origin.clone();
+        if let (Some(origin), Some(tab_path)) = (meta.origin.as_deref(), tab.path.as_deref()) {
+            if tab_path != origin
+                && matches!(check_disk(origin, meta.base), DiskState::Missing)
+                && !matches!(
+                    check_disk(tab_path, meta.base),
+                    DiskState::Missing | DiskState::Unavailable(_)
+                )
+            {
+                effective_path = Some(tab_path.to_path_buf());
+            }
+        }
+        if tab.path != effective_path {
+            tab.path = effective_path.clone();
+            tab.title = effective_path
                 .as_deref()
                 .map_or_else(|| meta.title.clone(), file_title);
             tab.stamp = None;
+        } else if let (Some(origin), Some(path)) =
+            (meta.origin.as_deref(), effective_path.as_deref())
+        {
+            if path != origin && tab.title == file_title(origin) {
+                tab.title = file_title(path);
+            }
         }
         if tab.title.is_empty() {
             tab.title = "Untitled".to_owned();
         }
         tab.clamp_to(&snapshot.text);
 
-        let kind = match meta.origin.as_deref() {
+        let kind = match effective_path.as_deref() {
             None => RecoveryKind::Untitled,
             Some(path) => match check_disk(path, meta.base) {
                 DiskState::Unchanged => RecoveryKind::Unsaved,
@@ -374,6 +400,7 @@ pub fn import_legacy(
                     } else {
                         None
                     },
+                    disk_encoding: None,
                 }
             }
         };
@@ -425,6 +452,10 @@ pub struct RecoveredTab {
     /// known. Reopening an encoded document must not silently convert it to
     /// UTF-8.
     pub encoding: Option<String>,
+    /// Encoding label the origin file's bytes were decoded with when the
+    /// snapshot was taken. Differs from `encoding` while an unsaved "Save
+    /// with Encoding" conversion is pending; disk reads use this codec.
+    pub disk_encoding: Option<String>,
     /// Base fingerprint for the pre-save check of `tab.path`.
     pub base: Option<BaseFingerprint>,
 }
@@ -443,8 +474,23 @@ pub fn restore_tabs(
     fresh_key: &mut dyn FnMut() -> TabKey,
 ) -> Vec<RecoveredTab> {
     let text = candidate.snapshot.text.clone();
-    let origin = candidate.snapshot.meta.origin.clone();
+    // Use the effective path the candidate was classified against (which
+    // follows a moved file), falling back to the recorded draft origin.
+    let origin = candidate
+        .tab
+        .path
+        .clone()
+        .or_else(|| candidate.snapshot.meta.origin.clone());
     let encoding = candidate.snapshot.meta.encoding.clone();
+    // Records written before the disk codec was journaled only know the save
+    // encoding, which then also was the disk encoding unless a conversion
+    // was pending.
+    let disk_encoding = candidate
+        .snapshot
+        .meta
+        .disk_encoding
+        .clone()
+        .or_else(|| encoding.clone());
     let title = candidate.tab.title.clone();
     match &candidate.kind {
         RecoveryKind::Untitled => vec![RecoveredTab {
@@ -453,6 +499,7 @@ pub fn restore_tabs(
             draft: Some(candidate.draft),
             origin_hint: None,
             encoding,
+            disk_encoding: None,
             base: None,
         }],
         RecoveryKind::Unsaved => vec![RecoveredTab {
@@ -461,6 +508,7 @@ pub fn restore_tabs(
             draft: Some(candidate.draft),
             origin_hint: origin,
             encoding,
+            disk_encoding,
             base: candidate.snapshot.meta.base,
         }],
         RecoveryKind::ExternallyChanged => {
@@ -470,6 +518,9 @@ pub fn restore_tabs(
             recovered.stamp = None;
             recovered.title = format!("{title} (recovered draft)");
             let mut disk = TabState::file(fresh_key(), &path);
+            // The disk copy is read with the codec its bytes were decoded
+            // with, never with the draft's pending save conversion.
+            disk.encoding = disk_encoding.clone();
             disk.language = candidate.tab.language.clone();
             disk.primary = candidate.tab.primary.clone();
             vec![
@@ -479,6 +530,7 @@ pub fn restore_tabs(
                     draft: Some(candidate.draft),
                     origin_hint: Some(path),
                     encoding,
+                    disk_encoding: disk_encoding.clone(),
                     base: None,
                 },
                 RecoveredTab {
@@ -487,6 +539,7 @@ pub fn restore_tabs(
                     draft: None,
                     origin_hint: None,
                     encoding: None,
+                    disk_encoding,
                     base: None,
                 },
             ]
@@ -502,6 +555,7 @@ pub fn restore_tabs(
                 draft: Some(candidate.draft),
                 origin_hint: origin,
                 encoding,
+                disk_encoding,
                 base: None,
             }]
         }

@@ -198,9 +198,11 @@ fn t064_child_two_dirty_tabs_writer() {
     untitled_tab.primary = ViewState::at(7);
     untitled_tab.language = LanguageChoice::Plain;
 
-    let mut state = WorkspaceState::default();
-    state.tabs = vec![named_tab, untitled_tab];
-    state.active = Some(TabKey(UNTITLED_TAB_KEY));
+    let mut state = WorkspaceState {
+        tabs: vec![named_tab, untitled_tab],
+        active: Some(TabKey(UNTITLED_TAB_KEY)),
+        ..WorkspaceState::default()
+    };
     let _ = state.normalize();
     StateStore::open(&profile).unwrap().save(&state).unwrap();
 
@@ -1151,12 +1153,7 @@ fn t064_log_follower_handles_rotation_incomplete_utf8_bounds_and_cancellation() 
     assert!(partial_update.appended().len() < big.len() - "start\n".len());
     assert!(concurrent.offset() < big.len() as u64);
     assert!(!concurrent.text().contains('\u{FFFD}'));
-    loop {
-        match concurrent.poll().unwrap() {
-            Some(_) => {}
-            None => break,
-        }
-    }
+    while concurrent.poll().unwrap().is_some() {}
     assert_eq!(concurrent.text(), big);
     assert!(!concurrent.text().contains('\u{FFFD}'));
     assert_eq!(concurrent.poll().unwrap(), None);

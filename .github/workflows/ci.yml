@@ -1,14 +1,15 @@
-# RustPad v0.3 — Ubuntu CI
+# RustPad v0.4 — Ubuntu CI
 #
-# Builds the workspace, runs lint checks, executes all tests under Xvfb,
-# builds the release binary and runs the --self-test probe.
+# Builds the workspace, runs lint checks, executes all tests under Xvfb
+# (including the T066 v0.4 live release suite), builds the release binary and
+# runs the --self-test probe.
 #
 # The same script is used locally via scripts/ci/check.sh.
 
 name: RustPad CI
 on:
   push:
-    branches: ["main", "v0.3.*"]
+    branches: ["main", "v0.4.*"]
   pull_request:
     branches: ["main"]
 
@@ -34,12 +35,14 @@ jobs:
       - name: CI checks
         run: bash scripts/ci/check.sh
 
-      - name: T051 release gate — output summary
+      - name: T066 release gate — output summary
         if: always()
         run: |
-          echo "=== T051 Release Gate ==="
-          echo "Workspace version: 0.3.0"
+          echo "=== T066 Release Gate ==="
+          echo "Workspace version: 0.4.0"
           echo "Search fixtures: $(test -f fixtures/search/index.json && echo present || echo missing)"
           echo "Search reference corpus: $(test -f fixtures/search/reference.json && echo present || echo missing)"
           echo "T051 live search/replace coverage: tests/releases/v03/mod.rs"
-          echo "Ubuntu evidence: recorded in t036_ubuntu_evidence and the t051 release tests"
+          echo "T066 live session/encoding/split/watcher coverage: tests/releases/v04/mod.rs"
+          echo "Release notes and journal interval: docs/release-notes-v0.4.md"
+          echo "Live journal interval is measured by t066_live_crash_recovery_and_conflicts (120 ms debounce, measured 195 ms on Ubuntu 24.04.5 LTS/Xvfb, <= 2000 ms gate)"

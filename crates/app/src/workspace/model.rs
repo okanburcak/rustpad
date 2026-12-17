@@ -466,6 +466,36 @@ impl FolderModel {
         &self.root
     }
 
+    /// Change the folder shown by this model. The new root must be an
+    /// existing directory; cached listings, expansion state and selection
+    /// from the previous folder are discarded.
+    pub fn set_root(&mut self, root: impl AsRef<Path>) -> Result<(), WorkspaceError> {
+        let root = normalize_absolute(root.as_ref());
+        match fs::metadata(&root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(WorkspaceError::NotDirectory(root)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(WorkspaceError::NotFound(root))
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(WorkspaceError::PermissionDenied(root))
+            }
+            Err(error) => {
+                return Err(WorkspaceError::Io {
+                    path: root,
+                    message: error.to_string(),
+                })
+            }
+        }
+        self.root = root.clone();
+        self.nodes.clear();
+        self.nodes.insert(root.clone(), DirNode::default());
+        self.expanded.clear();
+        self.expanded.insert(root);
+        self.selected = None;
+        Ok(())
+    }
+
     pub fn options(&self) -> &EnumerationOptions {
         &self.options
     }

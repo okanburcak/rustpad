@@ -17,3 +17,19 @@ pub mod replace_preview;
 pub mod results;
 pub mod session;
 pub mod workspace;
+
+/// The T063 edit-permission policy (explicit, viewer and filesystem
+/// restrictions). The same source is compiled here so every tab uses it
+/// without adding a new crate edge to the locked dependency graph.
+#[path = "../../document/src/readonly/mod.rs"]
+pub mod readonly;
+
+// Compile the v0.4 live release suite into the library test target as well as
+// the integration test target, so both `cargo test --lib` and
+// `cargo test --workspace` run the T066 app tests under their exact names.
+#[cfg(test)]
+#[allow(unused_extern_crates)]
+extern crate self as rustpad_app;
+
+#[cfg(test)]
+include!("../../../tests/releases/v04/mod.rs");

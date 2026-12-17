@@ -347,6 +347,135 @@ fn t057_default_store_path_uses_xdg_state_then_home() {
 }
 
 #[test]
+fn t066_recent_and_closed_entries_keep_explicit_encoding() {
+    let scratch = Scratch::new("encoding");
+    let file = scratch.file("turkce.txt", "x");
+    let store = scratch.path("recent-files");
+    let encoding = crate::encoding::Encoding::Windows1254;
+
+    let mut recents = RecentFiles::load(&store).unwrap();
+    assert!(recents.record_with_encoding(&file, Some(encoding)));
+    assert_eq!(recents.encoding_for(&file), Some(encoding));
+
+    // Encoding survives a restart with the persisted store.
+    let reloaded = RecentFiles::load(&store).unwrap();
+    assert_eq!(reloaded.encoding_for(&file), Some(encoding));
+
+    // Re-recording a path without an explicit encoding preserves the old one.
+    let mut preserved = reloaded.clone();
+    assert!(preserved.record(&file));
+    assert_eq!(preserved.encoding_for(&file), Some(encoding));
+
+    // Closed entries carry the encoding into the recent list on reopen.
+    let mut combined = Recents::with_limit(3);
+    assert!(combined.record_closed_with_encoding(&file, Some(encoding)));
+    combined
+        .reopen_closed_with(|path| Ok::<_, String>(path.to_path_buf()))
+        .unwrap();
+    assert_eq!(combined.encoding_for(&file), Some(encoding));
+
+    // Putting a taken closed entry back keeps its path and encoding.
+    let mut stack = ReopenStack::with_limit(2);
+    assert!(stack.record_with_encoding(&file, Some(encoding)));
+    let taken = stack.take().unwrap();
+    assert!(stack.restore(taken));
+    assert_eq!(stack.peek().unwrap().encoding, Some(encoding));
+}
+
+#[test]
+fn t066_auto_detected_codecs_are_not_remembered_as_explicit() {
+    let scratch = Scratch::new("auto-encoding");
+    let file = scratch.file("auto.txt", "x");
+    let mut recents = RecentFiles::with_limit(4);
+    for encoding in [
+        crate::encoding::Encoding::Utf8,
+        crate::encoding::Encoding::Utf8Bom,
+        crate::encoding::Encoding::Utf16LeBom,
+        crate::encoding::Encoding::Utf16BeBom,
+    ] {
+        assert!(recents.record_with_encoding(&file, Some(encoding)));
+        assert_eq!(
+            recents.encoding_for(&file),
+            None,
+            "auto-detected {encoding:?} must not be remembered as explicit"
+        );
+    }
+    for encoding in [
+        crate::encoding::Encoding::Utf16Le,
+        crate::encoding::Encoding::Utf16Be,
+        crate::encoding::Encoding::Windows1254,
+        crate::encoding::Encoding::Windows1252,
+        crate::encoding::Encoding::Iso8859_9,
+        crate::encoding::Encoding::Iso8859_1,
+    ] {
+        assert!(recents.record_with_encoding(&file, Some(encoding)));
+        assert_eq!(recents.encoding_for(&file), Some(encoding));
+    }
+
+    // Closed entries follow the same rule, including entries restored into
+    // the stack from older state.
+    let mut stack = ReopenStack::with_limit(2);
+    assert!(stack.record_with_encoding(&file, Some(crate::encoding::Encoding::Utf8Bom)));
+    assert_eq!(stack.peek().unwrap().encoding, None);
+    let taken = stack.take().unwrap();
+    assert!(stack.restore(taken.with_encoding(Some(crate::encoding::Encoding::Utf16LeBom))));
+    assert_eq!(stack.peek().unwrap().encoding, None);
+
+    // A persisted auto-detected label from an older build is ignored on load.
+    let store = scratch.path("recent-files-auto");
+    let line = format!(
+        "{HEADER}\n1\t{}\tutf-8-bom\n",
+        path_to_hex(&normalize_path(&file))
+    );
+    fs::write(&store, line).unwrap();
+    let loaded = RecentFiles::load(&store).unwrap();
+    assert_eq!(loaded.encoding_for(&file), None);
+
+    // The old-history parse boundary filters every auto-detected codec while
+    // preserving explicit non-auto codecs from the same history file.
+    let auto_file = scratch.file("old-auto.txt", "x");
+    let bom_file = scratch.file("old-bom.txt", "x");
+    let explicit_file = scratch.file("explicit.txt", "x");
+    let utf16_file = scratch.file("explicit-utf16.txt", "x");
+    let mixed_store = scratch.path("recent-files-mixed");
+    let mixed = format!(
+        "{HEADER}\n1\t{}\t{}\n1\t{}\t{}\n1\t{}\t{}\n1\t{}\t{}\n",
+        path_to_hex(&normalize_path(&auto_file)),
+        crate::encoding::Encoding::Utf8.label(),
+        path_to_hex(&normalize_path(&explicit_file)),
+        crate::encoding::Encoding::Windows1254.label(),
+        path_to_hex(&normalize_path(&bom_file)),
+        crate::encoding::Encoding::Utf16LeBom.label(),
+        path_to_hex(&normalize_path(&utf16_file)),
+        crate::encoding::Encoding::Utf16Le.label(),
+    );
+    fs::write(&mixed_store, mixed).unwrap();
+    let loaded = RecentFiles::load(&mixed_store).unwrap();
+    assert_eq!(loaded.encoding_for(&auto_file), None);
+    assert_eq!(loaded.encoding_for(&bom_file), None);
+    assert_eq!(
+        loaded.encoding_for(&explicit_file),
+        Some(crate::encoding::Encoding::Windows1254)
+    );
+    assert_eq!(
+        loaded.encoding_for(&utf16_file),
+        Some(crate::encoding::Encoding::Utf16Le)
+    );
+
+    // Closed entry inputs use the same rule, including entries with an
+    // auto-detected codec supplied directly to the model.
+    let mut closed = Recents::new();
+    assert!(closed.record_closed_with_encoding(&file, Some(crate::encoding::Encoding::Utf16BeBom)));
+    assert_eq!(closed.peek_closed().unwrap().encoding, None);
+    assert!(closed
+        .record_closed_with_encoding(&explicit_file, Some(crate::encoding::Encoding::Iso8859_9)));
+    assert_eq!(
+        closed.peek_closed().unwrap().encoding,
+        Some(crate::encoding::Encoding::Iso8859_9)
+    );
+}
+
+#[test]
 fn t057_command_descriptors_are_distinct_and_nonempty() {
     let names: Vec<&str> = RECENT_COMMANDS.iter().map(|c| c.action).collect();
     assert_eq!(

@@ -35,11 +35,13 @@ pub enum WriterEvent {
         source_revision: u64,
         revision: JournalRevision,
         written: bool,
+        meta: DraftMeta,
     },
     Skipped {
         id: DraftId,
         source_revision: u64,
         reason: SkipReason,
+        meta: DraftMeta,
     },
     /// Show `message` to the user; the buffer is only in memory.
     Failed {
@@ -107,7 +109,17 @@ impl JournalWriter {
     pub fn submit(&self, snapshot: PendingSnapshot) {
         let mut queue = self.shared.lock();
         if let Some(i) = queue.pending.iter().position(|p| p.id == snapshot.id) {
-            if queue.pending[i].source_revision >= snapshot.source_revision {
+            let pending = &queue.pending[i];
+            if pending.source_revision > snapshot.source_revision {
+                return;
+            }
+            // A metadata-only update (encoding, BOM, conflict base, rename)
+            // keeps the same editor revision and must replace the older
+            // pending request rather than being dropped as stale.
+            if pending.source_revision == snapshot.source_revision
+                && pending.meta == snapshot.meta
+                && pending.text == snapshot.text
+            {
                 return;
             }
             queue.pending[i] = snapshot;
@@ -120,7 +132,17 @@ impl JournalWriter {
 
     /// Drop a pending write, e.g. before [`Journal::discard`].
     pub fn cancel(&self, id: DraftId) {
-        self.shared.lock().pending.retain(|p| p.id != id);
+        let mut queue = self.shared.lock();
+        queue.pending.retain(|p| p.id != id);
+        // A snapshot already taken out of the queue may still write this
+        // draft. Finish that batch before the caller removes its journal.
+        while queue.busy {
+            queue = self
+                .shared
+                .idle
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     pub fn pending(&self) -> usize {
@@ -229,17 +251,20 @@ fn write_one(journal: &Journal, item: &PendingSnapshot) -> WriterEvent {
             source_revision,
             revision: receipt.revision,
             written: true,
+            meta: meta.clone(),
         },
         Ok(SnapshotOutcome::Unchanged(revision)) => WriterEvent::Confirmed {
             id,
             source_revision,
             revision,
             written: false,
+            meta: meta.clone(),
         },
         Ok(SnapshotOutcome::Skipped(reason)) => WriterEvent::Skipped {
             id,
             source_revision,
             reason,
+            meta: meta.clone(),
         },
         Err(error) => WriterEvent::Failed {
             id,

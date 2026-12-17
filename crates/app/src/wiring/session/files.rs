@@ -2,6 +2,8 @@
 
 use std::rc::Rc;
 
+use gtk::prelude::MenuModelExt;
+
 use crate::ports::StatusKind;
 use crate::shell::Shell;
 
@@ -24,8 +26,13 @@ pub fn install_files(shell: &Rc<Shell>) {
         let Some(tab) = shell.current() else {
             return;
         };
-        let read_only = !tab.is_read_only();
-        tab.set_read_only(read_only);
+        let read_only = match tab.toggle_read_only() {
+            Ok(read_only) => read_only,
+            Err(error) => {
+                shell.show_status(StatusKind::Error, error);
+                return;
+            }
+        };
         shell.show_status(
             StatusKind::Info,
             format!(
@@ -67,9 +74,7 @@ pub fn install_files(shell: &Rc<Shell>) {
             return;
         };
         if tab.is_following() {
-            tab.stop_follow();
-            shell.show_status(StatusKind::Info, "Stopped following");
-            shell.tabs().changed();
+            stop_follow_tab(shell, &tab);
         } else {
             match tab.start_follow() {
                 Ok(()) => {
@@ -103,9 +108,10 @@ pub fn install_files(shell: &Rc<Shell>) {
     add_action(shell, FOLLOW_RESUME, resume);
     add_action(shell, RESUME_FOLLOW, resume);
     let stop = |shell: &Rc<Shell>| {
-        if shell.current().is_some_and(|tab| tab.stop_follow()) {
-            shell.show_status(StatusKind::Info, "Stopped following");
-            shell.tabs().changed();
+        let stopped = shell
+            .current()
+            .is_some_and(|tab| stop_follow_tab(shell, &tab));
+        if stopped {
             shell.focus_editor();
         } else {
             shell.show_status(StatusKind::Info, "Not following a log");
@@ -113,4 +119,73 @@ pub fn install_files(shell: &Rc<Shell>) {
     };
     add_action(shell, FOLLOW_STOP, stop);
     add_action(shell, STOP_FOLLOW, stop);
+    install_file_mode_menu(shell);
+}
+
+/// Stop following `tab` and report the result. A retained view that differs
+/// from the full file is detached by `Tab::stop_follow` into an untitled
+/// snapshot; journal it right away (the detach changes no text, so no buffer
+/// change would queue it) and record the path change in the session state.
+fn stop_follow_tab(shell: &Rc<Shell>, tab: &Rc<crate::shell::Tab>) -> bool {
+    let source = tab.path();
+    if !tab.stop_follow() {
+        return false;
+    }
+    match source.filter(|_| tab.path().is_none()) {
+        Some(source) => {
+            if let Some(runtime) = shell.session() {
+                runtime.submit_journal(tab);
+            }
+            shell.show_status(
+                StatusKind::Info,
+                format!(
+                    "Stopped following; the shown log tail is now an unsaved snapshot \
+                     ({}) detached from {}. Use Save As to keep it.",
+                    tab.title(),
+                    source.display()
+                ),
+            );
+        }
+        None => shell.show_status(StatusKind::Info, "Stopped following"),
+    }
+    shell.tabs().changed();
+    shell.schedule_state_after_change();
+    true
+}
+
+/// Add the File read-only toggle and Tools > Follow Log entries.
+fn install_file_mode_menu(shell: &Shell) {
+    if let Some(file_menu) = super::slot_menu(shell, crate::shell::MenuSlot::File) {
+        let present = (0..file_menu.n_items()).any(|index| {
+            file_menu
+                .item_attribute_value(index, "action", None)
+                .and_then(|value| value.str().map(str::to_owned))
+                .is_some_and(|action| action == format!("win.{TOGGLE_READ_ONLY}"))
+        });
+        if !present {
+            let action = format!("win.{TOGGLE_READ_ONLY}");
+            file_menu.append(Some("Read-Only _Mode"), Some(action.as_str()));
+        }
+    }
+    if let Some(tools_menu) = super::slot_menu(shell, crate::shell::MenuSlot::Tools) {
+        for index in 0..tools_menu.n_items() {
+            let present = tools_menu
+                .item_attribute_value(index, "label", None)
+                .and_then(|value| value.str().map(str::to_owned))
+                .is_some_and(|label| label.replace('_', "") == "Follow Log");
+            if present {
+                return;
+            }
+        }
+        let follow_menu = gtk::gio::Menu::new();
+        let follow = format!("win.{FOLLOW_LOG}");
+        let pause = format!("win.{FOLLOW_PAUSE}");
+        let resume = format!("win.{FOLLOW_RESUME}");
+        let stop = format!("win.{FOLLOW_STOP}");
+        follow_menu.append(Some("_Follow Log"), Some(follow.as_str()));
+        follow_menu.append(Some("_Pause Following"), Some(pause.as_str()));
+        follow_menu.append(Some("_Resume Following"), Some(resume.as_str()));
+        follow_menu.append(Some("_Stop Following"), Some(stop.as_str()));
+        tools_menu.append_submenu(Some("F_ollow Log"), &follow_menu);
+    }
 }

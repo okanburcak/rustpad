@@ -18,7 +18,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -253,6 +253,38 @@ impl WorkspacePanel {
 
     pub fn root(&self) -> PathBuf {
         self.inner.model.borrow().root().to_path_buf()
+    }
+
+    /// Point the panel at a different folder. Validates the directory, clears
+    /// the old tree and loads the new root off the GTK thread.
+    pub fn set_root(&self, root: impl AsRef<Path>) -> Result<(), WorkspaceError> {
+        {
+            let mut model = self.inner.model.borrow_mut();
+            model.set_root(root)?;
+        }
+        self.inner
+            .generation
+            .set(self.inner.generation.get().wrapping_add(1));
+        let generation = self.inner.generation.get();
+        let root_path = self.inner.model.borrow().root().to_path_buf();
+        let root_name = root_path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root_path.display().to_string());
+        self.inner.title.set_text(&root_name);
+        self.inner
+            .title
+            .set_tooltip_text(Some(&root_path.display().to_string()));
+        let started = {
+            let mut model = self.inner.model.borrow_mut();
+            model.begin_load(&root_path).ok()
+        };
+        self.render();
+        if let Some(path) = started {
+            self.spawn_load(path, generation);
+        }
+        Ok(())
     }
 
     pub fn visible_paths(&self) -> Vec<PathBuf> {

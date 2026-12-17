@@ -124,6 +124,7 @@ fn t053_record_round_trip_and_partial_records_are_rejected() {
             len: 42,
             modified_ns: 1_700_000_000_123_456_789,
         }),
+        disk_encoding: Some("utf-8".into()),
     };
     let record = format::RecordRef {
         id: DraftId(0x1234),
@@ -188,6 +189,46 @@ fn t053_record_round_trip_and_partial_records_are_rejected() {
             raw
         );
     }
+}
+
+#[test]
+fn t066_disk_encoding_is_kept_apart_from_save_encoding_and_old_records_decode() {
+    // A draft with a pending "Save with Encoding" conversion records both
+    // the codec of the bytes on disk and the codec of the next save.
+    let converting = DraftMeta {
+        encoding: Some("windows-1254".into()),
+        disk_encoding: Some("utf-8".into()),
+        ..DraftMeta::untitled("İstanbul.txt")
+    };
+    let record = format::RecordRef {
+        id: DraftId(0x66),
+        revision: JournalRevision(1),
+        source_revision: 3,
+        created_ms: 9,
+        meta: &converting,
+        text: "İstanbul ışık\n",
+    };
+    let bytes = format::encode(&record);
+    let decoded = format::decode(&bytes).unwrap();
+    assert_eq!(decoded.meta.encoding.as_deref(), Some("windows-1254"));
+    assert_eq!(decoded.meta.disk_encoding.as_deref(), Some("utf-8"));
+    for len in 0..bytes.len() {
+        assert!(format::decode(&bytes[..len]).is_err(), "prefix {len}");
+    }
+
+    // Records without the field keep the earlier layout byte for byte and
+    // decode with `disk_encoding == None`.
+    let legacy = DraftMeta {
+        disk_encoding: None,
+        ..converting.clone()
+    };
+    let legacy_bytes = format::encode(&format::RecordRef {
+        meta: &legacy,
+        ..record
+    });
+    assert_eq!(legacy_bytes.len() + 1 + 8 + "utf-8".len(), bytes.len());
+    let decoded = format::decode(&legacy_bytes).unwrap();
+    assert_eq!(decoded.meta, legacy);
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +763,34 @@ fn t053_recovery_content_stays_until_deliberately_discarded() {
     journal.discard(DraftId::generate()).unwrap();
 }
 
+#[test]
+fn t066_edits_after_a_discard_are_journaled_again() {
+    let scratch = Scratch::new("discard-resume");
+    let root = scratch.journal_root();
+    let id = DraftId::generate();
+    let meta = DraftMeta::untitled("Untitled");
+    let journal = open(&root);
+    write(&journal, id, 4, &meta, "discarded text");
+    journal.discard_through(id, 5).unwrap();
+    assert!(!draft_dir(&root, id).exists());
+    // A late write for the discarded revisions is still ignored.
+    assert_eq!(
+        journal.snapshot(request(id, 5, &meta, "late")).unwrap(),
+        SnapshotOutcome::Skipped(SkipReason::Discarded)
+    );
+    assert!(!draft_dir(&root, id).exists());
+    // A later edit is protected again and recoverable after a crash.
+    assert!(matches!(
+        journal
+            .snapshot(request(id, 6, &meta, "IMPORTANT"))
+            .unwrap(),
+        SnapshotOutcome::Written(_)
+    ));
+    drop(journal);
+    let recovery = open(&root).recover().unwrap();
+    assert_eq!(recovery.draft(id).unwrap().snapshot.text, "IMPORTANT");
+}
+
 // ---------------------------------------------------------------------------
 // Background writer
 // ---------------------------------------------------------------------------
@@ -940,4 +1009,100 @@ fn t053_killed_process_keeps_last_confirmed_revision() {
         "after crash",
     );
     assert!(next > snapshot.revision);
+}
+
+#[test]
+fn t066_metadata_only_updates_at_same_revision_are_journaled() {
+    let scratch = Scratch::new("metadata-only");
+    let root = scratch.journal_root();
+    let journal = open(&root);
+    let id = DraftId::generate();
+    let meta = DraftMeta::untitled("notes");
+    assert_eq!(write(&journal, id, 1, &meta, "body"), JournalRevision(1));
+
+    // Encoding and disk-encoding metadata change without advancing the
+    // editor revision; the new revision must still be durably journaled.
+    let mut converted = meta.clone();
+    converted.encoding = Some("windows-1254".into());
+    converted.disk_encoding = Some("utf-8".into());
+    assert_eq!(
+        write(&journal, id, 1, &converted, "body"),
+        JournalRevision(2)
+    );
+
+    // Conflict base / rename metadata changes behave the same way.
+    let mut rebased = converted.clone();
+    rebased.base = Some(BaseFingerprint {
+        len: 9,
+        modified_ns: 99,
+    });
+    assert_eq!(write(&journal, id, 1, &rebased, "body"), JournalRevision(3));
+
+    // A text change at the same revision is still stale.
+    assert_eq!(
+        journal.snapshot(request(id, 1, &rebased, "other")).unwrap(),
+        SnapshotOutcome::Skipped(SkipReason::Stale)
+    );
+
+    // Saving records what was written; an unchanged resubmission is skipped,
+    // while a later metadata-only change at the saved revision is journaled.
+    journal
+        .mark_saved_snapshot(id, 1, &rebased, "body")
+        .unwrap();
+    assert_eq!(
+        journal.snapshot(request(id, 1, &rebased, "body")).unwrap(),
+        SnapshotOutcome::Skipped(SkipReason::AlreadySaved)
+    );
+    let mut after_save = rebased.clone();
+    after_save.encoding = Some("utf-8".into());
+    let receipt = match journal
+        .snapshot(request(id, 1, &after_save, "body"))
+        .unwrap()
+    {
+        SnapshotOutcome::Written(receipt) => receipt,
+        other => panic!("expected a written metadata update, got {other:?}"),
+    };
+    assert!(receipt.revision > JournalRevision(3));
+
+    let recovered = open(&root).recover().unwrap();
+    let draft = recovered.draft(id).unwrap();
+    assert_eq!(draft.snapshot.meta, after_save);
+    assert_eq!(draft.snapshot.text, "body");
+}
+
+#[test]
+fn t066_background_writer_replaces_same_revision_metadata_update() {
+    let scratch = Scratch::new("writer-metadata");
+    let journal = Arc::new(open(&scratch.journal_root()));
+    let (writer, events) =
+        JournalWriter::spawn(Arc::clone(&journal), Duration::from_millis(80)).unwrap();
+    let id = DraftId::generate();
+    let meta_a = DraftMeta::untitled("A");
+    let mut meta_b = meta_a.clone();
+    meta_b.encoding = Some("windows-1254".into());
+    writer.submit(PendingSnapshot {
+        id,
+        source_revision: 1,
+        meta: meta_a,
+        text: "same".into(),
+    });
+    writer.submit(PendingSnapshot {
+        id,
+        source_revision: 1,
+        meta: meta_b.clone(),
+        text: "same".into(),
+    });
+    writer.flush();
+
+    let recovered = journal.recover().unwrap();
+    let draft = recovered.draft(id).unwrap();
+    assert_eq!(draft.snapshot.meta, meta_b);
+    assert_eq!(draft.snapshot.text, "same");
+    let mut confirmed_meta = None;
+    while let Ok(event) = events.try_recv() {
+        if let WriterEvent::Confirmed { meta, .. } = event {
+            confirmed_meta = Some(meta);
+        }
+    }
+    assert_eq!(confirmed_meta, Some(meta_b));
 }

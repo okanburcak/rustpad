@@ -80,12 +80,18 @@ fn main_window(window: &gtk::Window) -> Rc<Shell> {
 /// mode used by `--self-test`.
 pub fn main_window_at(window: &gtk::Window, session_root: Option<&Path>) -> Rc<Shell> {
     let shell = Shell::new(window);
-    if let Some(root) = session_root {
-        let recent_path = root.join(crate::recents::RECENT_FILE_NAME);
-        let recents = crate::recents::Recents::load(&recent_path).unwrap_or_default();
-        let recents = crate::recents::install_with(&shell, recents);
-        shell.attach_recents(recents);
-    }
+    // A profile-scoped recent list is used when a session root is available.
+    // Without one (including `--self-test`), attach an in-memory list so the
+    // real user's recent-files store is never read or modified.
+    let recents = match session_root {
+        Some(root) => {
+            let recent_path = root.join(crate::recents::RECENT_FILE_NAME);
+            crate::recents::Recents::load(&recent_path).unwrap_or_default()
+        }
+        None => crate::recents::Recents::new(),
+    };
+    let recents = crate::recents::install_with(&shell, recents);
+    shell.attach_recents(recents);
     crate::wiring::core::install_wiring(&shell);
     let target = gtk::DropTarget::new(
         gtk::gdk::FileList::static_type(),
@@ -417,6 +423,32 @@ mod tests {
                 "second good file"
             );
 
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn t066_self_test_window_uses_in_memory_recents() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("self-test-recents");
+            let path = scratch.path("probe.txt");
+            std::fs::write(&path, "probe").unwrap();
+            let window = gtk::Window::new();
+            let shell = main_window_at(&window, None);
+            let recents = shell.recents().expect("recents wiring installed");
+            assert!(
+                recents.store_path().is_none(),
+                "isolated self-test shell must not attach the real recent-files store"
+            );
+            shell.open_path(&path).unwrap();
+            shell.close_current();
+            assert!(
+                recents
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.ends_with("probe.txt")),
+                "isolated instance still records recent files in memory"
+            );
             window.destroy();
         });
     }

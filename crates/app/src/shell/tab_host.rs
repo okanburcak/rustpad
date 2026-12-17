@@ -25,17 +25,46 @@ use rustpad_storage::files::{is_read_only, read_exact, FileState};
 use rustpad_storage::watch::FileWatcher;
 use rustpad_storage::{Encoding as LegacyEncoding, FileFormat, LineEnding};
 
-use crate::encoding::{DocumentEncoding, Encoding, EncodingStatus};
+use crate::encoding::{is_auto_detected_encoding, DocumentEncoding, Encoding, EncodingStatus};
 use crate::ports::{DocumentId, EditorEngine, FileStore, Language, SourceEngine, StorageError};
+use crate::readonly::EditPermissions;
 
 struct SplitView {
     workspace: SplitWorkspace,
     orientation: EditorSplit,
+    /// This tab's own divider position in permille of the paned extent along
+    /// its orientation. Kept per tab so a split tab that is not on screen
+    /// (and therefore has no allocation to measure) still reports and
+    /// restores its own layout rather than the active tab's.
+    ratio: Rc<Cell<u16>>,
+    /// True while a restored ratio waits for the paned's first allocation.
+    pending: Rc<Cell<bool>>,
+}
+
+/// Default divider position in permille.
+pub const DEFAULT_SPLIT_RATIO_PERMILLE: u16 = 500;
+
+fn clamp_ratio(ratio: u16) -> u16 {
+    ratio.clamp(50, 950)
+}
+
+/// Size of `paned` along the axis its divider moves on.
+fn paned_extent(paned: &gtk::Paned) -> i32 {
+    match paned.orientation() {
+        gtk::Orientation::Vertical => paned.height(),
+        _ => paned.width(),
+    }
+}
+
+fn measured_ratio(paned: &gtk::Paned) -> Option<u16> {
+    let extent = paned_extent(paned);
+    (extent > 0).then(|| {
+        clamp_ratio(((i64::from(paned.position().max(0)) * 1000) / i64::from(extent)) as u16)
+    })
 }
 
 struct FollowState {
     mode: FollowMode,
-    prior_read_only: bool,
 }
 
 pub struct Tab {
@@ -49,7 +78,18 @@ pub struct Tab {
     file: RefCell<FileState>,
     key: Cell<TabKey>,
     encoding: RefCell<DocumentEncoding>,
-    read_only: Cell<bool>,
+    /// Whether the document's current disk codec was chosen explicitly rather
+    /// than detected from the file's BOM/UTF-8. Auto-detected tabs must let
+    /// watcher reloads re-detect a BOM that was added or removed externally.
+    encoding_explicit: Cell<bool>,
+    /// T063 policy: the user's explicit read-only mode and the filesystem
+    /// restriction of the current path are tracked independently. Log
+    /// following adds its own guard on top (see [`Tab::is_read_only`]).
+    permissions: Cell<EditPermissions>,
+    /// Text restored from the recovery journal that was neither saved nor
+    /// deliberately discarded yet. Such a tab counts as dirty even when the
+    /// recovered text equals its (empty) baseline.
+    recovered: Cell<bool>,
     /// `None` = auto-detect, `Some(None)` = forced plain text,
     /// `Some(Some(lang))` = forced language.
     language_override: RefCell<Option<Option<Language>>>,
@@ -88,6 +128,26 @@ fn legacy_encoding_from_codec(encoding: Encoding) -> Option<LegacyEncoding> {
         Encoding::Utf16BeBom => Some(LegacyEncoding::Utf16BeBom),
         _ => None,
     }
+}
+
+/// Clamp a saved caret/anchor pair to `text`: each offset is limited to the
+/// text length and moved down to the nearest character boundary, and an
+/// anchor equal to the caret is dropped.
+pub(crate) fn clamped_selection(
+    text: &str,
+    cursor: usize,
+    anchor: Option<usize>,
+) -> (usize, Option<usize>) {
+    let floor = |offset: usize| {
+        let mut offset = offset.min(text.len());
+        while !text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    };
+    let cursor = floor(cursor);
+    let anchor = anchor.map(floor).filter(|anchor| *anchor != cursor);
+    (cursor, anchor)
 }
 
 /// Apply a restored scroll position once the view has a laid-out adjustment.
@@ -254,7 +314,24 @@ impl Tab {
     pub fn is_dirty(&self) -> bool {
         let text_dirty =
             self.engine.buffer().is_modified() && self.file.borrow().is_dirty(&self.engine.text());
-        text_dirty || self.encoding.borrow().format_dirty()
+        text_dirty || self.encoding.borrow().format_dirty() || self.recovered.get()
+    }
+
+    /// Whether this tab holds recovery content that is still pending a
+    /// deliberate save or discard.
+    pub fn is_recovered(&self) -> bool {
+        self.recovered.get()
+    }
+
+    /// Mark (or clear) pending recovery content. A recovered tab stays
+    /// dirty, so closing it asks to save or discard and a discard removes
+    /// the journal record, even when the recovered text is empty.
+    pub fn set_recovered(&self, recovered: bool) {
+        self.recovered.set(recovered);
+        if recovered {
+            self.engine.buffer().set_modified(true);
+        }
+        self.refresh();
     }
 
     /// Untitled, never edited and empty: may be replaced by an opened file.
@@ -265,27 +342,100 @@ impl Tab {
             && !buffer.can_undo()
             && !buffer.can_redo()
             && !self.encoding.borrow().format_dirty()
+            && !self.recovered.get()
     }
 
+    /// True when any restriction prevents editing: the user's explicit
+    /// read-only mode, a filesystem restriction on the current file, or an
+    /// active log follow.
     pub fn is_read_only(&self) -> bool {
-        self.read_only.get()
+        self.permissions.get().is_read_only() || self.follow.borrow().is_some()
     }
 
-    /// Set the read-only guard for every view of this document.
-    pub fn set_read_only(&self, read_only: bool) {
-        self.read_only.set(read_only);
+    /// The T063 permission state of this document (without the follow
+    /// guard, which is reported by [`Tab::is_following`]).
+    pub fn edit_permissions(&self) -> EditPermissions {
+        self.permissions.get()
+    }
+
+    /// Whether the current file is read-only on disk.
+    pub fn is_filesystem_read_only(&self) -> bool {
+        self.permissions.get().is_filesystem_read_only()
+    }
+
+    /// Push the effective guard to every view of this document. Special
+    /// selections are non-mutating (they stay usable for Copy); the actual
+    /// edit paths in the selection controller check the read-only state.
+    fn apply_edit_permissions(&self) {
+        let read_only = self.is_read_only();
         let editable = !read_only;
         self.engine.view().set_editable(editable);
-        if read_only {
-            if let Some(controller) = self.selection_controller() {
-                controller.clear_special();
-            }
-        }
         if let Some(split) = self.split.borrow().as_ref() {
             for pane in split.workspace.panes() {
                 pane.view().set_editable(editable);
             }
         }
+    }
+
+    /// Set the user's explicit read-only mode for every view.
+    ///
+    /// A filesystem restriction and an active log follow stay in force
+    /// whatever the explicit mode is: the follow timer rewrites the buffer
+    /// irreversibly, and a read-only file must not become editable.
+    pub fn set_read_only(&self, read_only: bool) {
+        let mut permissions = self.permissions.get();
+        permissions.set_explicit_read_only(read_only);
+        self.permissions.set(permissions);
+        self.apply_edit_permissions();
+    }
+
+    fn set_filesystem_read_only(&self, read_only: bool) {
+        let mut permissions = self.permissions.get();
+        if permissions.is_filesystem_read_only() != read_only {
+            permissions.set_filesystem_read_only(read_only);
+            self.permissions.set(permissions);
+        }
+        self.apply_edit_permissions();
+    }
+
+    /// Re-read the current file's permissions. Called after loads, reloads,
+    /// renames and saves, and on watcher polls, so a file that became
+    /// read-only (or writable) on disk is reflected in the editor. Returns
+    /// whether the effective read-only state changed.
+    pub fn refresh_filesystem_read_only(&self) -> bool {
+        let before = self.is_read_only();
+        let read_only = self.path().is_some_and(|path| is_read_only(&path));
+        self.set_filesystem_read_only(read_only);
+        before != self.is_read_only()
+    }
+
+    /// User-facing read-only toggle (File > Read-Only Mode). Refused while
+    /// following a log so the live view's guard cannot be switched off, and
+    /// refused when only the filesystem keeps the document read-only (the
+    /// mode toggle never lifts a filesystem restriction); returns the new
+    /// effective read-only state on success.
+    pub fn toggle_read_only(&self) -> Result<bool, String> {
+        if self.follow.borrow().is_some() {
+            return Err(format!(
+                "{} is being followed as a log and stays read-only; stop following first",
+                self.title()
+            ));
+        }
+        let mut permissions = self.permissions.get();
+        if !permissions.is_explicit_read_only() {
+            // Re-check the disk first so a stale flag never decides.
+            self.refresh_filesystem_read_only();
+            permissions = self.permissions.get();
+        }
+        if !permissions.is_explicit_read_only() && permissions.is_filesystem_read_only() {
+            return Err(format!(
+                "{} stays read-only: {}. Use Save As to write an editable copy",
+                self.title(),
+                crate::readonly::ReadOnlyReason::Filesystem.message()
+            ));
+        }
+        self.set_read_only(!permissions.is_explicit_read_only());
+        Ok(self.is_read_only())
     }
 
     pub fn document_encoding(&self) -> DocumentEncoding {
@@ -296,12 +446,40 @@ impl Tab {
         *self.encoding.borrow_mut() = encoding;
     }
 
+    /// Set the document encoding together with whether its codec was chosen
+    /// explicitly (as opposed to auto-detected from BOM/UTF-8).
+    pub fn set_document_encoding_with_origin(&self, encoding: DocumentEncoding, explicit: bool) {
+        *self.encoding.borrow_mut() = encoding;
+        self.encoding_explicit.set(explicit);
+    }
+
+    pub fn encoding_explicit(&self) -> bool {
+        self.encoding_explicit.get()
+    }
+
+    pub fn set_encoding_explicit(&self, explicit: bool) {
+        self.encoding_explicit.set(explicit);
+    }
+
+    /// Codec to decode a changed disk file with while watching. Explicit
+    /// codecs and non-auto-detectable encodings keep their codec; an
+    /// auto-detected UTF-8/UTF-16 BOM tab returns `None` so storage re-detects
+    /// the current BOM instead of decoding with the stale codec.
+    pub fn watch_encoding(&self) -> Option<Encoding> {
+        let encoding = self.document_encoding().decoded_as();
+        if self.encoding_explicit.get() || !is_auto_detected_encoding(encoding) {
+            Some(encoding)
+        } else {
+            None
+        }
+    }
+
     pub fn encoding_status(&self) -> EncodingStatus {
         self.encoding.borrow().status(&self.engine.text())
     }
 
     pub fn language_override(&self) -> Option<Option<Language>> {
-        self.language_override.borrow().clone()
+        *self.language_override.borrow()
     }
 
     pub fn language_choice(&self) -> LanguageChoice {
@@ -381,6 +559,62 @@ impl Tab {
         self.watcher.borrow().clone()
     }
 
+    /// Adopt `bytes` — the exact content the buffer text was decoded from or
+    /// acknowledged against — as the raw save baseline and the shared
+    /// watcher's baseline, without trusting a second read of the file. If
+    /// another program wrote between that read and now, the watcher reports
+    /// the change on its next poll and the pre-save check blocks the write.
+    /// Returns whether the disk still holds exactly `bytes`.
+    pub fn adopt_loaded_bytes(&self, path: &Path, bytes: &[u8]) -> bool {
+        let existing = self
+            .watcher
+            .borrow()
+            .as_ref()
+            .filter(|watcher| watcher.path().as_path() == path)
+            .cloned();
+        let watcher = match existing {
+            Some(watcher) => watcher,
+            None => {
+                let watcher = FileWatcher::new(path);
+                *self.watcher.borrow_mut() = Some(watcher.clone());
+                watcher
+            }
+        };
+        let matches = watcher.rebase_to_bytes(bytes);
+        *self.raw_baseline.borrow_mut() = Some(bytes.to_vec());
+        // Only record a recovery base for the version the buffer came from.
+        *self.base.borrow_mut() = if matches {
+            BaseFingerprint::of(path).ok()
+        } else {
+            None
+        };
+        matches
+    }
+
+    /// Canonical bytes of `text` in the codec encoding that was actually used
+    /// to decode (or save) the document. Single-byte encodings and BOM-less
+    /// UTF-16 cannot be represented by the legacy storage format.
+    fn bytes_for_codec_text(text: &str, encoding: Encoding) -> Vec<u8> {
+        encoding
+            .encode_checked(text)
+            .or_else(|_| encoding.encode(text))
+            .unwrap_or_default()
+    }
+
+    /// Resolve the codec encoding for a disk version described by a legacy
+    /// format. Custom encodings fall back to UTF-8 in `FileFormat`, so keep
+    /// the tab's explicit codec when the legacy value is that fallback.
+    fn codec_for_legacy_format(&self, format: FileFormat) -> Encoding {
+        let legacy = codec_encoding_from_legacy(format.encoding);
+        if format.encoding == LegacyEncoding::Utf8 {
+            let current = self.document_encoding().decoded_as();
+            if !matches!(current, Encoding::Utf8 | Encoding::Utf8Bom) {
+                return current;
+            }
+        }
+        legacy
+    }
+
     pub fn has_watcher(&self) -> bool {
         self.watcher.borrow().is_some()
     }
@@ -398,21 +632,15 @@ impl Tab {
                 }
                 *self.raw_baseline.borrow_mut() = read_exact(path).ok();
                 *self.base.borrow_mut() = BaseFingerprint::of(path).ok();
-                let read_only = is_read_only(path);
-                if read_only != self.read_only.get() {
-                    // Preserve follow's own read-only guard when active.
-                    if self.follow.borrow().is_none() {
-                        self.set_read_only(read_only);
-                    }
-                }
+                // Only the filesystem restriction follows the path; the
+                // user's explicit mode and an active follow guard stay.
+                self.set_filesystem_read_only(is_read_only(path));
             }
             None => {
                 *self.watcher.borrow_mut() = None;
                 *self.raw_baseline.borrow_mut() = None;
                 *self.base.borrow_mut() = None;
-                if self.follow.borrow().is_none() && self.read_only.get() {
-                    self.set_read_only(false);
-                }
+                self.set_filesystem_read_only(false);
             }
         }
     }
@@ -430,8 +658,10 @@ impl Tab {
         let encoding = codec_encoding_from_legacy(state.format().encoding);
         *self.file.borrow_mut() = state;
         self.engine.load(text);
-        self.engine.view().set_editable(!self.read_only.get());
+        self.recovered.set(false);
+        self.engine.view().set_editable(!self.is_read_only());
         *self.encoding.borrow_mut() = DocumentEncoding::new(encoding);
+        self.encoding_explicit.set(false);
         self.set_draft_id(None);
         *self.language_override.borrow_mut() = None;
         self.sync_document_metadata_from_path(path.as_deref());
@@ -447,10 +677,12 @@ impl Tab {
         let is_dirty = file_state.is_dirty(text);
         *self.file.borrow_mut() = file_state;
         self.engine.load(text);
+        self.recovered.set(false);
         if is_dirty {
             self.engine.buffer().set_modified(true);
         }
         *self.encoding.borrow_mut() = DocumentEncoding::new(encoding);
+        self.encoding_explicit.set(false);
         self.sync_document_metadata_from_path(path.as_deref());
         self.refresh();
     }
@@ -468,20 +700,16 @@ impl Tab {
 
     pub fn apply_view_state(&self, view: &ViewState, secondary: bool) {
         let text = self.engine.text();
-        let cursor = view.cursor.min(text.len());
-        let anchor = view.anchor.map(|a| a.min(text.len()));
+        // Saved offsets may point past the end or inside a multibyte scalar
+        // when the file changed while RustPad was closed: clamp both down to
+        // a character boundary instead of falling back to offset 0.
+        let (cursor, anchor) = clamped_selection(&text, view.cursor, view.anchor);
+        let anchor = anchor.unwrap_or(cursor);
         if secondary {
             if let Some(split) = self.split.borrow().as_ref() {
                 if let Some(pane) = split.workspace.secondary() {
-                    let (start, end) = match anchor {
-                        Some(anchor) if anchor != cursor => {
-                            (anchor.min(cursor), anchor.max(cursor))
-                        }
-                        _ => (cursor, cursor),
-                    };
-                    let _ = pane.select(start..end);
-                    if cursor < start || cursor > end {
-                        let _ = pane.select(cursor..cursor);
+                    if pane.set_caret_and_anchor(cursor, anchor).is_err() {
+                        let _ = pane.set_caret_and_anchor(cursor, cursor);
                     }
                     if view.scroll_line > 0 {
                         let buffer = pane.buffer();
@@ -506,11 +734,9 @@ impl Tab {
         }
         if let Some(split) = self.split.borrow().as_ref() {
             if let Some(pane) = split.workspace.primary() {
-                let (start, end) = match anchor {
-                    Some(anchor) if anchor != cursor => (anchor.min(cursor), anchor.max(cursor)),
-                    _ => (cursor, cursor),
-                };
-                let _ = pane.select(start..end);
+                if pane.set_caret_and_anchor(cursor, anchor).is_err() {
+                    let _ = pane.set_caret_and_anchor(cursor, cursor);
+                }
                 if view.scroll_line > 0 {
                     let buffer = pane.buffer();
                     if let Some(iter) =
@@ -531,17 +757,19 @@ impl Tab {
             }
         }
         self.set_cursor_byte(cursor);
-        if let Some(anchor) = anchor {
-            if anchor != cursor {
-                let buffer = self.engine.buffer();
-                let text = self.engine.text();
-                let cursor_chars = byte_to_char(&text, cursor).unwrap_or(0);
-                let anchor_chars = byte_to_char(&text, anchor).unwrap_or(cursor_chars);
+        if anchor != cursor {
+            let buffer = self.engine.buffer();
+            // Both offsets are character boundaries of `text` here.
+            if let (Some(cursor_chars), Some(anchor_chars)) =
+                (byte_to_char(&text, cursor), byte_to_char(&text, anchor))
+            {
                 let iter_cursor = buffer
                     .iter_at_offset(i32::try_from(cursor_chars).unwrap_or(buffer.char_count()));
                 let iter_anchor = buffer
                     .iter_at_offset(i32::try_from(anchor_chars).unwrap_or(buffer.char_count()));
-                buffer.select_range(&iter_anchor, &iter_cursor);
+                // GTK: the first iter is the insert mark (the caret), the
+                // second the selection bound, so the direction is kept.
+                buffer.select_range(&iter_cursor, &iter_anchor);
             }
         }
         if view.scroll_line > 0 {
@@ -650,6 +878,65 @@ impl Tab {
         self.split.borrow().is_some()
     }
 
+    /// This tab's divider position in permille (50..=950), or `None` when the
+    /// tab is not split. Measured from the live paned when it is allocated;
+    /// otherwise the last measured or restored value of this tab.
+    pub fn split_ratio_permille(&self) -> Option<u16> {
+        let split = self.split.borrow();
+        let split = split.as_ref()?;
+        if !split.pending.get() {
+            if let Some(measured) = measured_ratio(split.workspace.paned()) {
+                split.ratio.set(measured);
+            }
+        }
+        Some(split.ratio.get())
+    }
+
+    /// Set this tab's divider position in permille. Applied immediately when
+    /// the paned is allocated, otherwise on its first allocated frame (for
+    /// example when a restored background tab is first shown).
+    pub fn set_split_ratio_permille(&self, ratio_permille: u16) -> bool {
+        let split = self.split.borrow();
+        let Some(split) = split.as_ref() else {
+            return false;
+        };
+        let ratio_permille = clamp_ratio(ratio_permille);
+        split.ratio.set(ratio_permille);
+        split.pending.set(true);
+        let apply = {
+            let pending = split.pending.clone();
+            move |paned: &gtk::Paned| -> bool {
+                if !pending.get() {
+                    // A newer request or an explicit change superseded this one.
+                    return true;
+                }
+                let extent = paned_extent(paned);
+                if extent <= 0 {
+                    return false;
+                }
+                paned.set_position(((i64::from(extent) * i64::from(ratio_permille)) / 1000) as i32);
+                pending.set(false);
+                true
+            }
+        };
+        let paned = split.workspace.paned().clone();
+        if !apply(&paned) {
+            let ratio = split.ratio.clone();
+            paned.add_tick_callback(move |paned, _clock| {
+                if ratio.get() != ratio_permille {
+                    // Superseded by a later request with its own callback.
+                    return glib::ControlFlow::Break;
+                }
+                if apply(paned) {
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        }
+        true
+    }
+
     /// Split this document into two independent views sharing its buffer,
     /// watcher, encoding state, journal draft and undo history.
     pub fn split(&self, orientation: EditorSplit) -> Result<(), String> {
@@ -667,14 +954,41 @@ impl Tab {
         }
         self.page.remove(&self.primary_scrolled);
         self.page.append(workspace.widget());
-        let editable = !self.read_only.get();
+        let editable = !self.is_read_only();
         for pane in workspace.panes() {
             pane.view().set_editable(editable);
+        }
+        let secondary_view = workspace.secondary().map(|pane| pane.view().clone());
+        let ratio = Rc::new(Cell::new(DEFAULT_SPLIT_RATIO_PERMILLE));
+        let pending = Rc::new(Cell::new(false));
+        {
+            // Track the user's divider moves while the paned is allocated so
+            // the tab keeps its own ratio once it is no longer on screen.
+            let ratio = ratio.clone();
+            let pending = pending.clone();
+            workspace.paned().connect_position_notify(move |paned| {
+                if pending.get() {
+                    return;
+                }
+                if let Some(measured) = measured_ratio(paned) {
+                    ratio.set(measured);
+                }
+            });
         }
         *self.split.borrow_mut() = Some(SplitView {
             workspace,
             orientation,
+            ratio,
+            pending,
         });
+        // The split widget is attached to the page now, so the new pane can
+        // actually receive keyboard focus (and retry after mapping).
+        if let Some(view) = secondary_view {
+            let _ = view.grab_focus();
+            glib::idle_add_local_once(move || {
+                let _ = view.grab_focus();
+            });
+        }
         Ok(())
     }
 
@@ -686,6 +1000,11 @@ impl Tab {
         self.page.remove(split.workspace.widget());
         self.page.append(&self.primary_scrolled);
         drop(split);
+        let view = self.engine.view().clone();
+        let _ = view.grab_focus();
+        glib::idle_add_local_once(move || {
+            let _ = view.grab_focus();
+        });
         true
     }
 
@@ -719,21 +1038,57 @@ impl Tab {
         }
     }
 
+    /// Give keyboard focus to the visible editor surface. For a split tab the
+    /// workspace's focused pane is used; the original `SourceEngine::view` is
+    /// detached from the widget tree while split.
+    pub fn focus_editor(&self) {
+        if let Some(workspace) = self.split_workspace() {
+            if let Some(pane) = workspace.focused() {
+                pane.focus();
+                return;
+            }
+        }
+        self.engine.focus();
+    }
+
+    /// Whether any visible editor view of this tab currently has focus.
+    pub fn has_editor_focus(&self) -> bool {
+        if let Some(workspace) = self.split_workspace() {
+            workspace.panes().iter().any(|pane| pane.is_focused())
+        } else {
+            self.engine.view().is_focus()
+        }
+    }
+
     pub fn start_follow(&self) -> Result<(), String> {
         let Some(path) = self.path() else {
             return Err("Save the document before following a log".to_owned());
         };
-        if let Some(existing) = self.follow.borrow_mut().take() {
+        // Following replaces the buffer with the log tail in an irreversible
+        // action and resets the modified flag, which would drop unsaved edits,
+        // their undo history and their journal draft. Refuse instead.
+        if self.follow.borrow().is_none() && self.is_dirty() {
+            return Err(format!(
+                "{} has unsaved changes; save or discard them before following it as a log",
+                self.title()
+            ));
+        }
+        // The follow guard is separate from the user's explicit mode and the
+        // filesystem restriction, so restarting or stopping a follow never
+        // changes either of them.
+        let existing = self.follow.borrow_mut().take();
+        if let Some(existing) = existing {
             existing.mode.stop();
         }
-        let mode = FollowMode::start(&path, self.engine.view(), &self.primary_scrolled)
-            .map_err(|error| error.to_string())?;
-        let prior = self.read_only.get();
-        *self.follow.borrow_mut() = Some(FollowState {
-            mode,
-            prior_read_only: prior,
-        });
-        self.set_read_only(true);
+        let mode = match FollowMode::start(&path, self.engine.view(), &self.primary_scrolled) {
+            Ok(mode) => mode,
+            Err(error) => {
+                self.apply_edit_permissions();
+                return Err(error.to_string());
+            }
+        };
+        *self.follow.borrow_mut() = Some(FollowState { mode });
+        self.apply_edit_permissions();
         Ok(())
     }
 
@@ -742,8 +1097,45 @@ impl Tab {
             return false;
         };
         let stopped = state.mode.stop();
-        self.set_read_only(state.prior_read_only);
+        // The displayed log snapshot is kept after stopping, not silently
+        // discarded or reloaded by the file watcher. An unmodified full-file
+        // view stays bound to its file. A view that differs from the full
+        // text last loaded or saved (a bounded tail, or content from a
+        // rotated or appended log) is not that file: an ordinary Save would
+        // replace the whole log with the retained tail while the unchanged
+        // disk baseline still matched. Detach it first, then mark it dirty,
+        // so it becomes an untitled draft that can only be written with a
+        // deliberate Save As and is never recovered against the old path.
+        let differs = self.file.borrow().is_dirty(&self.engine.text());
+        if differs {
+            self.detach_stopped_snapshot();
+            self.engine.buffer().set_modified(true);
+        } else {
+            // The untouched full file stays bound to its path, so its
+            // filesystem restriction may have changed while following.
+            self.refresh_filesystem_read_only();
+        }
+        self.apply_edit_permissions();
+        self.refresh();
         stopped
+    }
+
+    /// Turn a stopped log snapshot into an untitled buffer: forget the
+    /// original path, saved text, watcher, raw byte baseline and journal base
+    /// fingerprint. The file format, document encoding, language and undo
+    /// history are kept. The snapshot is a new, editable document that must
+    /// be written with Save As, so neither the old file's filesystem
+    /// restriction nor an explicit read-only mode of the followed file
+    /// carries over to it.
+    fn detach_stopped_snapshot(&self) {
+        let format = self.file.borrow().format();
+        self.file.borrow_mut().adopt_saved(None, "", format);
+        *self.watcher.borrow_mut() = None;
+        *self.raw_baseline.borrow_mut() = None;
+        *self.base.borrow_mut() = None;
+        let mut permissions = self.permissions.get();
+        permissions.clear();
+        self.permissions.set(permissions);
     }
 
     pub fn follow_mode(&self) -> Option<FollowMode> {
@@ -810,6 +1202,14 @@ impl Tab {
         })
     }
 
+    /// Encode a decoded disk version with the codec this tab uses for that
+    /// disk format (keeping an explicit custom codec when the legacy format
+    /// falls back to UTF-8).
+    pub(crate) fn disk_version_bytes(&self, text: &str, format: FileFormat) -> Vec<u8> {
+        let encoding = self.codec_for_legacy_format(format);
+        Self::bytes_for_codec_text(text, encoding)
+    }
+
     /// Commit metadata after an external save already succeeded. Updates the
     /// file state, encoding, watcher baseline and dirty flag without writing.
     pub fn commit_saved(
@@ -844,6 +1244,10 @@ impl Tab {
         }
         *self.raw_baseline.borrow_mut() = Some(bytes.to_vec());
         *self.base.borrow_mut() = BaseFingerprint::of(path).ok();
+        // Recovery content is settled once it was written to a file.
+        self.recovered.set(false);
+        // Save As may target another file, and permissions may have changed.
+        self.refresh_filesystem_read_only();
         self.refresh();
     }
 
@@ -863,17 +1267,15 @@ impl Tab {
             .borrow_mut()
             .adopt_saved(path.as_deref(), text, legacy);
         *self.encoding.borrow_mut() = DocumentEncoding::new(encoding);
+        self.encoding_explicit.set(true);
         self.engine.buffer().set_modified(false);
+        self.recovered.set(false);
         if let Some(path) = path.as_deref() {
-            if let Some(watcher) = self.watcher.borrow().as_ref() {
-                watcher.set_path(path);
-                watcher.refresh();
-            } else {
-                *self.watcher.borrow_mut() = Some(FileWatcher::new(path));
-            }
-            *self.raw_baseline.borrow_mut() = Some(bytes.to_vec());
-            *self.base.borrow_mut() = BaseFingerprint::of(path).ok();
+            // Rebase on the exact bytes the buffer was decoded from, not a
+            // fresh read that could absorb a concurrent external write.
+            self.adopt_loaded_bytes(path, bytes);
         }
+        self.refresh_filesystem_read_only();
         self.refresh();
     }
 
@@ -881,26 +1283,121 @@ impl Tab {
     /// conflict manager (automatic clean reload, followed rename, or explicit
     /// Reload from Disk). No file is written.
     pub fn adopt_disk_version(&self, path: &Path, text: &str, format: FileFormat) {
-        let legacy = codec_encoding_from_legacy(format.encoding);
+        let encoding = self.codec_for_legacy_format(format);
+        let current_encoding = self.document_encoding().decoded_as();
+        let explicit = self.encoding_explicit.get()
+            && (encoding == current_encoding || !is_auto_detected_encoding(encoding));
+        self.adopt_disk_version_with_origin(path, text, format, encoding, explicit);
+    }
+
+    /// Adopt a disk version decoded with `encoding` (which may be an explicit
+    /// single-byte or BOM-less UTF-16 codec). The tab keeps that encoding for
+    /// the next reload and save.
+    pub fn adopt_disk_version_with_encoding(
+        &self,
+        path: &Path,
+        text: &str,
+        format: FileFormat,
+        encoding: Encoding,
+    ) {
+        let explicit = self.encoding_explicit.get() || !is_auto_detected_encoding(encoding);
+        self.adopt_disk_version_with_origin(path, text, format, encoding, explicit);
+    }
+
+    fn adopt_disk_version_with_origin(
+        &self,
+        path: &Path,
+        text: &str,
+        format: FileFormat,
+        encoding: Encoding,
+        explicit: bool,
+    ) {
         self.file.borrow_mut().adopt_saved(Some(path), text, format);
-        *self.encoding.borrow_mut() = DocumentEncoding::new(legacy);
+        self.set_document_encoding_with_origin(DocumentEncoding::new(encoding), explicit);
         self.engine.buffer().set_modified(false);
-        let same_path = self
-            .watcher
-            .borrow()
-            .as_ref()
-            .is_some_and(|watcher| watcher.path().as_path() == path);
-        if !same_path {
-            *self.watcher.borrow_mut() = Some(FileWatcher::new(path));
-        } else if let Some(watcher) = self.watcher.borrow().as_ref() {
-            watcher.set_path(path);
-            watcher.refresh();
-        }
-        *self.raw_baseline.borrow_mut() = read_exact(path).ok();
-        *self.base.borrow_mut() = BaseFingerprint::of(path).ok();
+        // The baseline must describe the version that was loaded into the
+        // buffer, not whatever a later read finds on disk.
+        let bytes = Self::bytes_for_codec_text(text, encoding);
+        self.adopt_loaded_bytes(path, &bytes);
+        self.recovered.set(false);
+        // A reload or followed rename re-checks the file's permissions.
+        self.refresh_filesystem_read_only();
         self.refresh();
     }
 
+    /// Follow an acknowledged disk rename without replacing the editor buffer
+    /// or marking its unsaved text as saved.
+    pub(crate) fn rebind_renamed_draft(&self, path: &Path, acknowledged: Vec<u8>) {
+        self.rebind_renamed_draft_with(path, Some(acknowledged));
+    }
+
+    /// Follow an acknowledged rename whose new path has no readable bytes:
+    /// clear the raw baseline so the next deliberate save treats the target
+    /// as a fresh file instead of retaining the old path's stale baseline.
+    pub(crate) fn rebind_renamed_draft_missing(&self, path: &Path) {
+        self.rebind_renamed_draft_with(path, None);
+    }
+
+    fn rebind_renamed_draft_with(&self, path: &Path, acknowledged: Option<Vec<u8>>) {
+        // The explicit read-only mode is kept; the filesystem restriction is
+        // re-read for the new path by `sync_document_metadata_from_path`.
+        let previous_base = self.base_fingerprint();
+        {
+            let mut file = self.file.borrow_mut();
+            let saved = file.saved_text().to_owned();
+            let format = file.format();
+            file.adopt_saved(Some(path), &saved, format);
+        }
+        self.sync_document_metadata_from_path(Some(path));
+        match acknowledged {
+            Some(acknowledged) => {
+                if self.raw_baseline.borrow().as_deref() != Some(acknowledged.as_slice()) {
+                    *self.base.borrow_mut() = previous_base;
+                }
+                self.set_raw_baseline(Some(acknowledged));
+            }
+            None => {
+                *self.raw_baseline.borrow_mut() = None;
+                *self.base.borrow_mut() = None;
+            }
+        }
+        if let Some(watcher) = self.watcher.borrow().as_ref() {
+            if watcher.path().as_path() == path {
+                let baseline = self.raw_baseline.borrow();
+                match baseline.as_deref() {
+                    Some(bytes) => {
+                        watcher.rebase_to_bytes(bytes);
+                    }
+                    None => watcher.refresh(),
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    /// Acknowledge that `path` is missing on disk after an explicit Keep Local
+    /// on a deleted file. Existing files are never re-read here.
+    pub fn acknowledge_missing_disk(&self, path: &Path) -> bool {
+        match read_exact(path) {
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.path().as_deref() == Some(path) {
+                    *self.raw_baseline.borrow_mut() = None;
+                    *self.base.borrow_mut() = None;
+                    if let Some(watcher) = self.watcher.borrow().as_ref() {
+                        if watcher.path().as_path() == path {
+                            watcher.refresh();
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Re-read the current file as the new baseline. Prefer
+    /// [`Tab::acknowledge_disk_version`] or [`Tab::adopt_loaded_bytes`] when
+    /// the acknowledged content is known, so a write after it is not absorbed.
     pub fn refresh_watcher(&self) {
         if let Some(watcher) = self.watcher.borrow().as_ref() {
             watcher.refresh();
@@ -908,6 +1405,58 @@ impl Tab {
         if let Some(path) = self.path() {
             *self.raw_baseline.borrow_mut() = read_exact(&path).ok();
             *self.base.borrow_mut() = BaseFingerprint::of(&path).ok();
+        }
+    }
+
+    /// Make the acknowledged disk version (`text` in `format`, as captured by
+    /// the conflict manager) the baseline for the next save and watch poll.
+    pub fn acknowledge_disk_version(&self, path: &Path, text: &str, format: FileFormat) {
+        let current = self.document_encoding();
+        let encoding = self.codec_for_legacy_format(format);
+        if encoding != current.decoded_as() {
+            let next = if current.format_dirty() {
+                DocumentEncoding::converting(encoding, current.save_encoding())
+            } else {
+                DocumentEncoding::new(encoding)
+            };
+            let explicit = self.encoding_explicit.get()
+                && (encoding == current.decoded_as() || !is_auto_detected_encoding(encoding));
+            self.set_document_encoding_with_origin(next, explicit);
+        }
+        let bytes = Self::bytes_for_codec_text(text, encoding);
+        self.adopt_loaded_bytes(path, &bytes);
+    }
+
+    /// Make a disk version decoded with an explicit codec encoding the exact
+    /// save/watch baseline without re-reading the file.
+    pub fn acknowledge_disk_version_with_encoding(
+        &self,
+        path: &Path,
+        text: &str,
+        _format: FileFormat,
+        encoding: Encoding,
+    ) {
+        let bytes = Self::bytes_for_codec_text(text, encoding);
+        self.adopt_loaded_bytes(path, &bytes);
+    }
+
+    /// Acknowledge the exact bytes currently on disk after Keep Local when no
+    /// decoded disk version was available (for example an encoding error), or
+    /// clear the baseline when the file is gone. Existing readable files are
+    /// rebased to their exact bytes so a later deliberate save is not blocked.
+    pub fn acknowledge_current_disk(&self, path: &Path) -> bool {
+        if self.path().as_deref() != Some(path) {
+            return false;
+        }
+        match read_exact(path) {
+            Ok(bytes) => {
+                self.adopt_loaded_bytes(path, &bytes);
+                true
+            }
+            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.acknowledge_missing_disk(path)
+            }
+            Err(_) => false,
         }
     }
 
@@ -1122,7 +1671,9 @@ impl TabHost {
             file: RefCell::new(FileState::untitled()),
             key: Cell::new(key),
             encoding: RefCell::new(DocumentEncoding::new(Encoding::Utf8)),
-            read_only: Cell::new(false),
+            encoding_explicit: Cell::new(false),
+            permissions: Cell::new(EditPermissions::editable()),
+            recovered: Cell::new(false),
             language_override: RefCell::new(None),
             watcher: RefCell::default(),
             raw_baseline: RefCell::default(),

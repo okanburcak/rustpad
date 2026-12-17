@@ -196,6 +196,20 @@ impl ConflictDialog {
         self.compare_area.is_visible()
     }
 
+    pub fn local_text(&self) -> String {
+        let buffer = self.local_view.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string()
+    }
+
+    pub fn external_text(&self) -> String {
+        let buffer = self.external_view.buffer();
+        buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string()
+    }
+
     /// Display a pending conflict without choosing anything yet.
     pub fn offer(&self, conflict: Conflict) {
         let name = conflict

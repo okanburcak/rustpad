@@ -7,13 +7,13 @@
 //! actions. Text-editing keys stay with the native GtkTextView bindings.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use rustpad_storage::files::{FileState, LocalFiles};
+use rustpad_storage::files::LocalFiles;
 
 use super::registry::{CommandRegistry, CommandSpec, Handler, MenuSlot};
 use super::tab_host::{Tab, TabHost};
@@ -54,14 +54,17 @@ pub struct Shell {
     direct_disk: bool,
     pub(crate) conflicts: RefCell<ConflictManager>,
     recents: RefCell<Option<Rc<crate::recents::RecentsWiring>>>,
+    workspace: RefCell<Option<Rc<crate::workspace::WorkspaceWiring>>>,
+    workspace_root: RefCell<Option<std::path::PathBuf>>,
     session: RefCell<Option<Rc<crate::session::SessionRuntime>>>,
     session_messages: RefCell<Vec<String>>,
     file_modes: RefCell<Option<Rc<crate::wiring::session::FileModesWiring>>>,
     session_controller: RefCell<Option<Rc<crate::wiring::session::SessionController>>>,
-    /// Documents whose previous save failed because the target was unreadable
-    /// or missing; once the underlying problem is fixed the next retry may
-    /// recreate the file instead of blocking on the stale baseline.
-    retry_after_failed_save: RefCell<std::collections::HashSet<DocumentId>>,
+    /// Documents and the exact path of a previous failed save of their own
+    /// file; once the underlying problem is fixed the next retry of that same
+    /// path may recreate the file instead of blocking on the stale baseline.
+    /// A failed Save As to another target must not arm this bypass.
+    retry_after_failed_save: RefCell<HashMap<DocumentId, PathBuf>>,
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +191,8 @@ impl Shell {
             direct_disk,
             conflicts: RefCell::new(ConflictManager::new()),
             recents: RefCell::default(),
+            workspace: RefCell::default(),
+            workspace_root: RefCell::default(),
             session: RefCell::default(),
             session_messages: RefCell::default(),
             file_modes: RefCell::default(),
@@ -301,10 +306,6 @@ impl Shell {
         self.store.clone()
     }
 
-    pub(crate) fn file_store(&self) -> &dyn FileStore {
-        self.store.as_ref()
-    }
-
     pub(crate) fn uses_direct_disk(&self) -> bool {
         self.direct_disk
     }
@@ -315,6 +316,27 @@ impl Shell {
 
     pub fn attach_recents(&self, recents: Rc<crate::recents::RecentsWiring>) {
         *self.recents.borrow_mut() = Some(recents);
+    }
+
+    pub fn workspace(&self) -> Option<Rc<crate::workspace::WorkspaceWiring>> {
+        self.workspace.borrow().clone()
+    }
+
+    pub(crate) fn attach_workspace(&self, workspace: Rc<crate::workspace::WorkspaceWiring>) {
+        *self.workspace.borrow_mut() = Some(workspace);
+    }
+
+    pub fn workspace_root(&self) -> Option<std::path::PathBuf> {
+        self.workspace_root.borrow().clone()
+    }
+
+    /// Record the folder workspace root on the window and live session so the
+    /// next workspace snapshot carries it.
+    pub fn set_workspace_root(&self, root: Option<std::path::PathBuf>) {
+        *self.workspace_root.borrow_mut() = root.clone();
+        if let Some(runtime) = self.session() {
+            runtime.set_workspace_root(root);
+        }
     }
 
     pub fn session(&self) -> Option<Rc<crate::session::SessionRuntime>> {
@@ -420,15 +442,16 @@ impl Shell {
         self.tabs.current()
     }
 
-    /// Focus the current editor now and again once pending GTK work (tab
-    /// switches, mapping) has run, so focus reliably ends in the text area.
+    /// Focus the current visible editor now and again once pending GTK work
+    /// (tab switches, split mapping) has run, so focus reliably ends in the
+    /// focused text pane even when the original engine view is detached.
     pub fn focus_editor(&self) {
         let Some(tab) = self.current() else {
             return;
         };
-        tab.engine().focus();
-        let engine = tab.engine().clone();
-        glib::idle_add_local_once(move || engine.focus());
+        tab.focus_editor();
+        let tab = tab.clone();
+        glib::idle_add_local_once(move || tab.focus_editor());
     }
 
     pub fn new_tab(&self) -> Rc<Tab> {
@@ -442,25 +465,51 @@ impl Shell {
     /// already-open paths; explicit Open may open the same path in another
     /// tab (the folder-replace preview handles multiple tabs per path).
     pub fn open_path(&self, path: &Path) -> Result<Rc<Tab>, String> {
-        match FileState::open(self.store.as_ref(), path) {
-            Ok((state, text)) => {
+        self.open_path_with_encoding(path, None)
+    }
+
+    /// Open `path`, optionally decoding it with an explicitly chosen codec
+    /// (for example Windows-1254). `None` keeps BOM/UTF-8 detection.
+    pub fn open_path_with_encoding(
+        &self,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<Rc<Tab>, String> {
+        match crate::encoding::open_document(self.store.as_ref(), path, encoding) {
+            Ok(opened) => {
+                let opened_encoding = opened.encoding;
                 let tab = match self.current().filter(|t| t.is_pristine()) {
                     Some(tab) => tab,
                     None => self.tabs.add_untitled(),
                 };
-                tab.load_file(state, &text);
-                let language = self.detect_language(path, &text);
+                tab.load_file(opened.state, &opened.text);
+                tab.set_document_encoding_with_origin(
+                    crate::encoding::DocumentEncoding::new(opened_encoding),
+                    encoding.is_some(),
+                );
+                // Every baseline comes from the one read the buffer was
+                // decoded from, never from a second read of the file.
+                if let Some(bytes) = opened.bytes.as_deref() {
+                    tab.adopt_loaded_bytes(path, bytes);
+                }
+                let language = self.detect_language(path, &opened.text);
                 tab.apply_language_choice(&rustpad_session::state::LanguageChoice::Auto, language);
                 let document = tab.id();
-                let _ =
-                    self.conflicts
-                        .borrow_mut()
-                        .track_opened(document, self.store.as_ref(), path);
+                let _ = self.conflicts.borrow_mut().track_loaded_with_encoding(
+                    document,
+                    self.store.as_ref(),
+                    path,
+                    opened.bytes.as_deref(),
+                    Some(opened_encoding),
+                );
                 crate::wiring::core::update_language_state(self, tab.engine().language());
                 if let Some(recents) = self.recents.borrow().as_ref() {
                     if path.exists() || self.direct_disk {
-                        recents.note_opened(path);
+                        recents.note_opened_with_encoding(path, Some(opened_encoding));
                     }
+                }
+                if let Some(workspace) = self.workspace() {
+                    workspace.follow_active_file(path);
                 }
                 self.tabs.changed();
                 let suffix = if tab.is_read_only() {
@@ -490,6 +539,7 @@ impl Shell {
         let Some(tab) = self.current() else {
             return;
         };
+        tab.refresh_filesystem_read_only();
         if tab.is_read_only() {
             self.block_if_read_only("Save");
             return;
@@ -514,6 +564,7 @@ impl Shell {
         path: Option<&Path>,
         expectation: Option<WriteExpectation>,
     ) -> bool {
+        tab.refresh_filesystem_read_only();
         if tab.is_read_only() {
             self.show_status(
                 StatusKind::Error,
@@ -559,7 +610,12 @@ impl Shell {
         let encoding = tab.document_encoding().save_encoding();
         let legacy_format = tab.legacy_format_for_encoding(encoding, &text);
         let store = self.store.clone();
-        let retry_recreate = self.retry_after_failed_save.borrow().contains(&tab.id())
+        let failed_path = self
+            .retry_after_failed_save
+            .borrow()
+            .get(&tab.id())
+            .cloned();
+        let retry_recreate = failed_path.as_deref() == Some(target.as_path())
             && matches!(
                 rustpad_storage::files::read_exact(&target),
                 Err(crate::ports::StorageError::Io(ref error))
@@ -568,91 +624,141 @@ impl Shell {
         if retry_recreate {
             self.retry_after_failed_save.borrow_mut().remove(&tab.id());
         }
-        let expectation = match expectation {
-            Some(expectation) => expectation,
-            _ if retry_recreate => WriteExpectation::Unconditional,
-            None if path.is_none() => {
-                let baseline = self
-                    .conflicts
-                    .borrow()
-                    .baseline(tab.id())
-                    .filter(|baseline| baseline.path == target)
-                    .cloned();
-                match baseline {
-                    Some(baseline) => WriteExpectation::Unchanged(baseline),
-                    None => WriteExpectation::Unconditional,
-                }
-            }
-            None => WriteExpectation::capture(store.as_ref(), &target)
-                .unwrap_or(WriteExpectation::Unconditional),
-        };
-        let revision = tab.engine().version().revision.0;
-        let result: Result<WriteResult, crate::ports::StorageError> = if let Some(format) =
-            legacy_format
+        // Saving to the document's own path rechecks the exact bytes last
+        // opened or saved. This also applies when Save As selects the tab's
+        // existing path: a pending conflict or external change must still
+        // block the write instead of being absorbed by a fresh baseline.
+        let same_as_current = tab.path().as_deref() == Some(target.as_path());
+        let raw_verified = if self.direct_disk
+            && same_as_current
+            && !retry_recreate
+            && expectation.is_none()
         {
-            self.conflicts.borrow_mut().save_with_expectation(
-                tab.id(),
-                store.as_ref(),
-                &target,
-                &text,
-                format,
-                expectation.clone(),
-            )
-        } else if self.direct_disk
-            || target
-                .parent()
-                .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
-        {
-            let precondition = match &expectation {
-                WriteExpectation::Unconditional => Ok(()),
-                WriteExpectation::Absent => match rustpad_storage::files::read_exact(&target) {
-                    Ok(_) => Err("the target file already exists".to_owned()),
-                    Err(crate::ports::StorageError::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        Ok(())
-                    }
-                    Err(error) => Err(error.to_string()),
-                },
-                WriteExpectation::Unchanged(baseline) => {
-                    match crate::conflicts::recheck_disk(store.as_ref(), baseline) {
-                        crate::conflicts::DiskCheck::Unchanged => Ok(()),
-                        crate::conflicts::DiskCheck::Changed(_) => {
-                            Err("the file changed on disk; the write was blocked".to_owned())
-                        }
-                        crate::conflicts::DiskCheck::Removed => {
+            match tab.raw_baseline() {
+                Some(baseline) => {
+                    let check = match rustpad_storage::files::read_exact(&target) {
+                        Ok(current) if current == baseline => Ok(()),
+                        Ok(_) => Err("the file changed on disk; the write was blocked".to_owned()),
+                        Err(crate::ports::StorageError::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
                             Err("the file was removed on disk; the write was blocked".to_owned())
                         }
-                        crate::conflicts::DiskCheck::Unreadable(message) => Err(message),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    if let Err(message) = check {
+                        // Remember the failed target check so a retry after the
+                        // file is recreated does not block on the stale baseline.
+                        self.retry_after_failed_save
+                            .borrow_mut()
+                            .insert(tab.id(), target.clone());
+                        self.show_status(StatusKind::Error, format!("Could not save: {message}"));
+                        self.focus_editor();
+                        return false;
                     }
+                    true
                 }
-            };
-            match precondition {
-                Ok(()) => match rustpad_storage::files::write_exact(&target, &bytes) {
-                    Ok(()) => Ok(WriteResult::Written(DiskVersion {
-                        path: target.clone(),
-                        text: text.clone(),
-                        format: rustpad_storage::FileFormat {
-                            encoding: rustpad_storage::Encoding::Utf8,
-                            line_ending: rustpad_storage::LineEnding::detect(&text),
-                        },
-                    })),
-                    Err(error) => Err(error),
-                },
-                Err(message) => {
-                    self.show_status(StatusKind::Error, format!("Could not save: {message}"));
-                    self.focus_editor();
-                    return false;
-                }
+                None => false,
             }
         } else {
-            self.show_status(
-                StatusKind::Error,
-                "This file store does not support the selected encoding".to_owned(),
-            );
-            self.focus_editor();
-            return false;
+            false
         };
+        let expectation = if raw_verified {
+            WriteExpectation::Unconditional
+        } else {
+            match expectation {
+                Some(expectation) => expectation,
+                _ if retry_recreate => WriteExpectation::Unconditional,
+                None if same_as_current => {
+                    let baseline = self
+                        .conflicts
+                        .borrow()
+                        .baseline(tab.id())
+                        .filter(|baseline| baseline.path == target)
+                        .cloned();
+                    match baseline {
+                        Some(baseline) => WriteExpectation::Unchanged(baseline),
+                        // No acknowledged baseline after Keep Local on a
+                        // deleted file: the next deliberate save may recreate
+                        // the path only while it is still absent. A file
+                        // another program recreated must block the write.
+                        None => WriteExpectation::Absent,
+                    }
+                }
+                None => WriteExpectation::capture(store.as_ref(), &target)
+                    .unwrap_or(WriteExpectation::Unconditional),
+            }
+        };
+        let revision = tab.engine().version().revision.0;
+        let result: Result<WriteResult, crate::ports::StorageError> =
+            if let Some(format) = legacy_format {
+                if same_as_current {
+                    self.conflicts.borrow_mut().save_with_expectation(
+                        tab.id(),
+                        store.as_ref(),
+                        &target,
+                        &text,
+                        format,
+                        expectation.clone(),
+                    )
+                } else {
+                    // A Save As target is not the document's file: a blocked write
+                    // must not become the document's own pending conflict.
+                    self.conflicts.borrow_mut().save_as_with_expectation(
+                        tab.id(),
+                        store.as_ref(),
+                        &target,
+                        &text,
+                        format,
+                        expectation.clone(),
+                    )
+                }
+            } else if self.direct_disk
+                || target
+                    .parent()
+                    .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
+            {
+                let precondition = crate::conflicts::check_expectation(
+                    tab.id(),
+                    &target,
+                    &text,
+                    &expectation,
+                    rustpad_storage::files::read_exact,
+                    |path| store.load(path),
+                    crate::conflicts::AbsentProbe::RawBytes,
+                );
+                match precondition {
+                    Ok(()) => match rustpad_storage::files::write_exact(&target, &bytes) {
+                        Ok(()) => Ok(WriteResult::Written(DiskVersion {
+                            path: target.clone(),
+                            text: text.clone(),
+                            format: rustpad_storage::FileFormat {
+                                encoding: rustpad_storage::Encoding::Utf8,
+                                line_ending: rustpad_storage::LineEnding::detect(&text),
+                            },
+                        })),
+                        Err(error) => Err(error),
+                    },
+                    Err(conflict) => {
+                        // Route custom-codec writes through the same conflict
+                        // manager and common presentation branch as the legacy
+                        // encoding path. Own-file conflicts keep priority over a
+                        // blocked Save As target via `record_blocked_save`.
+                        let conflict = *conflict;
+                        self.conflicts
+                            .borrow_mut()
+                            .record_blocked_save(conflict.clone(), !same_as_current);
+                        Ok(WriteResult::Conflict(conflict))
+                    }
+                }
+            } else {
+                self.show_status(
+                    StatusKind::Error,
+                    "This file store does not support the selected encoding".to_owned(),
+                );
+                self.focus_editor();
+                return false;
+            };
         let ok = match result {
             Ok(WriteResult::Written(disk)) => {
                 self.retry_after_failed_save.borrow_mut().remove(&tab.id());
@@ -666,7 +772,7 @@ impl Shell {
                     runtime.mark_saved(tab, revision);
                 }
                 if let Some(recents) = self.recents.borrow().as_ref() {
-                    recents.note_opened(&target);
+                    recents.note_opened_with_encoding(&target, Some(encoding));
                 }
                 let shown = tab.path().map(|p| p.display().to_string());
                 self.show_status(
@@ -677,19 +783,43 @@ impl Shell {
                 true
             }
             Ok(WriteResult::Conflict(conflict)) => {
-                if matches!(conflict.change, ExternalChange::Unreadable) {
-                    self.retry_after_failed_save.borrow_mut().insert(tab.id());
+                if same_as_current && matches!(conflict.change, ExternalChange::Unreadable) {
+                    self.retry_after_failed_save
+                        .borrow_mut()
+                        .insert(tab.id(), target.clone());
                 }
-                let message = format!(
-                    "{} changed on disk; the write was blocked and both versions are kept",
-                    conflict.path.display()
-                );
+                let message = if same_as_current {
+                    format!(
+                        "{} changed on disk; the write was blocked and both versions are kept",
+                        conflict.path.display()
+                    )
+                } else {
+                    format!(
+                        "{} changed on disk after it was chosen; the write was blocked. Choose Save As again to replace it",
+                        conflict.path.display()
+                    )
+                };
                 self.show_status(StatusKind::Error, message);
-                self.present_conflict(&conflict);
+                // A blocked Save As target is only prompted when it was
+                // retained; a pending conflict about the tab's own file keeps
+                // priority and its prompt must not show another file's data.
+                let retained = same_as_current
+                    || self.conflicts.borrow().is_save_as_conflict(tab.id())
+                    || self.conflicts.borrow().pending(tab.id()).is_none();
+                if retained {
+                    self.present_conflict(&conflict);
+                }
                 false
             }
             Err(error) => {
-                self.retry_after_failed_save.borrow_mut().insert(tab.id());
+                // Only a failure of the document's own path can arm the
+                // recreate-after-removal retry. A failed Save As to a
+                // different target says nothing about the current file.
+                if same_as_current {
+                    self.retry_after_failed_save
+                        .borrow_mut()
+                        .insert(tab.id(), target.clone());
+                }
                 self.show_status(StatusKind::Error, format!("Could not save: {error}"));
                 false
             }
@@ -701,6 +831,11 @@ impl Shell {
 
     fn busy(&self) -> bool {
         self.prompt.borrow().is_some() || self.chooser.borrow().is_some()
+    }
+
+    /// Whether a Save/Discard/Cancel prompt is currently shown.
+    pub fn has_save_prompt(&self) -> bool {
+        self.prompt.borrow().is_some()
     }
 
     pub fn close_current(self: &Rc<Self>) {
@@ -726,6 +861,17 @@ impl Shell {
                 self.tabs.close(id);
             }
             AfterSave::Quit => {
+                let runtime = self.session.borrow().as_ref().cloned();
+                if let Some(runtime) = runtime {
+                    // Reaching quit with dirty tabs means the user chose
+                    // Discard deliberately; drop their recovery content too.
+                    for tab in self.tabs.tabs() {
+                        if tab.is_dirty() {
+                            runtime.discard_draft(&tab);
+                        }
+                    }
+                    let _ = runtime.flush_state(&self.tabs);
+                }
                 self.window.destroy();
                 return;
             }
@@ -852,8 +998,8 @@ impl Shell {
                 shell
                     .window
                     .set_title(Some(&format!("{} - {APP_NAME}", tab.display_title())));
-                let engine = tab.engine().clone();
-                glib::idle_add_local_once(move || engine.focus());
+                let tab = tab.clone();
+                glib::idle_add_local_once(move || tab.focus_editor());
             }
         });
 
@@ -865,13 +1011,44 @@ impl Shell {
             if shell.busy() {
                 return glib::Propagation::Stop;
             }
-            if let Some(runtime) = shell.session.borrow().as_ref().cloned() {
+            let runtime = shell.session.borrow().as_ref().cloned();
+            if let Some(runtime) = runtime {
                 if let Err(error) = runtime.flush(&shell.tabs) {
                     shell.show_status(
                         StatusKind::Error,
                         format!(
                             "Could not record the session: {error}. \
                              Your tabs and unsaved text remain open."
+                        ),
+                    );
+                    if shell.any_dirty() {
+                        shell.confirm(
+                            AfterSave::Quit,
+                            "The session could not be recorded. Save changes to all modified tabs before quitting?"
+                                .into(),
+                        );
+                    }
+                    return glib::Propagation::Stop;
+                }
+                // Only skip the prompt when every dirty text revision is
+                // durable in the journal; otherwise closing would silently
+                // lose text that exists only in memory.
+                let unprotected = runtime.unprotected_tabs(&shell.tabs);
+                if !unprotected.is_empty() {
+                    let names: Vec<String> = unprotected.iter().map(|tab| tab.title()).collect();
+                    shell.show_status(
+                        StatusKind::Error,
+                        format!(
+                            "Unsaved changes in {} could not be protected for recovery",
+                            names.join(", ")
+                        ),
+                    );
+                    shell.confirm(
+                        AfterSave::Quit,
+                        format!(
+                            "Unsaved changes in {} could not be protected for recovery. \
+                             Save changes to all modified tabs before quitting?",
+                            names.join(", ")
                         ),
                     );
                     return glib::Propagation::Stop;
@@ -1184,11 +1361,24 @@ impl Shell {
     }
 
     fn choose_open_path(self: &Rc<Self>) {
+        self.choose_open_path_with_encoding(None);
+    }
+
+    /// Choose a file and open it with auto-detection (`None`) or an explicit
+    /// codec. Used by File > Open and File > Encoding > Open with Encoding.
+    pub(crate) fn choose_open_path_with_encoding(
+        self: &Rc<Self>,
+        encoding: Option<crate::encoding::Encoding>,
+    ) {
         if self.busy() {
             return;
         }
+        let title = match encoding {
+            Some(encoding) => format!("Open with {}", encoding.display_name()),
+            None => "Open".to_owned(),
+        };
         let chooser = gtk::FileChooserNative::new(
-            Some("Open"),
+            Some(&title),
             Some(&self.window),
             gtk::FileChooserAction::Open,
             Some("_Open"),
@@ -1203,7 +1393,7 @@ impl Shell {
             if response == gtk::ResponseType::Accept {
                 match chooser.file().and_then(|file| file.path()) {
                     Some(path) => {
-                        let _ = shell.open_path(&path);
+                        let _ = shell.open_path_with_encoding(&path, encoding);
                     }
                     None => shell.show_status(StatusKind::Error, "Only local files can be opened"),
                 }
@@ -1219,6 +1409,7 @@ impl Shell {
         let Some(tab) = self.current() else {
             return;
         };
+        tab.refresh_filesystem_read_only();
         if tab.is_read_only() {
             self.block_if_read_only("Save As");
             return;
@@ -1239,9 +1430,41 @@ impl Shell {
         );
         chooser.set_modal(true);
         chooser.set_current_name(&tab.title());
+        // Capture the selected target's state while the chooser is still open,
+        // not at response time right before writing. The timer and property
+        // notification record the first observed version of the selected
+        // path; the write then rechecks that earlier expectation, so an
+        // external change or newly appeared file while choosing is blocked.
+        let observed: Rc<RefCell<Option<(std::path::PathBuf, WriteExpectation)>>> =
+            Rc::new(RefCell::new(None));
+        {
+            let weak = Rc::downgrade(self);
+            let observed = observed.clone();
+            let _ = chooser.connect_notify_local(Some("file"), move |chooser, _| {
+                if let Some(shell) = weak.upgrade() {
+                    observe_chooser_path(shell.store().as_ref(), chooser, &observed);
+                }
+            });
+        }
+        let alive = Rc::new(Cell::new(true));
+        {
+            let alive = alive.clone();
+            let chooser = chooser.clone();
+            let store = self.store.clone();
+            let observed = observed.clone();
+            let _ = glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
+                if !alive.get() {
+                    return glib::ControlFlow::Break;
+                }
+                observe_chooser_path(store.as_ref(), &chooser, &observed);
+                glib::ControlFlow::Continue
+            });
+        }
         let weak = Rc::downgrade(self);
         let target = tab.id();
+        let alive_response = alive.clone();
         chooser.connect_response(move |chooser, response| {
+            alive_response.set(false);
             let Some(shell) = weak.upgrade() else {
                 return;
             };
@@ -1253,8 +1476,34 @@ impl Shell {
                     chooser.file().and_then(|file| file.path()),
                 ) {
                     (Some(tab), Some(path)) => {
-                        let expectation =
-                            WriteExpectation::capture(shell.store().as_ref(), &path).ok();
+                        let same_as_current = tab.path().as_deref() == Some(path.as_path());
+                        let expectation = if same_as_current {
+                            // The tab's own baseline and pending conflicts
+                            // decide this write, never a fresh capture.
+                            None
+                        } else {
+                            let observed = observed.borrow();
+                            match observed.as_ref() {
+                                Some((seen, expectation)) if seen.as_path() == path.as_path() => {
+                                    Some(expectation.clone())
+                                }
+                                _ => {
+                                    // The chooser never exposed the path while
+                                    // open (for example the xdg portal chooser
+                                    // only reports it on response). The user
+                                    // just confirmed replacing what is there
+                                    // now, so capture that exact version; the
+                                    // write still rechecks it immediately
+                                    // before replacing. Only a target that
+                                    // cannot be read at all stays `Absent`,
+                                    // which blocks the write.
+                                    Some(
+                                        WriteExpectation::capture(shell.store().as_ref(), &path)
+                                            .unwrap_or(WriteExpectation::Absent),
+                                    )
+                                }
+                            }
+                        };
                         shell.save_tab_with_expectation(&tab, Some(&path), expectation)
                     }
                     _ => {
@@ -1293,6 +1542,33 @@ impl Shell {
             .transient_for(&self.window)
             .build();
         about.present();
+    }
+}
+
+/// Capture the selected Save As target's current on-disk state the first time
+/// the chooser reports it. Keeping the first observed version (rather than
+/// refreshing it) is what lets the write recheck catch a later external change
+/// while the chooser is still open.
+fn observe_chooser_path(
+    store: &dyn FileStore,
+    chooser: &gtk::FileChooserNative,
+    observed: &Rc<RefCell<Option<(std::path::PathBuf, WriteExpectation)>>>,
+) {
+    let Some(path) = chooser.file().and_then(|file| file.path()) else {
+        return;
+    };
+    if observed
+        .borrow()
+        .as_ref()
+        .is_some_and(|(seen, _)| seen.as_path() == path.as_path())
+    {
+        return;
+    }
+    // `capture` records undecodable targets (for example Windows-1254 files)
+    // by their exact bytes, so an existing non-UTF-8 target can be replaced
+    // after the user confirms it in the chooser.
+    if let Ok(expectation) = WriteExpectation::capture(store, &path) {
+        *observed.borrow_mut() = Some((path, expectation));
     }
 }
 

@@ -17,6 +17,7 @@ use crate::shell::{Shell, Tab};
 /// GTK thread during editing.
 pub struct SessionController {
     pending_state: Cell<bool>,
+    pending_journal: RefCell<HashSet<DocumentId>>,
     attached: RefCell<HashSet<DocumentId>>,
 }
 
@@ -34,6 +35,7 @@ pub fn install_session_controller(shell: &Rc<Shell>) -> Rc<SessionController> {
     }
     let controller = Rc::new(SessionController {
         pending_state: Cell::new(false),
+        pending_journal: RefCell::default(),
         attached: RefCell::default(),
     });
     shell.attach_session_controller(controller.clone());
@@ -133,23 +135,49 @@ impl SessionController {
         let weak_tab = Rc::downgrade(tab);
         let weak_self = Rc::downgrade(self);
         tab.engine().buffer().connect_changed(move |_| {
-            let Some(shell) = weak_shell.upgrade() else {
+            let (Some(shell), Some(tab), Some(controller)) = (
+                weak_shell.upgrade(),
+                weak_tab.upgrade(),
+                weak_self.upgrade(),
+            ) else {
                 return;
             };
-            if let Some(runtime) = shell.session() {
-                if let Some(tab) = weak_tab.upgrade() {
-                    runtime.submit_journal(&tab);
-                }
-            }
-            if let Some(controller) = weak_self.upgrade() {
-                controller.schedule_state(&shell);
-            }
+            // `changed` can fire before GtkTextBuffer has updated its modified
+            // flag or before a load/reload finishes updating the saved text.
+            // Defer the dirty check to idle so edits are journaled reliably
+            // without turning clean loads or self-reloads into drafts.
+            controller.schedule_journal(&shell, &tab);
+            controller.schedule_state(&shell);
         });
         let weak_shell = Rc::downgrade(shell);
         let weak_self = Rc::downgrade(self);
         tab.engine().buffer().connect_mark_set(move |_, _, _| {
             if let (Some(shell), Some(controller)) = (weak_shell.upgrade(), weak_self.upgrade()) {
                 controller.schedule_state(&shell);
+            }
+        });
+    }
+
+    /// Queue one journal snapshot for a document after the current GTK
+    /// operation completes. Coalesces bursts per document and never performs
+    /// disk I/O on the GTK thread.
+    fn schedule_journal(self: &Rc<Self>, shell: &Rc<Shell>, tab: &Rc<Tab>) {
+        let document = tab.id();
+        if !self.pending_journal.borrow_mut().insert(document) {
+            return;
+        }
+        let weak_shell = Rc::downgrade(shell);
+        let weak_tab = Rc::downgrade(tab);
+        let weak_self = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(controller) = weak_self.upgrade() {
+                controller.pending_journal.borrow_mut().remove(&document);
+            }
+            let (Some(shell), Some(tab)) = (weak_shell.upgrade(), weak_tab.upgrade()) else {
+                return;
+            };
+            if let Some(runtime) = shell.session() {
+                runtime.submit_journal(&tab);
             }
         });
     }
@@ -167,7 +195,7 @@ impl SessionController {
             }
             if let Some(shell) = weak_shell.upgrade() {
                 if let Some(runtime) = shell.session() {
-                    runtime.submit_state(&shell.tabs());
+                    runtime.submit_state(shell.tabs());
                 }
             }
         });
@@ -182,14 +210,16 @@ fn close_tab_hooks(shell: &Rc<Shell>, tab: &Tab) {
     if let Some(recents) = shell.recents() {
         if let Some(path) = tab.path() {
             if path.exists() || shell.uses_direct_disk() {
-                recents.note_closed(&path);
+                recents
+                    .note_closed_with_encoding(&path, Some(tab.document_encoding().decoded_as()));
             }
         }
     }
     if let Some(runtime) = shell.session() {
         // A dirty tab reaches close only after an explicit Discard (or after
-        // Save made it clean). Only discard recovery content in the first case.
-        if tab.is_dirty() {
+        // Save made it clean). A clean tab can still carry a stale recovery
+        // record after undoing back to the saved text; remove it on close too.
+        if tab.is_dirty() || tab.draft_id().is_some() {
             runtime.discard_draft(tab);
         }
     }

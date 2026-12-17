@@ -52,6 +52,10 @@ impl FileStore for LocalFiles {
         let bytes = encode_checked(text, format)?;
         replace(path, &bytes, |file, bytes| file.write_all(bytes))
     }
+
+    fn load_bytes(&self, path: &Path) -> Result<Vec<u8>, StorageError> {
+        read_exact(path)
+    }
 }
 
 /// Encode `text` and make sure reopening the bytes yields exactly the same

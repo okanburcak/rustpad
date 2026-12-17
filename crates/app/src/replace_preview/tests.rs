@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustpad_contracts::{DocumentId, Revision, Version};
 use rustpad_search::{Cancellation, SearchError, SearchQuery};
+use rustpad_storage::codec::Encoding as CodecEncoding;
 use rustpad_storage::{Encoding, LineEnding};
 
 use super::*;
@@ -239,18 +240,21 @@ fn t047_excludes_unsaved_conflicts_and_unsupported_encodings() {
             version: dirty_version,
             dirty: true,
             text: "beta edited\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
         OpenBuffer {
             path: stale.clone(),
             version: stale_version,
             dirty: false,
             text: "beta in tab\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
         OpenBuffer {
             path: clean.clone(),
             version: clean_version,
             dirty: false,
             text: "beta clean\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
     ];
     let files = vec![
@@ -659,12 +663,14 @@ fn t047_all_open_tabs_for_a_path_are_checked() {
             version: clean,
             dirty: false,
             text: "beta\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
         OpenBuffer {
             path: path.clone(),
             version: dirty,
             dirty: true,
             text: "beta draft\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
     ];
     let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
@@ -683,12 +689,14 @@ fn t047_all_open_tabs_for_a_path_are_checked() {
             version: clean,
             dirty: false,
             text: "beta\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
         OpenBuffer {
             path: path.clone(),
             version: stale,
             dirty: false,
             text: "beta in tab\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
     ];
     let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
@@ -705,12 +713,14 @@ fn t047_all_open_tabs_for_a_path_are_checked() {
             version: clean,
             dirty: false,
             text: "beta\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
         OpenBuffer {
             path: path.clone(),
             version: other_clean,
             dirty: false,
             text: "beta\n".into(),
+            encoding: CodecEncoding::Utf8,
         },
     ];
     let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
@@ -803,4 +813,60 @@ fn t047_duplicates_and_query_errors() {
         Err(SearchError::InvalidReplacement(_))
     ));
     assert_eq!(fs::read(&a).unwrap(), b"beta\n");
+}
+
+#[test]
+fn t066_preview_preserves_explicit_open_codec_for_ascii_file() {
+    let dir = TempDir::new("explicit-codec");
+    let path = dir.write("ascii.txt", b"old text\n");
+    let open = vec![OpenBuffer {
+        path: path.clone(),
+        version: version(1),
+        dirty: false,
+        text: "old text\n".into(),
+        encoding: CodecEncoding::Windows1254,
+    }];
+    let request = PreviewRequest::new(literal("old"), "ğ", vec![path.clone()]);
+    let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
+    let file = preview.file(&path).expect("eligible target");
+    assert_eq!(file.encoding(), CodecEncoding::Windows1254);
+    assert_eq!(file.format().encoding, Encoding::Utf8);
+    assert_eq!(file.proposed_text(b"old text\n").unwrap(), "ğ text\n");
+    let approvals = preview.approvals();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(
+        approvals[0].files[0].codec,
+        Some(CodecEncoding::Windows1254)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"old text\n");
+}
+
+#[test]
+fn t066_preview_excludes_conflicting_open_codecs() {
+    let dir = TempDir::new("codec-conflict");
+    let path = dir.write("ascii.txt", b"old\n");
+    let open = vec![
+        OpenBuffer {
+            path: path.clone(),
+            version: version(1),
+            dirty: false,
+            text: "old\n".into(),
+            encoding: CodecEncoding::Utf8,
+        },
+        OpenBuffer {
+            path: path.clone(),
+            version: version(2),
+            dirty: false,
+            text: "old\n".into(),
+            encoding: CodecEncoding::Windows1254,
+        },
+    ];
+    let request = PreviewRequest::new(literal("old"), "new", vec![path.clone()]);
+    let preview = build_preview(&request, &open, &Cancellation::default()).unwrap();
+    assert!(preview.files().is_empty());
+    assert!(matches!(
+        preview.excluded()[0].reason,
+        ExclusionReason::UnsupportedEncoding(_)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"old\n");
 }

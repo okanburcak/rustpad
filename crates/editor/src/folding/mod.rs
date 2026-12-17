@@ -776,7 +776,7 @@ fn line_at_y_from_gesture(
     let (_, by) = view.window_to_buffer_coords(gtk::TextWindowType::Text, 0, y.round() as i32);
     let (line, _) = view.line_at_y(by);
     let (top, height) = view.line_yrange(&line);
-    (height > 0 && by >= top && by < top + height).then(|| line.line())
+    (height > 0 && by >= top && by < top + height).then_some(line.line())
 }
 
 /// Toggle the fold at a one-based fold-header line as a gutter click would.

@@ -24,3 +24,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "rustpad"
 path = "src/main.rs"
+
+# T066 live v0.4 release suite. It is also included in the library test target
+# so both workspace and library-only test runs execute the exact
+# `t066_live_*` test names.
+[[test]]
+name = "release_v04"
+path = "tests/release_v04.rs"

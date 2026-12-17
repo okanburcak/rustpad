@@ -108,11 +108,7 @@ impl Encoding {
 
     /// Parse a canonical label or a common alias (case-insensitive).
     pub fn from_label(label: &str) -> Option<Self> {
-        let normalized = label
-            .trim()
-            .to_ascii_lowercase()
-            .replace('_', "-")
-            .replace(' ', "-");
+        let normalized = label.trim().to_ascii_lowercase().replace(['_', ' '], "-");
         Some(match normalized.as_str() {
             "utf-8" | "utf8" | "unicode-1-1-utf-8" => Encoding::Utf8,
             "utf-8-bom" | "utf8-bom" | "utf-8-sig" | "utf8-sig" | "utf-8sig" | "utf8sig" => {
@@ -140,16 +136,13 @@ impl Encoding {
 
     /// Return the encoding selected by a leading BOM, if there is one.
     pub fn detect_bom(bytes: &[u8]) -> Option<Self> {
-        for encoding in [
+        [
             Encoding::Utf8Bom,
             Encoding::Utf16LeBom,
             Encoding::Utf16BeBom,
-        ] {
-            if bytes.starts_with(encoding.bom()) {
-                return Some(encoding);
-            }
-        }
-        None
+        ]
+        .into_iter()
+        .find(|&encoding| bytes.starts_with(encoding.bom()))
     }
 
     /// Detect by BOM only. Files without a BOM are read as UTF-8.
@@ -373,6 +366,10 @@ fn single_byte_char(encoding: Encoding, byte: u8) -> Option<char> {
         }),
         Encoding::Windows1252 | Encoding::Windows1254 => {
             if byte < 0xA0 {
+                // CP1254 leaves 0x8E (Ž) and 0x9E (ž) undefined, unlike CP1252.
+                if encoding == Encoding::Windows1254 && matches!(byte, 0x8E | 0x9E) {
+                    return None;
+                }
                 cp1252_high(byte - 0x80)
             } else if encoding == Encoding::Windows1254 {
                 Some(match byte {
@@ -979,6 +976,40 @@ mod tests {
                 })
             ));
         }
+        // 0x8E and 0x9E are defined in Windows-1252 (Ž/ž) but are undefined
+        // in Windows-1254: strict decoding rejects them and Ž/ž cannot be
+        // encoded into Windows-1254.
+        for byte in [0x8Eu8, 0x9E] {
+            assert!(matches!(
+                Encoding::Windows1254.decode(&[byte]),
+                Err(CodecError::InvalidEncoding {
+                    encoding: Encoding::Windows1254,
+                    byte_offset: 0
+                })
+            ));
+        }
+        assert_eq!(Encoding::Windows1252.decode(&[0x8E, 0x9E]).unwrap(), "Žž");
+        assert_eq!(Encoding::Windows1252.encode("Žž").unwrap(), [0x8E, 0x9E]);
+        match Encoding::Windows1254.encode("Žž") {
+            Err(CodecError::UnrepresentableCharacters {
+                encoding: Encoding::Windows1254,
+                characters,
+            }) => assert_eq!(
+                characters,
+                vec![
+                    UnrepresentableChar {
+                        byte_offset: 0,
+                        character: 'Ž',
+                    },
+                    UnrepresentableChar {
+                        byte_offset: 'Ž'.len_utf8(),
+                        character: 'ž',
+                    },
+                ]
+            ),
+            other => panic!("Ž/ž must be unrepresentable in Windows-1254: {other:?}"),
+        }
+        assert_eq!(Encoding::Windows1254.decode(&[0x8A, 0x9A]).unwrap(), "Šš");
         assert_eq!(Encoding::Iso8859_1.decode(&[0xE7, 0xFC]).unwrap(), "çü");
         assert_eq!(Encoding::Iso8859_1.encode("çü").unwrap(), [0xE7, 0xFC]);
         assert_eq!(Encoding::Windows1254.decode(&[0xFE]).unwrap(), "ş");

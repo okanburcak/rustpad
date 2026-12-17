@@ -154,3 +154,37 @@ interaction; no physical desktop or native IME coverage is claimed from Xvfb.
   prototype tests, the prototype probe, the release self-test and independent
   keyboard/clipboard automation remain unverified. A physical desktop session
   and native Save As chooser interaction also remain unmeasured.
+
+### T066 verification record
+
+The workspace release version is `0.4.0`. The v0.4 release suite in
+`tests/releases/v04/mod.rs` drives the real launch window, the real GTK
+command/find/dialog widgets, product `LocalFiles` storage and temporary private
+profiles:
+
+- `t066_live_crash_recovery_and_conflicts` kills a live child process with
+  dirty named and untitled tabs after confirmed journal snapshots, restarts
+  with an externally changed file and verifies both recovered and disk versions,
+  exercises a live dirty conflict and deliberate recovery release, and upgrades
+  a v0.1 `session.v0` file (importing its draft and parking a missing clean
+  tab). It measures the edit-to-confirmed journal interval and enforces a
+  2000 ms ceiling; the configured journal debounce is 120 ms, the measured
+  live interval was 195 ms on Ubuntu 24.04.5 LTS under headless Xvfb, and the
+  release notes ([docs/release-notes-v0.4.md](release-notes-v0.4.md)) record
+  the value and environment.
+- `t066_live_encoding_roundtrip` verifies byte-exact Turkish Windows-1254
+  conversion/save/reopen, unrepresentable-input safety with no write and intact
+  undo, and byte-identical UTF-8 BOM/CRLF round trips.
+- `t066_live_open_and_restore_windows1254` verifies explicit decoding of a
+  pre-existing Windows-1254 file and clean restore of both pre-existing and
+  RustPad-saved Windows-1254 tabs in a fresh launch, followed by a byte-exact
+  edit/save.
+- `t066_live_split_readonly_and_watchers` verifies shared split buffer, undo,
+  journal record and watcher with independent cursor/scrolling, read-only
+  enforcement across mutating paths, self-save vs external watcher handling,
+  Save As recheck and live log following (incomplete UTF-8, pause/resume,
+  rotation, bounds and stop).
+
+README.md documents the v0.4.0 features, Ubuntu build/install steps, action
+controls and current limitations. The full checks are run by the coordinator
+through `scripts/ci/check.sh`; no physical desktop coverage is claimed.

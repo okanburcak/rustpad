@@ -208,6 +208,16 @@ impl From<std::io::Error> for StorageError {
 pub trait FileStore {
     fn load(&self, path: &Path) -> Result<LoadedText, StorageError>;
     fn save(&self, path: &Path, text: &str, format: FileFormat) -> Result<(), StorageError>;
+
+    /// Read the exact bytes of a regular file without decoding them. Stores
+    /// that cannot expose raw bytes keep the default error; the application
+    /// then falls back to BOM/UTF-8 detection through `load`.
+    fn load_bytes(&self, _path: &Path) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this file store cannot read exact bytes",
+        )))
+    }
 }
 
 #[cfg(test)]

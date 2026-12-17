@@ -15,11 +15,12 @@ use std::rc::{Rc, Weak};
 use gtk::gio;
 use gtk::prelude::*;
 
+use crate::encoding::Encoding;
 use crate::ports::StatusKind;
 use crate::shell::{Shell, Tab};
 
 use super::{
-    is_available, recent_file_action, recent_file_index, Recents, ReopenError,
+    display_label, is_available, recent_file_action, recent_file_index, Recents, ReopenError,
     CLEAR_RECENTS_ACTION, REMOVE_MISSING_RECENTS_ACTION, REOPEN_CLOSED_ACTION,
 };
 
@@ -27,6 +28,8 @@ use super::{
 pub struct RecentsWiring {
     shell: Weak<Shell>,
     recents: RefCell<Recents>,
+    /// File > Open Recent submenu, refreshed from the current list.
+    recent_menu: RefCell<Option<gio::Menu>>,
 }
 
 impl RecentsWiring {
@@ -53,31 +56,69 @@ impl RecentsWiring {
     }
 
     /// Note a successful open / Save As. Moves the path to the front and
-    /// persists the list.
+    /// persists the list, preserving any remembered encoding.
     pub fn note_opened(&self, path: &Path) -> bool {
-        self.recents.borrow_mut().record(path)
+        let recorded = self.recents.borrow_mut().record(path);
+        self.refresh_recent_menu();
+        recorded
+    }
+
+    /// Note a successful open / Save As with the codec encoding used.
+    /// Auto-detected BOM codecs are not remembered as explicit codecs.
+    pub fn note_opened_with_encoding(&self, path: &Path, encoding: Option<Encoding>) -> bool {
+        let recorded = self
+            .recents
+            .borrow_mut()
+            .record_with_encoding(path, encoding);
+        self.refresh_recent_menu();
+        recorded
+    }
+
+    /// The codec encoding remembered for `path`, if any.
+    pub fn encoding_for(&self, path: &Path) -> Option<Encoding> {
+        self.recents.borrow().encoding_for(path)
     }
 
     /// Remember a file before/when its tab is closed for Reopen Closed.
     pub fn note_closed(&self, path: &Path) -> bool {
-        self.recents.borrow_mut().record_closed(path)
+        let encoding = self.recents.borrow().encoding_for(path);
+        self.note_closed_with_encoding(path, encoding)
     }
 
-    /// Open a path through the real shell, recording it only after success.
+    /// Remember a closed tab together with the encoding it was decoded with.
+    pub fn note_closed_with_encoding(&self, path: &Path, encoding: Option<Encoding>) -> bool {
+        let recorded = self
+            .recents
+            .borrow_mut()
+            .record_closed_with_encoding(path, encoding);
+        self.refresh_recent_menu();
+        recorded
+    }
+
+    /// Open a path through the real shell, recording it only after success and
+    /// reusing the encoding remembered for it when available.
     pub fn open_path(&self, path: &Path) -> Result<Rc<Tab>, String> {
         let shell = self
             .shell
             .upgrade()
             .ok_or_else(|| "the window was closed".to_owned())?;
-        let tab = shell.open_path(path)?;
-        self.note_opened(path);
+        let encoding = self.recents.borrow().encoding_for(path);
+        let tab = shell.open_path_with_encoding(path, encoding)?;
+        self.note_opened_with_encoding(path, Some(tab.document_encoding().decoded_as()));
         Ok(tab)
     }
 
     /// Open the recent entry at `index`, moving it to the front on success.
     pub fn open_recent(&self, index: usize) -> Result<Rc<Tab>, String> {
-        let path = self.recents.borrow().entries().get(index).cloned();
-        let Some(path) = path else {
+        let entry = {
+            let recents = self.recents.borrow();
+            recents
+                .entries()
+                .into_iter()
+                .nth(index)
+                .map(|path| (recents.encoding_for(&path), path))
+        };
+        let Some((encoding, path)) = entry else {
             let message = "No such recent file".to_owned();
             if let Some(shell) = self.shell.upgrade() {
                 shell.show_status(StatusKind::Error, message.clone());
@@ -88,8 +129,8 @@ impl RecentsWiring {
             .shell
             .upgrade()
             .ok_or_else(|| "the window was closed".to_owned())?;
-        let tab = shell.open_path(&path)?;
-        self.note_opened(&path);
+        let tab = shell.open_path_with_encoding(&path, encoding)?;
+        self.note_opened_with_encoding(&path, Some(tab.document_encoding().decoded_as()));
         Ok(tab)
     }
 
@@ -111,19 +152,24 @@ impl RecentsWiring {
                 skipped.push(closed.path);
                 continue;
             }
-            match shell.open_path(&closed.path) {
-                Ok(_) => {
-                    self.recents.borrow_mut().record(&closed.path);
+            match shell.open_path_with_encoding(&closed.path, closed.encoding) {
+                Ok(tab) => {
+                    self.recents.borrow_mut().record_with_encoding(
+                        &closed.path,
+                        Some(tab.document_encoding().decoded_as()),
+                    );
                     break Ok(closed.path);
                 }
                 Err(error) => {
-                    break Err(ReopenError::OpenFailed {
-                        path: closed.path,
-                        error,
-                    });
+                    // Opening failed: keep the closed entry recoverable so the
+                    // user can retry after fixing the file.
+                    let path = closed.path.clone();
+                    self.recents.borrow_mut().restore_closed(closed);
+                    break Err(ReopenError::OpenFailed { path, error });
                 }
             }
         };
+        self.refresh_recent_menu();
         match &result {
             Ok(path) => {
                 shell.show_status(StatusKind::Info, format!("Reopened {}", path.display()));
@@ -153,6 +199,7 @@ impl RecentsWiring {
     /// Forget recent entries whose files are unavailable.
     pub fn remove_missing(&self) -> Vec<PathBuf> {
         let removed = self.recents.borrow_mut().remove_missing();
+        self.refresh_recent_menu();
         if let Some(shell) = self.shell.upgrade() {
             let message = match removed.len() {
                 0 => "No missing recent files".to_owned(),
@@ -167,9 +214,49 @@ impl RecentsWiring {
     /// Forget every recent file and persist the empty history.
     pub fn clear_recent_files(&self) {
         self.recents.borrow_mut().clear();
+        self.refresh_recent_menu();
         if let Some(shell) = self.shell.upgrade() {
             shell.show_status(StatusKind::Info, "Recent files cleared");
         }
+    }
+
+    /// Rebuild the File > Open Recent submenu from the current persisted list.
+    pub fn refresh_recent_menu(&self) {
+        let Some(menu) = self.recent_menu.borrow().clone() else {
+            return;
+        };
+        menu.remove_all();
+        let entries = self.recents.borrow().entries();
+        if entries.is_empty() {
+            menu.append(Some("No Recent Files"), None);
+            return;
+        }
+        for (index, path) in entries.iter().enumerate() {
+            let label = display_label(path);
+            let action = format!("win.{}", recent_file_action(index));
+            menu.append(Some(&label), Some(&action));
+        }
+    }
+
+    fn install_recent_menu(self: &Rc<Self>, shell: &Rc<Shell>) {
+        let Some(file_menu) =
+            crate::wiring::session::slot_menu(shell, crate::shell::MenuSlot::File)
+        else {
+            return;
+        };
+        for index in 0..file_menu.n_items() {
+            let present = file_menu
+                .item_attribute_value(index, "label", None)
+                .and_then(|value| value.str().map(str::to_owned))
+                .is_some_and(|label| label.replace('_', "") == "Open Recent");
+            if present {
+                return;
+            }
+        }
+        let recent_menu = gio::Menu::new();
+        *self.recent_menu.borrow_mut() = Some(recent_menu.clone());
+        file_menu.append_submenu(Some("Open _Recent"), &recent_menu);
+        self.refresh_recent_menu();
     }
 
     /// Run one of the recent/reopen actions by its registry name.
@@ -207,6 +294,7 @@ impl RecentsWiring {
                 shell.actions().add_action(&gio_action);
             }
         }
+        self.install_recent_menu(shell);
     }
 }
 
@@ -221,6 +309,7 @@ pub fn install_with(shell: &Rc<Shell>, recents: Recents) -> Rc<RecentsWiring> {
     let wiring = Rc::new(RecentsWiring {
         shell: Rc::downgrade(shell),
         recents: RefCell::new(recents),
+        recent_menu: RefCell::default(),
     });
     wiring.install_handlers(shell);
     wiring

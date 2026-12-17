@@ -71,7 +71,7 @@ use rustpad_search::open_tabs::{
 use rustpad_search::replace_document::ReplaceScope;
 use rustpad_search::walk::{self, WalkOptions};
 use rustpad_search::{Cancellation, SearchError, SearchHit, SearchQuery, SearchScope};
-use rustpad_storage::files::FileState;
+use rustpad_storage::codec::Encoding as CodecEncoding;
 
 use crate::find_dialog::{
     Field, FindAction, FindContext, FindDialog, FindOutcome, FindRequest, ScopeKind, SearchService,
@@ -618,7 +618,12 @@ impl ResultActivator for ShellActivator {
             .ok_or_else(|| "the window was closed".to_owned())?;
         let tab = match tab_for_path(&shell, path) {
             Some(tab) => tab,
-            None => shell.open_path(path)?,
+            None => {
+                let encoding = shell
+                    .recents()
+                    .and_then(|recents| recents.encoding_for(path));
+                shell.open_path_with_encoding(path, encoding)?
+            }
         };
         Ok(LiveTarget {
             version: tab.engine().version(),
@@ -727,6 +732,7 @@ fn open_buffers(shell: &Shell) -> Vec<OpenBuffer> {
                 version: tab.engine().version(),
                 dirty: tab.is_dirty(),
                 text: tab.engine().text(),
+                encoding: tab.document_encoding().decoded_as(),
             })
         })
         .collect()
@@ -1688,6 +1694,8 @@ impl SearchWiring {
         let custom = self.writer.borrow().clone();
         let (reports, backup_dir) = if let Some(writer) = custom {
             let (checked, mut skipped) = recheck_open_buffers(&shell, preview);
+            let (checked, codec_skipped) = recheck_open_codecs(&shell, checked);
+            skipped.extend(codec_skipped);
             let mut reports = Vec::new();
             reports.append(&mut skipped);
             reports.extend(writer.write(&checked));
@@ -1701,9 +1709,12 @@ impl SearchWiring {
         } else {
             // Production path: the real T048 apply_approved implementation
             // with the actual preview identities and live tab revisions.
+            let (checked, skipped) = recheck_open_codecs(&shell, preview);
             let root = self.backup_root();
-            let result = real_writer::apply_preview(&shell, &preview, &root);
-            (result.reports, result.backup_dir)
+            let result = real_writer::apply_preview(&shell, &checked, &root);
+            let mut reports = skipped;
+            reports.extend(result.reports);
+            (reports, result.backup_dir)
         };
         notebook.set_sensitive(true);
         reload_written(&shell, &reports);
@@ -1864,6 +1875,41 @@ fn recheck_open_buffers(
     (preview, reports)
 }
 
+/// Deselect files whose live clean tab encoding no longer matches the codec
+/// the preview planned to write (for example a tab reopened as Windows-1254
+/// after an ASCII preview, or the reverse). A mismatch is skipped before the
+/// writer so bytes can never be written in one codec and reloaded as another.
+fn recheck_open_codecs(
+    shell: &Shell,
+    mut preview: ReplacePreview,
+) -> (ReplacePreview, Vec<FileWriteReport>) {
+    let selected: Vec<(PathBuf, CodecEncoding)> = preview
+        .selected_files()
+        .map(|file| (file.path().to_path_buf(), file.encoding()))
+        .collect();
+    let mut reports = Vec::new();
+    for (path, expected) in selected {
+        let tabs = tabs_for_path(shell, &path);
+        if tabs.is_empty() {
+            continue;
+        }
+        let mismatch = tabs
+            .iter()
+            .any(|tab| tab.document_encoding().decoded_as() != expected);
+        if mismatch {
+            preview.set_selected(&path, false);
+            reports.push(FileWriteReport {
+                path,
+                status: FileWriteStatus::Skipped(format!(
+                    "the open document's encoding changed after the preview (expected {})",
+                    expected.display_name()
+                )),
+            });
+        }
+    }
+    (preview, reports)
+}
+
 /// Reload every clean tab whose file was rewritten so they show the new text.
 fn reload_written(shell: &Shell, reports: &[FileWriteReport]) {
     let store = shell.store();
@@ -1873,10 +1919,36 @@ fn reload_written(shell: &Shell, reports: &[FileWriteReport]) {
                 continue;
             }
             let path = tab.path().unwrap_or_else(|| report.path.clone());
-            if let Ok((state, text)) = FileState::open(store.as_ref(), &path) {
-                tab.load_file(state, &text);
+            // Keep the tab's own explicit codec (for example Windows-1254 on
+            // an ASCII-compatible file) instead of re-detecting UTF-8; an
+            // auto-detected tab re-detects the BOM/UTF-8 the writer produced.
+            let explicit = tab.encoding_explicit();
+            let watch_encoding = tab.watch_encoding();
+            let language = tab.language_choice();
+            let bookmarks = tab.manual_bookmark_lines();
+            if let Ok(opened) =
+                crate::encoding::open_document(store.as_ref(), &path, watch_encoding)
+            {
+                tab.load_file(opened.state, &opened.text);
+                tab.set_document_encoding_with_origin(
+                    crate::encoding::DocumentEncoding::new(opened.encoding),
+                    explicit,
+                );
+                let detected = shell.detect_language(&path, &opened.text);
+                tab.apply_language_choice(&language, detected);
+                tab.apply_manual_bookmarks(&bookmarks);
+                if let Some(bytes) = opened.bytes.as_deref() {
+                    tab.adopt_loaded_bytes(&path, bytes);
+                }
+                let track_encoding = explicit.then_some(opened.encoding);
                 let _ = shell.with_conflicts(|manager| {
-                    manager.track_opened(tab.id(), store.as_ref(), &path)
+                    manager.track_loaded_with_encoding(
+                        tab.id(),
+                        store.as_ref(),
+                        &path,
+                        opened.bytes.as_deref(),
+                        track_encoding,
+                    )
                 });
             }
         }

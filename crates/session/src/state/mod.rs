@@ -178,11 +178,22 @@ pub struct TabState {
     pub key: TabKey,
     /// `None` for untitled tabs.
     pub path: Option<PathBuf>,
+    /// Canonical codec label used to decode the file on restore (`None` means
+    /// automatic BOM/UTF-8 detection). Recorded so clean tabs saved in an
+    /// explicit encoding such as Windows-1254 reopen with the same codec.
+    pub encoding: Option<String>,
     pub title: String,
     pub language: LanguageChoice,
     pub primary: ViewState,
     /// Present when the document is shown in a second split view.
     pub secondary: Option<ViewState>,
+    /// This tab's own split direction. `None` means not recorded (snapshots
+    /// written before per-tab layout), in which case a split tab falls back
+    /// to [`ViewLayout::split`].
+    pub split: SplitOrientation,
+    /// This tab's own divider position in permille (50..=950). `None` means
+    /// not recorded; restore then falls back to [`ViewLayout::ratio_permille`].
+    pub split_ratio: Option<u16>,
     /// Zero-based line numbers, sorted and unique.
     pub bookmarks: Vec<u64>,
     pub stamp: Option<FileStamp>,
@@ -193,10 +204,13 @@ impl TabState {
         Self {
             key,
             path: None,
+            encoding: None,
             title: title.into(),
             language: LanguageChoice::Auto,
             primary: ViewState::default(),
             secondary: None,
+            split: SplitOrientation::None,
+            split_ratio: None,
             bookmarks: Vec::new(),
             stamp: None,
         }
@@ -301,6 +315,8 @@ pub struct WorkspaceState {
     pub active: Option<TabKey>,
     pub layout: ViewLayout,
     pub parked: Vec<ParkedTab>,
+    /// Root folder selected for the folder workspace panel.
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl WorkspaceState {
@@ -352,6 +368,7 @@ impl WorkspaceState {
                 seen.insert(tab.key);
                 next = next.saturating_add(1);
             }
+            tab.split_ratio = tab.split_ratio.map(|ratio| ratio.clamp(50, 950));
             tab.bookmarks.sort_unstable();
             tab.bookmarks.dedup();
             if tab.bookmarks.len() > MAX_BOOKMARKS {
@@ -503,6 +520,7 @@ mod tests {
                     reason: "missing".into(),
                 })
                 .collect(),
+            workspace_root: None,
         };
         let notes = state.normalize();
         assert_eq!(state.tabs[0].key, TabKey(3));

@@ -27,6 +27,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -109,24 +110,20 @@ impl Snapshot {
     }
 
     fn capture(path: &Path) -> Self {
-        let meta = match fs::metadata(path) {
-            Ok(meta) if meta.is_file() => meta,
-            _ => return Self::missing(),
+        let Some((mut file, meta)) = open_regular_nonblocking(path) else {
+            return Self::missing();
         };
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            // The file vanished between metadata and read.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::missing(),
-            Err(_) => Vec::new(),
+        let Ok((len, digest)) = stream_digest(&mut file, None) else {
+            return Self::missing();
         };
         let modified = meta.modified().ok();
         let identity = identity_of(&meta);
         Self {
             exists: true,
             version: Some(FileVersion {
-                len: meta.len(),
+                len,
                 modified,
-                digest: digest(&bytes),
+                digest,
                 identity,
             }),
         }
@@ -155,15 +152,115 @@ fn identity_of(_meta: &fs::Metadata) -> Option<FileIdentity> {
     None
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const STREAM_BUFFER: usize = 8 * 1024;
+
+fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 /// FNV-1a 64-bit digest. Used only for equality checks between snapshots, not
 /// for security.
 fn digest(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    fnv_update(FNV_OFFSET, bytes)
+}
+
+/// Open a path read-only with `O_NONBLOCK` and inspect the opened descriptor.
+///
+/// Checking the pathname with `metadata` before reading can race with an
+/// atomic swap that replaces a regular file with a FIFO: opening the FIFO
+/// without `O_NONBLOCK` would then block the UI. Inspecting the descriptor
+/// after a non-blocking open closes that race; non-regular files are rejected.
+fn open_regular_nonblocking(path: &Path) -> Option<(fs::File, fs::Metadata)> {
+    let file = open_nonblocking(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
     }
-    hash
+    Some((file, meta))
+}
+
+fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+
+        options.custom_flags(O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+/// Stream a full file or only its first `limit` bytes through a fixed-size
+/// buffer. Returns `(bytes read, digest)`.
+fn stream_digest(file: &mut fs::File, limit: Option<u64>) -> io::Result<(u64, u64)> {
+    let mut hash = FNV_OFFSET;
+    let mut total = 0u64;
+    let mut buffer = [0u8; STREAM_BUFFER];
+    loop {
+        let wanted = match limit {
+            Some(limit) => {
+                if total >= limit {
+                    break;
+                }
+                (limit - total).min(STREAM_BUFFER as u64) as usize
+            }
+            None => STREAM_BUFFER,
+        };
+        let read = match file.read(&mut buffer[..wanted]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hash = fnv_update(hash, &buffer[..read]);
+        total += read as u64;
+    }
+    Ok((total, hash))
+}
+
+/// Verify that the file's first `prefix_len` bytes still match `prefix_digest`,
+/// streaming only the prefix instead of allocating the whole file.
+fn prefix_matches(path: &Path, prefix_len: u64, prefix_digest: u64, total_len: u64) -> bool {
+    let Some((mut file, meta)) = open_regular_nonblocking(path) else {
+        return false;
+    };
+    if meta.len() != total_len {
+        return false;
+    }
+    match stream_digest(&mut file, Some(prefix_len)) {
+        Ok((read, digest)) => read == prefix_len && digest == prefix_digest,
+        Err(_) => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,6 +345,41 @@ impl FileWatcher {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.baseline = Snapshot::capture(&state.path);
         state.pending_self_saves.clear();
+    }
+
+    /// Make `bytes` (the exact content the editor buffer was decoded from or
+    /// just wrote) the baseline. When the file on disk still holds exactly
+    /// these bytes this equals [`Self::refresh`]. When it already differs —
+    /// another program wrote between the editor's read and this call — the
+    /// baseline keeps the editor's bytes, so the next [`Self::poll`] reports
+    /// that change instead of silently absorbing it. Returns whether the disk
+    /// currently matches `bytes`.
+    pub fn rebase_to_bytes(&self, bytes: &[u8]) -> bool {
+        let expected = ExpectedSave::from_bytes(bytes);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let current = Snapshot::capture(&state.path);
+        let matches = current
+            .version
+            .as_ref()
+            .is_some_and(|version| expected.matches(version));
+        state.baseline = if matches {
+            current
+        } else {
+            Snapshot {
+                exists: true,
+                version: Some(FileVersion {
+                    len: expected.len,
+                    modified: None,
+                    digest: expected.digest,
+                    identity: current
+                        .version
+                        .as_ref()
+                        .and_then(|version| version.identity),
+                }),
+            }
+        };
+        state.pending_self_saves.clear();
+        matches
     }
 
     /// Record the exact bytes the editor is about to write. A subsequent poll
@@ -370,15 +502,13 @@ fn classify(path: &Path, previous: &Snapshot, current: &Snapshot) -> ChangeKind 
             }
             if new.len > old.len {
                 // Same identity (or no identity support): verify that the old
-                // prefix is untouched before calling this a pure append.
-                if let Ok(bytes) = fs::read(path) {
-                    if bytes.len() as u64 == new.len
-                        && digest(&bytes[..old.len as usize]) == old.digest
-                    {
-                        return ChangeKind::Appended {
-                            added: new.len - old.len,
-                        };
-                    }
+                // prefix is untouched before calling this a pure append. Hash
+                // only the prefix through a bounded streaming reader so a large
+                // log is never allocated in full.
+                if prefix_matches(path, old.len, old.digest, new.len) {
+                    return ChangeKind::Appended {
+                        added: new.len - old.len,
+                    };
                 }
             }
             ChangeKind::Modified
@@ -461,6 +591,31 @@ mod tests {
         assert!(event.version.is_some());
         // Duplicate polling does not repeat the notification.
         assert_eq!(watcher.poll(), None);
+        assert_eq!(watcher.poll(), None);
+    }
+
+    #[test]
+    fn t066_rebase_to_loaded_bytes_reports_writes_after_the_read() {
+        let scratch = Scratch::new("rebase-bytes");
+        let path = scratch.path("app.log");
+        fs::write(&path, b"line\n").unwrap();
+        // The editor read these bytes ...
+        let loaded = fs::read(&path).unwrap();
+        // ... another program appended before the baseline was taken ...
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"line\n").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let watcher = FileWatcher::new(&path);
+        assert!(!watcher.rebase_to_bytes(&loaded));
+        // ... so the append is still reported instead of being absorbed.
+        let event = watcher.poll().expect("write after the read reported");
+        assert_eq!(event.kind, ChangeKind::Appended { added: 5 });
+        assert_eq!(watcher.poll(), None);
+
+        // When the disk still matches, rebasing is quiet like `refresh`.
+        let current = fs::read(&path).unwrap();
+        assert!(watcher.rebase_to_bytes(&current));
         assert_eq!(watcher.poll(), None);
     }
 
@@ -610,6 +765,62 @@ mod tests {
         fs::write(&path, b"editor\n").unwrap();
         let event = watcher.poll().expect("later write reported");
         assert_eq!(event.kind, ChangeKind::Modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t055_bounded_regular_file_watcher() {
+        let scratch = Scratch::new("bounded");
+        let path = scratch.path("stream.bin");
+        // Larger than the fixed 8 KiB streaming buffer so both the full digest
+        // and the append-prefix digest cross buffer boundaries.
+        let mut initial = vec![b'a'; 24 * 1024];
+        initial.extend_from_slice(b"tail\n");
+        fs::write(&path, &initial).unwrap();
+        let watcher = FileWatcher::new(&path);
+        assert_eq!(watcher.poll(), None);
+
+        // Real append: the prefix digest is streamed, not read in full.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&vec![b'b'; 20 * 1024]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let event = watcher.poll().expect("large append reported");
+        assert_eq!(event.kind, ChangeKind::Appended { added: 20480 });
+        assert_eq!(watcher.poll(), None);
+
+        // Real atomic replacement is still reported as a replacement even when
+        // the new file has a longer size and shares the same first bytes.
+        let temp = scratch.path("stream.bin.tmp");
+        let mut replacement = initial.clone();
+        replacement.extend_from_slice(&vec![b'c'; 4096]);
+        fs::write(&temp, &replacement).unwrap();
+        fs::rename(&temp, &path).unwrap();
+        let event = watcher.poll().expect("large replacement reported");
+        assert_eq!(event.kind, ChangeKind::Replaced);
+        assert_eq!(watcher.poll(), None);
+
+        // A FIFO must never block the watcher and is not treated as a regular
+        // file: replacing the watched file with one reports removal.
+        let fifo = scratch.path("stream.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let fifo_watcher = FileWatcher::new(&fifo);
+        assert_eq!(fifo_watcher.poll(), None);
+        assert!(fifo_watcher.path() == fifo);
+
+        fs::remove_file(&path).unwrap();
+        fs::rename(&fifo, &path).unwrap();
+        let event = watcher.poll().expect("replacement by FIFO reported");
+        assert_eq!(event.kind, ChangeKind::Removed);
+        assert!(event.is_gone());
+        assert_eq!(watcher.poll(), None);
+        // Polling the FIFO directly still does not block or emit events.
+        assert_eq!(fifo_watcher.poll(), None);
     }
 
     #[test]

@@ -4,8 +4,8 @@
 
 <h1 align="center">RustPad</h1>
 
-<p align="center"><strong>A native Ubuntu text editor with built-in JSON/XML tools, project search and safe replace.</strong></p>
-<p align="center">v0.3.0 · Rust · GTK 4 · GtkSourceView 5</p>
+<p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views and built-in JSON/XML tools.</strong></p>
+<p align="center">v0.4.0 · Rust · GTK 4 · GtkSourceView 5</p>
 <p align="center">
   <a href="#what-you-can-do">Features</a> ·
   <a href="#build-and-install-on-ubuntu">Build and install</a> ·
@@ -84,7 +84,67 @@
 - **Save with confidence.** RustPad preserves supported byte-order marks and
   line endings, uses atomic file replacement, and offers Save, Discard or
   Cancel when closing with unsaved changes. Save All reports failed files and
-  keeps their buffers dirty.
+  keeps their buffers dirty. **File > Reopen Closed File** (`Ctrl+Shift+T`)
+  reopens the most recently closed file, and **File > Open Recent** lists
+  recent files with **Clear Recent Files** and **Remove Missing Recent Files**
+  commands; the recent list persists in the private profile.
+- **Browse a folder workspace.** The collapsible **Folder Panel** shows a lazy,
+  bounded folder tree beside the tabs, with refresh, reveal-active-file,
+  hidden-file toggle and open-in-tab actions. **View > Open Folder…** changes
+  the panel root through a native folder chooser; the chosen root is saved in
+  the session state and restored on the next launch.
+- **Recover your session.** RustPad keeps a private session profile
+  (`$XDG_STATE_HOME/rustpad` or `~/.local/state/rustpad`) with a single-writer
+  lease, atomic workspace state and a crash-safe draft journal. Background
+  writers persist tab/view state separately from dirty text revisions without
+  blocking the GTK thread. Confirmed snapshots survive forced termination and
+  damaged records fall back to the newest valid revision while keeping damaged
+  bytes quarantined. History is bounded by revisions/bytes and saved revisions
+  move into bounded backups. Named and untitled tabs, active tab, caret,
+  selection, scroll, language, bookmarks and each tab's own split direction,
+  divider position and pane views restore; clean tabs
+  restore only when their files are available, while unavailable clean tabs
+  are parked and remembered. v0.1 sessions are read on upgrade without changing
+  the old file. If a dirty file changed externally, both the current disk copy
+  and the recovered draft open and recovery content stays until saved or
+  deliberately discarded (closing a recovered dirty tab and choosing Discard
+  removes its journal record).
+- **Keep exact bytes and choose encodings.** Files opened and saved unchanged
+  preserve exact bytes, including BOMs, CRLF/CR/LF/mixed endings and missing
+  final newlines. Explicit controls support UTF-8, UTF-16 LE/BE, Windows-1254
+  (Turkish), Windows-1252, ISO-8859-9 and ISO-8859-1. Open with encoding
+  decodes an unopened file with a chosen codec; Reopen with encoding reloads
+  the current file; Save with encoding converts on the next save; BOM and
+  line-ending commands are separate. Clean tabs remember their encoding in the
+  session state so Windows-1254 and other BOM-less files restore without
+  parking. Unrepresentable input is reported with every offending character, no
+  write, no buffer change and no damage to undo history.
+- **Trust external changes.** One shared watcher per document distinguishes
+  editor self-saves from external modifications, follows clean renames and
+  auto-reloads clean external edits. Dirty tabs, deletions and unreadable
+  updates keep both versions behind one conflict prompt per document
+  (Compare, Keep Local, Reload Disk or Cancel). Save, Save As and replacement
+  paths recheck the current file before writing; a changed or appeared target
+  is blocked instead of overwritten. Read-only documents refuse every mutating
+  path including paste, cut, undo/redo, formatting, encoding conversion,
+  Save/Save As, per-document Replace All, open-tab Replace All and folder
+  replacement, and read-only files on disk open guarded.
+- **Use split views and follow logs.** Horizontal and vertical splits show one
+  document in two panes with a shared buffer, undo history, watcher, encoding
+  state and journal record, while each pane keeps its own cursor, selection and
+  scrolling. Follow Log opens a read-only live view that is bounded by lines
+  and bytes, cancellable with Pause/Resume/Stop, holds incomplete UTF-8
+  sequences until completed instead of showing replacement characters, and
+  resets cleanly on rotation, truncation or atomic replacement. Following is
+  refused while the tab has unsaved changes, and File > Read-Only Mode cannot
+  make a followed tab editable until following is stopped. Stop Following
+  keeps the shown text as an editable frozen snapshot. If that view still
+  matches the whole file, the tab stays attached to the file. If it differs
+  (for example, only the newest lines of a long log were kept, or the log grew
+  or rotated), the snapshot becomes an unsaved untitled tab that is no longer
+  linked to the log or its watcher. Save asks for a new file name, so the
+  original log is never overwritten with a partial tail. After a crash, the
+  snapshot is recovered as an untitled draft, not as the log file.
 
 ## Build and install on Ubuntu
 
@@ -190,6 +250,7 @@ returns focus to the editor.
 | Save | `Ctrl+S` |
 | Save As | `Ctrl+Shift+S` |
 | Close tab | `Ctrl+W` |
+| Reopen Closed File | `Ctrl+Shift+T` |
 | Quit | `Ctrl+Q` |
 | Undo / Redo | `Ctrl+Z` / `Ctrl+Shift+Z` (native text view) |
 | Cut / Copy / Paste / Select All | `Ctrl+X` / `Ctrl+C` / `Ctrl+V` / `Ctrl+A` (native) |
@@ -211,11 +272,74 @@ returns focus to the editor.
 | Toggle syntax highlighting | `Ctrl+Alt+H` |
 | Zoom in / out / reset | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 
+### Session, encodings, views and files
+
+These commands are available from the menu bar using the same `win.*` actions
+(except Reopen Closed File, they have no default keyboard accelerators yet):
+
+| Menu path | Action | Behavior |
+| --- | --- | --- |
+| **File > Reopen Closed File** | `win.reopen-closed` | Reopen the most recently closed available file (also `Ctrl+Shift+T`) |
+| **File > Open Recent >** file name | `win.recent-file-<n>` | Open the nth recent file and move it to the front of the list |
+| **File > Clear Recent Files** | `win.clear-recents` | Clear the persisted recent-file list |
+| **File > Remove Missing Recent Files** | `win.remove-missing-recents` | Forget recent entries whose files are unavailable |
+| **View > Folder Panel** | `win.workspace-toggle` | Collapse or expand the folder workspace panel |
+| **View > Open Folder…** | `win.workspace-open-folder` | Choose and persist a new root folder for the folder panel |
+| **View > Refresh Folder** / **Reveal Active File** / **Toggle Hidden Files** | `win.workspace-refresh` / `win.workspace-reveal-active` / `win.workspace-toggle-hidden` | Reload the tree, select the active tab's file, or show dot-files |
+| **File > Encoding > Open with Encoding >** encoding (`UTF-8`, `UTF-16 LE/BE`, `Windows-1254`, `Windows-1252`, `ISO-8859-9`, `ISO-8859-1`) | `win.open-with-encoding` (string encoding) | Choose and open a file with the selected codec |
+| **File > Encoding > Reopen with Encoding >** encoding (`UTF-8`, `UTF-16 LE/BE`, `Windows-1254`, `Windows-1252`, `ISO-8859-9`, `ISO-8859-1`) | `win.reopen-with-encoding` (string encoding) | Reload the current file from disk with the chosen codec |
+| **File > Encoding > Save with Encoding >** encoding | `win.convert-encoding` (string: `windows-1254`, `utf-8`, ...) | Set the save encoding for the current document; refuses unrepresentable text |
+| **File > Encoding > Byte Order Mark >** **With BOM** / **Without BOM** | `win.set-bom` (`on`/`off`) | Add or remove a Unicode BOM for the next save |
+| **File > Encoding > Line Endings >** **Unix (LF)** / **Windows (CRLF)** | `win.set-line-ending` (`lf`/`crlf`) | Convert line endings as one undoable edit |
+| **File > Read-Only Mode** | `win.toggle-read-only` | Toggle the read-only guard for all views of the document |
+| **View > Split >** **Split Horizontally** / **Split Vertically** | `win.split-horizontal` / `win.split-vertical` | Open two independent views of the current document |
+| **View > Split >** **Close Split** / **Close Pane** | `win.close-split` / `win.close-pane` | Close the split or focused pane |
+| **Tools > Follow Log >** **Follow Log** / **Pause Following** / **Resume Following** / **Stop Following** | `win.follow-log` / `win.follow-pause` / `win.follow-resume` / `win.follow-stop` | Follow the current log file read-only, then pause, resume or stop and release the follower; stopping on a partial or changed view leaves an untitled snapshot that needs Save As |
+
 ## Verification
 
-RustPad v0.3.0 keeps the v0.1 and v0.2 release suites and adds T051 live
-release tests in [tests/releases/v03/mod.rs](tests/releases/v03/mod.rs), run
-through `crates/app/tests/release_v03.rs`:
+RustPad v0.4.0 keeps the v0.1, v0.2 and v0.3 release suites and adds the T066
+live release tests in [tests/releases/v04/mod.rs](tests/releases/v04/mod.rs),
+run through `crates/app/tests/release_v04.rs`:
+
+- `t066_live_crash_recovery_and_conflicts` — starts a real child window on a
+  fresh private profile, edits two dirty tabs through live buffers, waits for
+  confirmed journal snapshots, kills the child (`SIGKILL`), then restarts the
+  live window with an externally changed file. The current disk copy opens
+  clean while the recovered local draft opens separately, an untitled draft and
+  clean tab restore, recovery records remain until the draft is saved/discarded,
+  a live dirty conflict keeps both versions and blocks Save, and a v0.1 binary
+  session upgrades into recovered and parked tabs without modifying the old
+  file. It measures the live journal interval (120 ms configured debounce;
+  measured 195 ms on Ubuntu 24.04.5 LTS under headless Xvfb; test gate at most
+  2000 ms).
+- `t066_live_encoding_roundtrip` — converts and saves a Turkish document as
+  Windows-1254, reopens it explicitly byte for byte, proves a representable
+  edit keeps the encoding, reports an unrepresentable emoji with no write and
+  intact undo for both save and conversion, and preserves UTF-8 BOM + CRLF
+  bytes unchanged.
+- `t066_live_open_and_restore_windows1254` — rejects a pre-existing Windows-1254
+  file under strict UTF-8 auto-detection, opens it through the explicit codec,
+  restores both it and a RustPad-saved Windows-1254 tab in a fresh launch with
+  the recorded encoding (not parked), and saves an edit byte-exact.
+- `t066_live_split_readonly_and_watchers` — verifies split panes share one
+  buffer/undo history/watcher/journal record with independent cursor and
+  scrolling, enforces read-only for paste/Replace All/Save/encoding conversion
+  in all panes and for read-only files on disk, distinguishes self-saves from
+  external clean reloads and dirty conflicts, rechecks Save As targets, and
+  follows a log with incomplete UTF-8, pause/resume, rotation, bounded
+  retention and cancellable stop.
+- `t066_live_stopped_log_does_not_overwrite_source` — follows a stationary
+  5200-line log beyond the retained line budget, stops through the real
+  actions, and proves that ordinary Save cannot write the retained tail over
+  the log (its bytes stay identical). The detached snapshot is journaled
+  without the log path, and it can be saved deliberately to a new file. A
+  stopped view of a short log that was not trimmed stays attached to its file.
+  The test is in [tests/releases/v04/follow_save.rs](tests/releases/v04/follow_save.rs).
+
+The earlier T051 v0.3 release tests remain in
+[tests/releases/v03/mod.rs](tests/releases/v03/mod.rs), run through
+`crates/app/tests/release_v03.rs`:
 
 - `t051_live_selection_and_regex` — real shell shortcuts, selection-scoped
   literal navigation, regex Replace All with captures and one-step undo,
@@ -246,12 +370,14 @@ through `crates/app/tests/release_v03.rs`:
 
 The T042/T050 reference corpus under [fixtures/search/](fixtures/search/) is
 verified without modifying checked-in fixtures; large stress trees are generated
-only in temporary directories. The earlier T047 preview, T048 safe folder
-writer and T044 open-tab model unit tests remain in the workspace. The full
-pipeline is [scripts/ci/check.sh](scripts/ci/check.sh) (also run by
+only in temporary directories. The T064 recovery race suite, T065 session and
+file integration tests, earlier T047 preview, T048 safe folder writer and T044
+open-tab model unit tests remain in the workspace. The full pipeline is
+[scripts/ci/check.sh](scripts/ci/check.sh) (also run by
 [.github/workflows/ci.yml](.github/workflows/ci.yml)): formatting, Clippy with
 warnings denied, workspace tests under Xvfb, release build, the `--self-test`
-probe and the GTK prototype probe.
+probe and the GTK prototype probe. Release details and the recorded journal
+interval are in [docs/release-notes-v0.4.md](docs/release-notes-v0.4.md).
 
 ```bash
 sudo apt install xvfb xauth dbus-x11
@@ -290,7 +416,24 @@ dedicated GTK thread. They are not a physical desktop session.
   limits; a pathological pattern reports a work-limit error (or is excluded
   from a folder preview) rather than running without bound. Multi-scalar
   literal case folds such as `ß`/`ss` are not applied.
+- Encoding, split-view, read-only, folder-workspace and log-follow commands
+  are available from the **File > Encoding**, **File > Read-Only Mode**,
+  **View > Split**, **View > Folder Panel / Open Folder…** and **Tools >
+  Follow Log** menus; apart from **File > Reopen Closed File** (`Ctrl+Shift+T`)
+  they do not have default keyboard shortcuts yet. Folder search and replace
+  still starts from the dialog's folder scope rather than a separate command.
+- Auto-detection deliberately does not guess single-byte codecs: a clean
+  Windows-1254 (or other BOM-less) file is opened explicitly with **File >
+  Encoding > Open with Encoding > Windows-1254** (or
+  `Shell::open_path_with_encoding`). Clean tabs then restore with that recorded
+  encoding; dirty or recovered drafts also record and restore their encoding.
+- Recovery content is kept until the document is saved or deliberately
+  discarded. There is no separate in-app browser for older bounded journal
+  revisions or backups; those stay in the private profile.
+- The session profile is single-writer. Launching a second instance shows a
+  notice and continues without session recording for that window.
 
-See [docs/ubuntu.md](docs/ubuntu.md), [docs/selection.md](docs/selection.md),
+See [docs/ubuntu.md](docs/ubuntu.md), [docs/release-notes-v0.4.md](docs/release-notes-v0.4.md),
+[docs/selection.md](docs/selection.md),
 [fixtures/search/README.md](fixtures/search/README.md) and
 [docs/engine.md](docs/engine.md) for implementation and verification details.

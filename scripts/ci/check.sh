@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# RustPad v0.3 — repeatable build and virtual-display GUI test runner.
+# RustPad v0.4 — repeatable build and virtual-display GUI test runner.
 #
 # Usage:
 #   bash scripts/ci/check.sh          # Full CI pipeline
@@ -34,7 +34,7 @@ EXIT_CODE=0
 # otherwise the existing DISPLAY (fails clearly if there is none).
 with_display() {
     if command -v xvfb-run &>/dev/null; then
-        xvfb-run -a "$@"
+        xvfb-run -a -s "-noreset -screen 0 1280x800x24" "$@"
     elif [[ -n "${DISPLAY:-}" ]]; then
         "$@"
     else

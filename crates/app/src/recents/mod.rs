@@ -27,12 +27,14 @@
 //! entries are valid. Writes go through a temporary file in the same directory
 //! and an atomic rename; a failed write leaves the previous history intact.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+
+use crate::encoding::{parse_encoding_label, remembered_encoding, Encoding};
 
 mod wiring;
 
@@ -233,6 +235,8 @@ impl RecentEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecentFiles {
     entries: Vec<PathBuf>,
+    /// Explicit codec encoding last used to open each path, if any.
+    encodings: HashMap<PathBuf, Encoding>,
     limit: usize,
     store_path: Option<PathBuf>,
     last_error: Option<String>,
@@ -254,6 +258,7 @@ impl RecentFiles {
     pub fn with_limit(limit: usize) -> Self {
         Self {
             entries: Vec::new(),
+            encodings: HashMap::new(),
             limit: limit.max(1),
             store_path: None,
             last_error: None,
@@ -285,12 +290,15 @@ impl RecentFiles {
             if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some(raw) = decode_record(line) else {
+            let Some((raw, encoding)) = decode_record(line) else {
                 continue;
             };
             let path = normalize_lexical(&raw);
             if path.as_os_str().is_empty() || !seen.insert(path.clone()) {
                 continue;
+            }
+            if let Some(encoding) = encoding {
+                list.encodings.insert(path.clone(), encoding);
             }
             list.entries.push(path);
             if list.entries.len() >= list.limit {
@@ -337,6 +345,7 @@ impl RecentFiles {
         self.limit = limit;
         let before = self.entries.len();
         self.entries.truncate(self.limit);
+        self.encodings.retain(|key, _| self.entries.contains(key));
         if self.entries.len() != before {
             self.persist_best_effort();
         }
@@ -360,6 +369,18 @@ impl RecentFiles {
         &self.entries
     }
 
+    /// The explicit codec encoding remembered for `path`, if one was recorded.
+    pub fn encoding_for(&self, path: &Path) -> Option<Encoding> {
+        let key = normalize_path(path);
+        let lexical = normalize_lexical(path);
+        let entry = self.entries.iter().find(|entry| {
+            entry.as_path() == key.as_path()
+                || entry.as_path() == path
+                || entry.as_path() == lexical.as_path()
+        })?;
+        self.encodings.get(entry).copied()
+    }
+
     /// Display rows, most recent first, with availability checked on demand.
     pub fn items(&self) -> Vec<RecentEntry> {
         self.entries
@@ -374,7 +395,7 @@ impl RecentFiles {
 
     pub fn contains(&self, path: &Path) -> bool {
         let key = normalize_path(path);
-        self.entries.iter().any(|entry| *entry == key)
+        self.entries.contains(&key)
     }
 
     pub fn position(&self, path: &Path) -> Option<usize> {
@@ -415,6 +436,34 @@ impl RecentFiles {
         self.entries.retain(|existing| *existing != path);
         self.entries.insert(0, path);
         self.entries.truncate(self.limit);
+        self.encodings.retain(|key, _| self.entries.contains(key));
+        self.persist_best_effort();
+        true
+    }
+
+    /// Remember `path` with the codec encoding it was opened/saved with.
+    /// Passing `None` clears any previously remembered encoding for the path.
+    pub fn record_with_encoding(
+        &mut self,
+        path: impl AsRef<Path>,
+        encoding: Option<Encoding>,
+    ) -> bool {
+        let path = normalize_path(path.as_ref());
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        self.entries.retain(|existing| *existing != path);
+        self.entries.insert(0, path.clone());
+        match encoding.and_then(remembered_encoding) {
+            Some(encoding) => {
+                self.encodings.insert(path, encoding);
+            }
+            None => {
+                self.encodings.remove(&path);
+            }
+        }
+        self.entries.truncate(self.limit);
+        self.encodings.retain(|key, _| self.entries.contains(key));
         self.persist_best_effort();
         true
     }
@@ -483,6 +532,9 @@ impl RecentFiles {
         if self.entries.len() == before {
             return false;
         }
+        self.encodings.remove(&key);
+        self.encodings.remove(path);
+        self.encodings.retain(|key, _| self.entries.contains(key));
         self.persist_best_effort();
         true
     }
@@ -493,6 +545,7 @@ impl RecentFiles {
             return None;
         }
         let removed = self.entries.remove(index);
+        self.encodings.remove(&removed);
         self.persist_best_effort();
         Some(removed)
     }
@@ -506,6 +559,7 @@ impl RecentFiles {
             if is_available(&path) {
                 kept.push(path);
             } else {
+                self.encodings.remove(&path);
                 removed.push(path);
             }
         }
@@ -524,6 +578,7 @@ impl RecentFiles {
     /// Forget every entry and persist the empty history.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.encodings.clear();
         self.persist_best_effort();
     }
 
@@ -536,7 +591,7 @@ impl RecentFiles {
                 "no recent-files store path is attached",
             )
         })?;
-        write_recent_file(path, &self.entries)
+        write_recent_file(path, &self.entries, &self.encodings)
     }
 
     /// Attach `path` as the store path and immediately save the list there.
@@ -566,6 +621,8 @@ impl RecentFiles {
         let reloaded = Self::load(&path)?;
         self.entries = reloaded.entries;
         self.entries.truncate(limit);
+        self.encodings = reloaded.encodings;
+        self.encodings.retain(|key, _| self.entries.contains(key));
         self.last_error = reloaded.last_error;
         Ok(())
     }
@@ -586,13 +643,24 @@ impl RecentFiles {
 pub struct ClosedFile {
     pub path: PathBuf,
     pub title: String,
+    /// The codec encoding the tab used when it was closed, if known.
+    pub encoding: Option<Encoding>,
 }
 
 impl ClosedFile {
     pub fn new(path: impl AsRef<Path>) -> Self {
         let path = normalize_path(path.as_ref());
         let title = display_label(&path);
-        Self { path, title }
+        Self {
+            path,
+            title,
+            encoding: None,
+        }
+    }
+
+    pub fn with_encoding(mut self, encoding: Option<Encoding>) -> Self {
+        self.encoding = encoding.and_then(remembered_encoding);
+        self
     }
 }
 
@@ -654,6 +722,36 @@ impl ReopenStack {
         if closed.path.as_os_str().is_empty() {
             return false;
         }
+        self.closed.retain(|existing| existing.path != closed.path);
+        self.closed.insert(0, closed);
+        self.closed.truncate(self.limit);
+        true
+    }
+
+    /// Remember `path` as just closed together with the codec encoding the
+    /// tab used, so Reopen Closed can decode it again.
+    pub fn record_with_encoding(
+        &mut self,
+        path: impl AsRef<Path>,
+        encoding: Option<Encoding>,
+    ) -> bool {
+        let closed = ClosedFile::new(path).with_encoding(encoding);
+        if closed.path.as_os_str().is_empty() {
+            return false;
+        }
+        self.closed.retain(|existing| existing.path != closed.path);
+        self.closed.insert(0, closed);
+        self.closed.truncate(self.limit);
+        true
+    }
+
+    /// Put an already-taken entry back at the front of the stack (used when a
+    /// reopen attempt fails so the closed entry is not lost).
+    pub fn restore(&mut self, mut closed: ClosedFile) -> bool {
+        if closed.path.as_os_str().is_empty() {
+            return false;
+        }
+        closed.encoding = closed.encoding.and_then(remembered_encoding);
         self.closed.retain(|existing| existing.path != closed.path);
         self.closed.insert(0, closed);
         self.closed.truncate(self.limit);
@@ -794,6 +892,10 @@ impl Recents {
         self.recent.entries()
     }
 
+    pub fn encoding_for(&self, path: &Path) -> Option<Encoding> {
+        self.recent.encoding_for(path)
+    }
+
     pub fn items(&self) -> Vec<RecentEntry> {
         self.recent.items()
     }
@@ -808,6 +910,14 @@ impl Recents {
 
     pub fn record(&mut self, path: impl AsRef<Path>) -> bool {
         self.recent.record(path)
+    }
+
+    pub fn record_with_encoding(
+        &mut self,
+        path: impl AsRef<Path>,
+        encoding: Option<Encoding>,
+    ) -> bool {
+        self.recent.record_with_encoding(path, encoding)
     }
 
     pub fn note_opened(&mut self, path: impl AsRef<Path>) -> bool {
@@ -858,6 +968,19 @@ impl Recents {
         self.closed.record(path)
     }
 
+    pub fn record_closed_with_encoding(
+        &mut self,
+        path: impl AsRef<Path>,
+        encoding: Option<Encoding>,
+    ) -> bool {
+        self.closed.record_with_encoding(path, encoding)
+    }
+
+    /// Restore an already-taken closed entry to the front of the stack.
+    pub fn restore_closed(&mut self, closed: ClosedFile) -> bool {
+        self.closed.restore(closed)
+    }
+
     pub fn closed_entries(&self) -> Vec<ClosedFile> {
         self.closed.entries()
     }
@@ -892,7 +1015,8 @@ impl Recents {
             }
             match open(&closed.path) {
                 Ok(value) => {
-                    self.recent.record(&closed.path);
+                    self.recent
+                        .record_with_encoding(&closed.path, closed.encoding);
                     return Ok(value);
                 }
                 Err(error) => {
@@ -917,7 +1041,8 @@ impl Recents {
                 skipped.push(closed.path);
                 continue;
             }
-            self.recent.record(&closed.path);
+            self.recent
+                .record_with_encoding(&closed.path, closed.encoding);
             return Ok(closed.path);
         }
     }
@@ -956,7 +1081,7 @@ fn hex_to_path(text: &str) -> Option<PathBuf> {
         return None;
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         bytes.push(((high << 4) | low) as u8);
@@ -972,20 +1097,30 @@ fn hex_to_path(text: &str) -> Option<PathBuf> {
     }
 }
 
-fn decode_record(line: &str) -> Option<PathBuf> {
-    let (version, encoded) = line.split_once('\t')?;
+fn decode_record(line: &str) -> Option<(PathBuf, Option<Encoding>)> {
+    let mut parts = line.split('\t');
+    let version = parts.next()?;
     if version != "1" {
         return None;
     }
-    hex_to_path(encoded.trim())
+    let path = hex_to_path(parts.next()?.trim())?;
+    let encoding = parts
+        .next()
+        .and_then(|label| parse_encoding_label(label.trim()))
+        .and_then(remembered_encoding);
+    Some((path, encoding))
 }
 
-fn encode_history(entries: &[PathBuf]) -> String {
+fn encode_history(entries: &[PathBuf], encodings: &HashMap<PathBuf, Encoding>) -> String {
     let mut text = String::from(HEADER);
     text.push('\n');
     for entry in entries {
         text.push_str("1\t");
         text.push_str(&path_to_hex(entry));
+        if let Some(encoding) = encodings.get(entry).copied() {
+            text.push('\t');
+            text.push_str(encoding.label());
+        }
         text.push('\n');
     }
     text
@@ -1007,9 +1142,13 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_recent_file(path: &Path, entries: &[PathBuf]) -> io::Result<()> {
+fn write_recent_file(
+    path: &Path,
+    entries: &[PathBuf],
+    encodings: &HashMap<PathBuf, Encoding>,
+) -> io::Result<()> {
     ensure_parent_dir(path)?;
-    let text = encode_history(entries);
+    let text = encode_history(entries, encodings);
     rustpad_storage::files::replace(path, text.as_bytes(), |file, bytes| file.write_all(bytes))
         .map_err(|error| match error {
             rustpad_storage::StorageError::Io(error) => error,

@@ -53,6 +53,7 @@ use rustpad_search::replace_files::{
 };
 use rustpad_search::walk::{open_candidate_file, SkipReason, WalkResult, DEFAULT_MAX_FILE_SIZE};
 use rustpad_search::{literal, regex, Cancellation, SearchError, SearchQuery};
+use rustpad_storage::codec::{DecodedText, Encoding as CodecEncoding};
 use rustpad_storage::{FileFormat, LoadedText, StorageError};
 
 pub use hunks::{apply_edits, build_hunks, count_line_breaks, Hunk, PlannedEdit};
@@ -127,6 +128,9 @@ pub struct OpenBuffer {
     pub dirty: bool,
     /// Buffer text snapshot (no BOM, original line endings).
     pub text: String,
+    /// The codec the clean tab decoded the file with (for example an explicit
+    /// Windows-1254 choice on an ASCII-compatible file).
+    pub encoding: CodecEncoding,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,6 +231,7 @@ pub struct PreviewFile {
     label: String,
     fingerprint: TargetFingerprint,
     format: FileFormat,
+    encoding: CodecEncoding,
     open_version: Option<Version>,
     open_versions: Vec<Version>,
     edits: Vec<PlannedEdit>,
@@ -252,6 +257,12 @@ impl PreviewFile {
     /// Encoding and line endings to preserve when writing.
     pub fn format(&self) -> FileFormat {
         self.format
+    }
+
+    /// The document codec the plan was built with and the writer must
+    /// preserve (including explicit Windows-1254 or BOM-less UTF-16).
+    pub fn encoding(&self) -> CodecEncoding {
+        self.encoding
     }
 
     /// Version of the first clean open tab for this file, if any.
@@ -296,6 +307,13 @@ impl PreviewFile {
             .iter()
             .map(|edit| FileEdit::new(edit.range.clone(), edit.replacement.clone()))
             .collect();
+        let explicit_codec = match self.encoding {
+            CodecEncoding::Utf8
+            | CodecEncoding::Utf8Bom
+            | CodecEncoding::Utf16LeBom
+            | CodecEncoding::Utf16BeBom => None,
+            other => Some(other),
+        };
         let mut approved = ApprovedFile::new(
             self.path.clone(),
             self.fingerprint.content(),
@@ -303,6 +321,7 @@ impl PreviewFile {
             edits,
         )
         .with_identity(self.fingerprint.identity)
+        .with_codec_encoding(explicit_codec)
         .with_selected(self.selected);
         if self.open_versions.is_empty() {
             approved = approved.with_open_version(self.open_version);
@@ -318,8 +337,8 @@ impl PreviewFile {
         if !TargetFingerprint::of_bytes(bytes, None).same_content(&self.fingerprint) {
             return None;
         }
-        let loaded = LoadedText::from_bytes(bytes).ok()?;
-        Some(apply_edits(&loaded.text, &self.edits))
+        let decoded = DecodedText::decode_explicit(bytes, self.encoding).ok()?;
+        Some(apply_edits(&decoded.text, &self.edits))
     }
 }
 
@@ -663,6 +682,41 @@ fn plan_edits(
         .collect())
 }
 
+/// Decode the verified target bytes with the clean open tab's selected codec
+/// when there is one, or with the legacy BOM/UTF-8 rules for a closed file.
+/// Returns the codec, decoded text and legacy format metadata.
+fn decode_target(
+    bytes: &[u8],
+    buffers: &[&OpenBuffer],
+) -> Result<(CodecEncoding, String, FileFormat), ExclusionReason> {
+    if let Some(first) = buffers.first() {
+        let encoding = first.encoding;
+        if buffers.iter().any(|buffer| buffer.encoding != encoding) {
+            return Err(ExclusionReason::UnsupportedEncoding(
+                "open documents use different encodings".to_owned(),
+            ));
+        }
+        let decoded = DecodedText::decode_explicit(bytes, encoding)
+            .map_err(|error| ExclusionReason::UnsupportedEncoding(error.to_string()))?;
+        let format = crate::encoding::legacy_format_for(encoding, &decoded.text);
+        Ok((encoding, decoded.text, format))
+    } else {
+        let loaded = LoadedText::from_bytes(bytes).map_err(|error| match error {
+            StorageError::InvalidEncoding { .. } => {
+                ExclusionReason::UnsupportedEncoding(error.to_string())
+            }
+            error => ExclusionReason::Unreadable(error.to_string()),
+        })?;
+        let encoding = match loaded.format.encoding {
+            rustpad_storage::Encoding::Utf8 => CodecEncoding::Utf8,
+            rustpad_storage::Encoding::Utf8Bom => CodecEncoding::Utf8Bom,
+            rustpad_storage::Encoding::Utf16LeBom => CodecEncoding::Utf16LeBom,
+            rustpad_storage::Encoding::Utf16BeBom => CodecEncoding::Utf16BeBom,
+        };
+        Ok((encoding, loaded.text, loaded.format))
+    }
+}
+
 /// Build a read-only replacement preview. Errors are query-level
 /// (`InvalidQuery`, `InvalidReplacement`) or `Cancelled`; per-file problems
 /// become exclusions.
@@ -773,32 +827,24 @@ pub fn build_preview(
                 continue;
             }
         };
-        let loaded = match LoadedText::from_bytes(&bytes) {
-            Ok(loaded) => loaded,
-            Err(error @ StorageError::InvalidEncoding { .. }) => {
-                exclude(ExclusionReason::UnsupportedEncoding(error.to_string()));
-                continue;
-            }
-            Err(error) => {
-                exclude(ExclusionReason::Unreadable(error.to_string()));
+        let (encoding, text, format) = match decode_target(&bytes, &buffers) {
+            Ok(decoded) => decoded,
+            Err(reason) => {
+                exclude(reason);
                 continue;
             }
         };
-        if loaded.text.contains('\0') {
+        if text.contains('\0') {
             exclude(ExclusionReason::Binary);
             continue;
         }
-        if let Some(buffer) = buffers
-            .iter()
-            .copied()
-            .find(|buffer| buffer.text != loaded.text)
-        {
+        if let Some(buffer) = buffers.iter().copied().find(|buffer| buffer.text != text) {
             exclude(ExclusionReason::ChangedOnDisk {
                 version: buffer.version,
             });
             continue;
         }
-        let edits = match plan_edits(&loaded.text, request, compiled.as_ref(), cancel) {
+        let edits = match plan_edits(&text, request, compiled.as_ref(), cancel) {
             Ok(edits) => edits,
             Err(SearchError::MatchLimit) => {
                 exclude(ExclusionReason::WorkLimit);
@@ -810,12 +856,13 @@ pub fn build_preview(
             preview.unchanged.push(path);
             continue;
         }
-        let hunks = build_hunks(&loaded.text, &edits);
+        let hunks = build_hunks(&text, &edits);
         preview.files.push(PreviewFile {
             label: label_for(&path, request.root.as_deref()),
             path,
             fingerprint,
-            format: loaded.format,
+            format,
+            encoding,
             open_version: buffers.first().map(|buffer| buffer.version),
             open_versions: buffers.iter().map(|buffer| buffer.version).collect(),
             edits,

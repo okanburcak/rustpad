@@ -193,6 +193,11 @@ pub struct DraftMeta {
     pub encoding: Option<String>,
     /// The original file as it was when last loaded or saved.
     pub base: Option<BaseFingerprint>,
+    /// Encoding label the origin file's bytes were decoded with. It differs
+    /// from `encoding` while an unsaved "Save with Encoding" conversion is
+    /// pending; the disk copy must keep being read with this codec. `None`
+    /// for records written before v0.4 recorded it.
+    pub disk_encoding: Option<String>,
 }
 
 impl DraftMeta {
@@ -210,6 +215,7 @@ impl DraftMeta {
             origin: Some(path),
             title: title.into(),
             encoding: None,
+            disk_encoding: None,
         }
     }
 }
@@ -485,6 +491,10 @@ impl Digest {
             meta: meta.clone(),
         }
     }
+
+    fn same_text(&self, other: &Digest) -> bool {
+        self.crc == other.crc && self.fnv == other.fnv && self.len == other.len
+    }
 }
 
 #[derive(Default)]
@@ -493,10 +503,18 @@ struct DraftIndex {
     last_revision: JournalRevision,
     last_source: Option<u64>,
     last_digest: Option<Digest>,
+    /// Digest of the newest revision covered by a save, kept after the
+    /// covered records are removed. It lets a metadata-only update at the
+    /// saved editor revision (encoding, BOM, base fingerprint, rename) be
+    /// distinguished from an unchanged resubmission of the saved text.
+    saved_digest: Option<Digest>,
     /// `(journal revision, editor revision)` written by this process.
     session: Vec<(JournalRevision, u64)>,
     saved_through: Option<u64>,
-    discarded: bool,
+    /// Editor revisions at or below this value were deliberately discarded;
+    /// late writes for them are ignored. Newer editor revisions (edits made
+    /// after the discard) are journaled again.
+    discarded_through: Option<u64>,
 }
 
 #[derive(Default)]
@@ -584,23 +602,51 @@ impl Journal {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let index = self.index(inner, id)?;
-        if index.discarded {
+        if index
+            .discarded_through
+            .is_some_and(|discarded| source_revision <= discarded)
+        {
             return Ok(SnapshotOutcome::Skipped(SkipReason::Discarded));
         }
-        if index
-            .saved_through
-            .is_some_and(|saved| source_revision <= saved)
-        {
-            return Ok(SnapshotOutcome::Skipped(SkipReason::AlreadySaved));
-        }
-        if index
-            .last_source
-            .is_some_and(|last| source_revision <= last)
-        {
-            return Ok(SnapshotOutcome::Skipped(SkipReason::Stale));
-        }
         let digest = Digest::of(meta, text);
-        if index.last_digest.as_ref() == Some(&digest) {
+        let not_older = index.last_source.is_none_or(|last| source_revision >= last);
+        // Encoding/BOM conversions, conflict base updates and rename rebinds
+        // change only the draft metadata; the editor revision stays the same.
+        // Such a metadata-only update must still be journaled even when the
+        // edit revision was just saved or already recorded. A text change at
+        // the same revision remains stale.
+        let metadata_only = not_older
+            && (index
+                .last_digest
+                .as_ref()
+                .is_some_and(|last| last.same_text(&digest) && &last.meta != meta)
+                || index
+                    .saved_digest
+                    .as_ref()
+                    .is_some_and(|saved| saved.same_text(&digest) && &saved.meta != meta));
+        // A save that had no journal record at all (for example a clean file
+        // saved unchanged, then converted for save) has no previous digest to
+        // compare with. The revision can still need protection.
+        let fresh_saved_revision = index.last_digest.is_none()
+            && index.saved_digest.is_none()
+            && index.saved_through == Some(source_revision)
+            && not_older;
+        let allow_update = metadata_only || fresh_saved_revision;
+        if !allow_update {
+            if index
+                .saved_through
+                .is_some_and(|saved| source_revision <= saved)
+            {
+                return Ok(SnapshotOutcome::Skipped(SkipReason::AlreadySaved));
+            }
+            if index
+                .last_source
+                .is_some_and(|last| source_revision <= last)
+            {
+                return Ok(SnapshotOutcome::Skipped(SkipReason::Stale));
+            }
+        }
+        if !allow_update && index.last_digest.as_ref() == Some(&digest) {
             index.last_source = Some(source_revision);
             if let Some(entry) = index.session.last_mut() {
                 entry.1 = source_revision;
@@ -755,6 +801,29 @@ impl Journal {
         id: DraftId,
         saved_source_revision: u64,
     ) -> Result<SaveCleanup, JournalError> {
+        self.mark_saved_impl(id, saved_source_revision, None)
+    }
+
+    /// Like [`Journal::mark_saved`], also recording the metadata and text
+    /// that was actually written to disk. This lets a later metadata-only
+    /// update at the same editor revision (for example Save with Encoding
+    /// right after a save) be journaled without re-journaling unchanged text.
+    pub fn mark_saved_snapshot(
+        &self,
+        id: DraftId,
+        saved_source_revision: u64,
+        meta: &DraftMeta,
+        text: &str,
+    ) -> Result<SaveCleanup, JournalError> {
+        self.mark_saved_impl(id, saved_source_revision, Some(Digest::of(meta, text)))
+    }
+
+    fn mark_saved_impl(
+        &self,
+        id: DraftId,
+        saved_source_revision: u64,
+        saved_digest: Option<Digest>,
+    ) -> Result<SaveCleanup, JournalError> {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let (saved, session) = {
@@ -774,6 +843,13 @@ impl Journal {
                     .get(&f.revision)
                     .is_none_or(|source| *source <= saved)
             });
+        let saved_digest = saved_digest.or_else(|| {
+            obsolete.iter().rev().find_map(|file| {
+                read_snapshot(id, file.revision, &file.path)
+                    .ok()
+                    .map(|snapshot| Digest::of(&snapshot.meta, &snapshot.text))
+            })
+        });
         let mut cleanup = SaveCleanup {
             remaining: live.len(),
             ..SaveCleanup::default()
@@ -807,6 +883,9 @@ impl Journal {
             if !live_revisions.contains(&index.last_revision) {
                 index.last_digest = None;
             }
+            if let Some(digest) = saved_digest {
+                index.saved_digest = Some(digest);
+            }
         }
         if live.is_empty() {
             // The saved file supersedes damaged leftovers as well.
@@ -833,11 +912,25 @@ impl Journal {
     /// The user deliberately threw away this draft. All its revisions,
     /// including quarantined ones, are deleted and late writes are ignored.
     pub fn discard(&self, id: DraftId) -> Result<(), JournalError> {
+        self.discard_through(id, u64::MAX)
+    }
+
+    /// The user deliberately threw away this draft as of editor revision
+    /// `source_revision`. All its revisions on disk are deleted and late
+    /// writes for that revision or older are ignored, but edits made after
+    /// the discard (a higher editor revision) are protected again.
+    pub fn discard_through(&self, id: DraftId, source_revision: u64) -> Result<(), JournalError> {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let index = self.index(inner, id)?;
-        index.discarded = true;
+        index.discarded_through = Some(
+            index
+                .discarded_through
+                .map_or(source_revision, |d| d.max(source_revision)),
+        );
         index.last_digest = None;
+        index.saved_digest = None;
+        index.last_source = None;
         index.session.clear();
         let dir = self.draft_dir(id);
         match fs::remove_dir_all(&dir) {
@@ -885,16 +978,13 @@ impl Journal {
         inner: &'a mut Inner,
         id: DraftId,
     ) -> Result<&'a mut DraftIndex, JournalError> {
-        if !inner.drafts.contains_key(&id) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = inner.drafts.entry(id) {
             let dir = self.draft_dir(id);
             let listing = scan_draft_dir(&dir).at(&dir)?;
-            inner.drafts.insert(
-                id,
-                DraftIndex {
-                    last_revision: listing.highest,
-                    ..DraftIndex::default()
-                },
-            );
+            entry.insert(DraftIndex {
+                last_revision: listing.highest,
+                ..DraftIndex::default()
+            });
         }
         Ok(inner.drafts.get_mut(&id).expect("index was just loaded"))
     }

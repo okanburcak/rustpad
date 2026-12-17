@@ -371,7 +371,7 @@ impl FindDialog {
             // Only overwrite when the model differs, so the entry never
             // rewrites a path while the user is typing it.
             let shown = self.folder_entry.text();
-            let shown = (!shown.is_empty()).then(|| PathBuf::from(shown.as_str()));
+            let shown = (!shown.is_empty()).then_some(PathBuf::from(shown.as_str()));
             if shown.as_ref() != model.folder() {
                 let folder_text = model
                     .folder()
@@ -427,7 +427,7 @@ impl FindDialog {
         self.folder_entry.connect_changed(move |entry| {
             with(&weak, |dialog| {
                 let text = entry.text();
-                let folder = (!text.is_empty()).then(|| PathBuf::from(text.as_str()));
+                let folder = (!text.is_empty()).then_some(PathBuf::from(text.as_str()));
                 dialog.model.borrow_mut().set_folder(folder);
             });
         });

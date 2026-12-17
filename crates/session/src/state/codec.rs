@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! RustPad-Workspace 2
-//! layout<TAB>split=none|h|v<TAB>ratio=500<TAB>secondary=<key>|-<TAB>focus=0|1<TAB>win=<w>,<h>,<0|1>|-
-//! tab<TAB>key=<n><TAB>path=<esc><TAB>title=<esc><TAB>lang=auto|plain|id:<esc><TAB>view=<c>,<a|->,<line>,<px>[<TAB>view2=...]<TAB>bm=<l>,<l><TAB>stamp=<dev>,<ino>,<len>,<sec>,<nsec>
+//! layout<TAB>split=none|h|v<TAB>ratio=500<TAB>secondary=<key>|-<TAB>focus=0|1<TAB>win=<w>,<h>,<0|1>|-<TAB>root=<esc>|-
+//! tab<TAB>key=<n><TAB>path=<esc><TAB>title=<esc><TAB>lang=auto|plain|id:<esc><TAB>view=<c>,<a|->,<line>,<px>[<TAB>view2=...][<TAB>split=h|v][<TAB>ratio=<permille>]<TAB>bm=<l>,<l><TAB>stamp=<dev>,<ino>,<len>,<sec>,<nsec>
 //! parked<TAB>after=<key>|-<TAB>reason=<esc><TAB><tab fields>
 //! active<TAB>key=<key>|-
 //! end<TAB>records=<n><TAB>fnv=<hex fnv-1a 64 of every preceding byte>
@@ -105,6 +105,12 @@ pub fn encode(state: &WorkspaceState) -> Vec<u8> {
         |w| format!("{},{},{}", w.width, w.height, u8::from(w.maximized)),
     );
     push_field(&mut out, "win", &win);
+    let root = state
+        .workspace_root
+        .as_ref()
+        .map(|path| escape(path.as_os_str().as_bytes()))
+        .unwrap_or_else(|| "-".to_owned());
+    push_field(&mut out, "root", &root);
     out.push('\n');
     records += 1;
 
@@ -137,6 +143,9 @@ fn write_tab(out: &mut String, tab: &TabState) {
     if let Some(path) = &tab.path {
         push_field(out, "path", &escape(path.as_os_str().as_bytes()));
     }
+    if let Some(encoding) = &tab.encoding {
+        push_field(out, "enc", &escape(encoding.as_bytes()));
+    }
     push_field(out, "title", &escape(tab.title.as_bytes()));
     let lang = match &tab.language {
         LanguageChoice::Auto => "auto".to_owned(),
@@ -147,6 +156,14 @@ fn write_tab(out: &mut String, tab: &TabState) {
     push_field(out, "view", &view_value(&tab.primary));
     if let Some(view) = &tab.secondary {
         push_field(out, "view2", &view_value(view));
+    }
+    match tab.split {
+        SplitOrientation::None => {}
+        SplitOrientation::Horizontal => push_field(out, "split", "h"),
+        SplitOrientation::Vertical => push_field(out, "split", "v"),
+    }
+    if let Some(ratio) = tab.split_ratio {
+        push_field(out, "ratio", &ratio.to_string());
     }
     let bookmarks: Vec<String> = tab.bookmarks.iter().map(u64::to_string).collect();
     push_field(out, "bm", &bookmarks.join(","));
@@ -313,7 +330,9 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, DecodeError> {
             "layout" => {
                 records += 1;
                 has_layout = true;
-                state.layout = parse_layout(&get, &mut problems);
+                let (layout, workspace_root) = parse_layout(&get, &mut problems);
+                state.layout = layout;
+                state.workspace_root = workspace_root;
             }
             "tab" | "parked" => {
                 records += 1;
@@ -425,9 +444,18 @@ fn parse_opt_key(value: Option<&str>, what: &str, problems: &mut Vec<String>) ->
 fn parse_layout<'a>(
     get: &dyn Fn(&str) -> Option<&'a str>,
     problems: &mut Vec<String>,
-) -> ViewLayout {
-    let mut layout = ViewLayout::default();
-    layout.split = match get("split") {
+) -> (ViewLayout, Option<PathBuf>) {
+    let workspace_root = match get("root") {
+        None | Some("-") => None,
+        Some(value) => match unescape(value) {
+            Some(bytes) if !bytes.is_empty() => Some(PathBuf::from(OsStr::from_bytes(&bytes))),
+            _ => {
+                problems.push("the folder workspace path is unreadable and was ignored".to_owned());
+                None
+            }
+        },
+    };
+    let split = match get("split") {
         None | Some("none") => SplitOrientation::None,
         Some("h") => SplitOrientation::Horizontal,
         Some("v") => SplitOrientation::Vertical,
@@ -436,15 +464,19 @@ fn parse_layout<'a>(
             SplitOrientation::None
         }
     };
-    if let Some(v) = get("ratio") {
-        match v.parse::<u16>() {
-            Ok(r) => layout.ratio_permille = r,
-            Err(_) => problems.push("invalid split ratio".to_owned()),
-        }
-    }
-    layout.secondary = parse_opt_key(get("secondary"), "secondary tab", problems);
-    layout.focus_secondary = get("focus") == Some("1");
-    layout.window = match get("win") {
+    let ratio_permille = match get("ratio") {
+        Some(v) => match v.parse::<u16>() {
+            Ok(r) => r,
+            Err(_) => {
+                problems.push("invalid split ratio".to_owned());
+                ViewLayout::default().ratio_permille
+            }
+        },
+        None => ViewLayout::default().ratio_permille,
+    };
+    let secondary = parse_opt_key(get("secondary"), "secondary tab", problems);
+    let focus_secondary = get("focus") == Some("1");
+    let window = match get("win") {
         None | Some("-") => None,
         Some(v) => {
             let parts: Vec<&str> = v.split(',').collect();
@@ -467,7 +499,16 @@ fn parse_layout<'a>(
             }
         }
     };
-    layout
+    (
+        ViewLayout {
+            split,
+            ratio_permille,
+            secondary,
+            focus_secondary,
+            window,
+        },
+        workspace_root,
+    )
 }
 
 /// `None` only when the record's path is unreadable.
@@ -492,6 +533,16 @@ fn parse_tab<'a>(
             problems.push("missing or invalid tab key; a new key was assigned".to_owned());
             None
         }
+    };
+    let encoding = match get("enc") {
+        None => None,
+        Some(v) => match unescape(v).and_then(|b| String::from_utf8(b).ok()) {
+            Some(label) if !label.is_empty() => Some(label),
+            _ => {
+                problems.push("unreadable encoding label ignored".to_owned());
+                None
+            }
+        },
     };
     let title = match get("title") {
         Some(v) => match unescape(v).and_then(|b| String::from_utf8(b).ok()) {
@@ -537,6 +588,30 @@ fn parse_tab<'a>(
             ViewState::default()
         })
     });
+    // Per-tab split layout; absent in snapshots written before it existed,
+    // in which case the restore falls back to the layout record.
+    let split = match get("split") {
+        None | Some("none") => SplitOrientation::None,
+        Some("h") => SplitOrientation::Horizontal,
+        Some("v") => SplitOrientation::Vertical,
+        Some(other) => {
+            problems.push(format!(
+                "invalid tab split \"{}\" ignored",
+                other.escape_debug()
+            ));
+            SplitOrientation::None
+        }
+    };
+    let split_ratio = match get("ratio") {
+        None => None,
+        Some(v) => match v.parse::<u16>() {
+            Ok(ratio) => Some(ratio),
+            Err(_) => {
+                problems.push("invalid tab split ratio ignored".to_owned());
+                None
+            }
+        },
+    };
     let mut bookmarks = Vec::new();
     if let Some(v) = get("bm") {
         for item in v.split(',').filter(|s| !s.is_empty()) {
@@ -561,10 +636,13 @@ fn parse_tab<'a>(
         TabState {
             key: key.unwrap_or(TabKey(0)),
             path,
+            encoding,
             title,
             language,
             primary,
             secondary,
+            split,
+            split_ratio,
             bookmarks,
             stamp,
         },
@@ -731,6 +809,7 @@ fn decode_legacy(bytes: &[u8]) -> Decoded {
         state.tabs.push(TabState {
             key,
             path: tab.path,
+            encoding: None,
             title: tab.title,
             language: tab
                 .language
@@ -738,6 +817,8 @@ fn decode_legacy(bytes: &[u8]) -> Decoded {
                 .map_or(LanguageChoice::Auto, LanguageChoice::from_legacy),
             primary: ViewState::at(tab.cursor_byte),
             secondary: None,
+            split: SplitOrientation::None,
+            split_ratio: None,
             bookmarks: Vec::new(),
             stamp: None,
         });
@@ -872,6 +953,7 @@ mod tests {
                 after: Some(TabKey(7)),
                 reason: "file not found".into(),
             }],
+            workspace_root: Some(PathBuf::from("/home/user/project")),
         }
     }
 
@@ -954,6 +1036,98 @@ mod tests {
         assert!(untitled.key.0 > 20, "fresh key must not collide");
         // The active key no longer exists; normalisation picks a tab and says so.
         assert!(decoded.issues.iter().any(|i| i.contains("active tab")));
+    }
+
+    #[test]
+    fn t066_tab_encoding_round_trips_and_invalid_labels_are_reported() {
+        let mut state = WorkspaceState::default();
+        let mut tab = TabState::file(TabKey(4), "/tmp/turkce.txt");
+        tab.encoding = Some("windows-1254".into());
+        state.tabs.push(tab);
+        state.active = Some(TabKey(4));
+        let bytes = encode(&state);
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains("enc=windows-1254"), "{text}");
+        let decoded = decode(&bytes).unwrap();
+        assert!(decoded.complete, "{:?}", decoded.issues);
+        assert_eq!(
+            decoded.state.tabs[0].encoding.as_deref(),
+            Some("windows-1254")
+        );
+
+        let damaged = text.replace("enc=windows-1254", "enc=%Z");
+        let decoded = decode(damaged.as_bytes()).unwrap();
+        assert_eq!(decoded.state.tabs[0].encoding, None);
+        assert!(decoded
+            .issues
+            .iter()
+            .any(|issue| issue.contains("encoding label")));
+    }
+
+    #[test]
+    fn t066_per_tab_split_layout_round_trips_and_old_snapshots_default() {
+        let mut state = WorkspaceState::default();
+        let mut a = TabState::file(TabKey(1), "/tmp/a.txt");
+        a.secondary = Some(ViewState::at(3));
+        a.split = SplitOrientation::Vertical;
+        a.split_ratio = Some(200);
+        let mut b = TabState::file(TabKey(2), "/tmp/b.txt");
+        b.secondary = Some(ViewState::at(1));
+        b.split = SplitOrientation::Horizontal;
+        b.split_ratio = Some(730);
+        let c = TabState::file(TabKey(3), "/tmp/c.txt");
+        state.tabs = vec![a, b, c];
+        state.active = Some(TabKey(2));
+        state.layout.split = SplitOrientation::Horizontal;
+        // Deliberately different from tab b's own ratio so the text edits
+        // below only touch the tab records.
+        state.layout.ratio_permille = 600;
+        state.layout.secondary = Some(TabKey(2));
+
+        let bytes = encode(&state);
+        let decoded = decode(&bytes).unwrap();
+        assert!(decoded.complete, "{:?}", decoded.issues);
+        assert_eq!(decoded.state, state);
+        let tabs = &decoded.state.tabs;
+        assert_eq!(tabs[0].split, SplitOrientation::Vertical);
+        assert_eq!(tabs[0].split_ratio, Some(200));
+        assert_eq!(tabs[1].split, SplitOrientation::Horizontal);
+        assert_eq!(tabs[1].split_ratio, Some(730));
+        assert_eq!(tabs[2].split, SplitOrientation::None);
+        assert_eq!(tabs[2].split_ratio, None);
+
+        // A snapshot written before per-tab layout has neither field: the
+        // tabs decode as "not recorded" so restore falls back to the layout.
+        let text = String::from_utf8(bytes).unwrap();
+        let old = text
+            .replace("\tsplit=v\tratio=200", "")
+            .replace("\tsplit=h\tratio=730", "");
+        assert!(!old.contains("ratio=200"), "{old}");
+        assert!(old.contains("layout\tsplit=h\tratio=600"), "{old}");
+        let decoded = decode(old.as_bytes()).unwrap();
+        assert!(decoded
+            .state
+            .tabs
+            .iter()
+            .all(|t| t.split == SplitOrientation::None && t.split_ratio.is_none()));
+        assert!(decoded.state.tabs[0].secondary.is_some());
+        assert_eq!(decoded.state.layout.split, SplitOrientation::Horizontal);
+
+        // Damaged per-tab values fall back and are reported; out-of-range
+        // ratios are clamped like the layout ratio.
+        let damaged = text
+            .replace("\tsplit=v\tratio=200", "\tsplit=diagonal\tratio=x")
+            .replace("ratio=730\tbm", "ratio=5000\tbm");
+        let decoded = decode(damaged.as_bytes()).unwrap();
+        assert!(!decoded.complete);
+        assert_eq!(decoded.state.tabs[0].split, SplitOrientation::None);
+        assert_eq!(decoded.state.tabs[0].split_ratio, None);
+        assert_eq!(decoded.state.tabs[1].split_ratio, Some(950));
+        assert!(decoded
+            .issues
+            .iter()
+            .any(|i| i.contains("tab split \"diagonal\"")));
+        assert!(decoded.issues.iter().any(|i| i.contains("tab split ratio")));
     }
 
     #[test]

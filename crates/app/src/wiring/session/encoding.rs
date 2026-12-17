@@ -7,7 +7,8 @@ use std::rc::Rc;
 use gtk::prelude::*;
 
 use crate::encoding::{
-    error_status, Applied, DiskSource, DocumentEncoding, Encoding, EncodingCommand, Request, Target,
+    error_status, menu_entries, parse_encoding_label, Applied, DiskSource, DocumentEncoding,
+    Encoding, EncodingCommand, MenuSection, Request, Target, ACTION_OPEN_WITH_ENCODING,
 };
 use crate::ports::{DocumentId, EditorEngine, StatusKind};
 use crate::shell::{Shell, Tab};
@@ -27,20 +28,24 @@ const CONVERT_ACTION: &str = "convert-encoding";
 const BOM_ACTION: &str = "set-bom";
 const LINE_ENDING_ACTION: &str = "set-line-ending";
 
-fn parse_command(action: &str, target: &str) -> Option<EncodingCommand> {
-    if let Some(command) = EncodingCommand::parse(action, target) {
-        return Some(command);
-    }
+fn parse_action_encoding(target: &str) -> Option<Encoding> {
     let trimmed = target.trim();
     let base = trimmed.split(" (").next().unwrap_or(trimmed);
-    let encoding = Encoding::from_label(trimmed)
-        .or_else(|| Encoding::from_label(base))
+    parse_encoding_label(trimmed)
+        .or_else(|| parse_encoding_label(base))
         .or_else(|| {
             Encoding::ALL.into_iter().find(|encoding| {
                 encoding.display_name().eq_ignore_ascii_case(trimmed)
                     || encoding.label().eq_ignore_ascii_case(trimmed)
             })
-        })?;
+        })
+}
+
+fn parse_command(action: &str, target: &str) -> Option<EncodingCommand> {
+    if let Some(command) = EncodingCommand::parse(action, target) {
+        return Some(command);
+    }
+    let encoding = parse_action_encoding(target)?;
     match action {
         REOPEN_ACTION => Some(EncodingCommand::ReopenWith(encoding)),
         CONVERT_ACTION => Some(EncodingCommand::ConvertForSave(encoding)),
@@ -66,6 +71,56 @@ pub fn install_encoding(shell: &Rc<Shell>) {
             apply_current(shell, command);
         });
     }
+    add_string_action(shell, ACTION_OPEN_WITH_ENCODING, move |shell, target| {
+        let Some(encoding) = parse_action_encoding(target) else {
+            shell.show_status(
+                StatusKind::Error,
+                format!("Unknown encoding target: {target}"),
+            );
+            return;
+        };
+        shell.choose_open_path_with_encoding(Some(encoding));
+    });
+    install_encoding_menu(shell);
+}
+
+/// Add File > Encoding with the real string targets for Reopen with
+/// Encoding, Save with Encoding, Byte Order Mark and Line Endings.
+fn install_encoding_menu(shell: &Shell) {
+    let Some(file_menu) = super::slot_menu(shell, crate::shell::MenuSlot::File) else {
+        return;
+    };
+    for index in 0..file_menu.n_items() {
+        let present = file_menu
+            .item_attribute_value(index, "label", None)
+            .and_then(|value| value.str().map(str::to_owned))
+            .is_some_and(|label| label.trim_start_matches('_') == "Encoding");
+        if present {
+            return;
+        }
+    }
+    let encoding_menu = gtk::gio::Menu::new();
+    let open_menu = gtk::gio::Menu::new();
+    for encoding in Encoding::ALL {
+        let detailed = format!("win.{}::{}", ACTION_OPEN_WITH_ENCODING, encoding.label());
+        open_menu.append(Some(encoding.display_name()), Some(detailed.as_str()));
+    }
+    encoding_menu.append_submenu(Some("Open with Encoding"), &open_menu);
+    let entries = menu_entries();
+    for section in [
+        MenuSection::ReopenWithEncoding,
+        MenuSection::ConvertForSave,
+        MenuSection::ByteOrderMark,
+        MenuSection::LineEndings,
+    ] {
+        let submenu = gtk::gio::Menu::new();
+        for entry in entries.iter().filter(|entry| entry.section == section) {
+            let detailed = format!("win.{}::{}", entry.action, entry.target);
+            submenu.append(Some(entry.label.as_str()), Some(detailed.as_str()));
+        }
+        encoding_menu.append_submenu(Some(section.label()), &submenu);
+    }
+    file_menu.append_submenu(Some("_Encoding"), &encoding_menu);
 }
 
 /// Apply an encoding command to the current tab.
@@ -192,21 +247,33 @@ fn finish_applied(
                     encoding: reopened, ..
                 } => {
                     let text = tab.engine().text();
-                    let bytes = tab
-                        .path()
-                        .map(|path| {
-                            std::fs::read(&path).unwrap_or_else(|_| {
-                                reopened.encode_checked(&text).unwrap_or_default()
-                            })
-                        })
+                    // The buffer was decoded from the exact bytes the codec
+                    // command validated; derive the baseline from that text
+                    // instead of re-reading the path after the check.
+                    let bytes = reopened
+                        .encode_checked(&text)
+                        .or_else(|_| reopened.encode(&text))
                         .unwrap_or_default();
                     tab.commit_reopened(*reopened, &text, &bytes);
+                    if let Some(runtime) = shell.session() {
+                        runtime.discard_draft(tab);
+                    }
                     if let Some(path) = tab.path() {
+                        // Open Recent and Reopen Closed reuse the remembered
+                        // codec; a successful Reopen with Encoding replaces it.
+                        if let Some(recents) = shell.recents() {
+                            recents.note_opened_with_encoding(&path, Some(*reopened));
+                        }
                         let _ = shell.with_conflicts(|manager| {
-                            manager.track_opened(tab.id(), shell.store().as_ref(), &path)
+                            manager.track_loaded_with_encoding(
+                                tab.id(),
+                                shell.store().as_ref(),
+                                &path,
+                                Some(&bytes),
+                                Some(*reopened),
+                            )
                         });
                     }
-                    tab.refresh_watcher();
                 }
                 Applied::ConvertedForSave { .. } | Applied::LineEndingsConverted { .. } => {}
                 Applied::Unchanged | Applied::Cancelled => {}
@@ -216,9 +283,10 @@ fn finish_applied(
             shell.tabs().changed();
             shell.schedule_state_after_change();
             if let Some(runtime) = shell.session() {
-                if tab.is_dirty() {
-                    runtime.submit_journal(tab);
-                }
+                // Submit even when the tab became clean (for example a
+                // conversion reverted back to the saved encoding); that
+                // cancels or discards any stale recovery draft.
+                runtime.submit_journal(tab);
             }
             shell.focus_editor();
         }

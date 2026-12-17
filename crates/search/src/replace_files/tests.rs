@@ -737,3 +737,42 @@ fn t048_read_only_targets_are_unchanged() {
     assert_eq!(fs::read(&newly_locked).unwrap(), b"old then locked\n");
     assert_no_temp_files(&root);
 }
+
+#[test]
+fn t066_approved_explicit_codec_writes_selected_encoding_bytes() {
+    use rustpad_storage::codec::Encoding as CodecEncoding;
+
+    let scratch = Scratch::new("explicit-codec");
+    let root = scratch.join("root");
+    let path = scratch.write("root/ascii.txt", b"old text\n");
+    let bytes = fs::read(&path).unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    let approved = ApprovedFile::new(
+        &path,
+        ContentFingerprint::of_bytes(&bytes, metadata.modified().ok()),
+        FileFormat {
+            encoding: Encoding::Utf8,
+            line_ending: LineEnding::Lf,
+        },
+        vec![FileEdit::new(0..3, "ğ").with_original("old")],
+    )
+    .with_identity(FileIdentity::of_metadata(&metadata))
+    .with_codec_encoding(Some(CodecEncoding::Windows1254));
+    let report = apply_approved(
+        &ApprovalSet::new(&root, vec![approved]),
+        &ApplyOptions::new(scratch.join("backups")),
+        &NoOpenBuffers,
+        &Cancellation::default(),
+    );
+    assert_eq!(report.replaced(), 1);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        CodecEncoding::Windows1254
+            .encode_checked("ğ text\n")
+            .unwrap()
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [0xF0, b' ', b't', b'e', b'x', b't', b'\n']
+    );
+}

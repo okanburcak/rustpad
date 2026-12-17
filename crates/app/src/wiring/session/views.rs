@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use gtk::prelude::MenuModelExt;
 use rustpad_editor::split::SplitOrientation;
 
 use crate::ports::StatusKind;
@@ -65,6 +66,33 @@ pub fn install_views(shell: &Rc<Shell>) {
             shell.show_status(StatusKind::Info, "The view is not split");
         }
     });
+    install_view_menu(shell);
+}
+
+/// Add View > Split with the real split/close actions.
+fn install_view_menu(shell: &Shell) {
+    let Some(view_menu) = super::slot_menu(shell, crate::shell::MenuSlot::View) else {
+        return;
+    };
+    for index in 0..view_menu.n_items() {
+        let present = view_menu
+            .item_attribute_value(index, "label", None)
+            .and_then(|value| value.str().map(str::to_owned))
+            .is_some_and(|label| label.trim_start_matches('_') == "Split");
+        if present {
+            return;
+        }
+    }
+    let split_menu = gtk::gio::Menu::new();
+    let horizontal = format!("win.{SPLIT_HORIZONTAL}");
+    let vertical = format!("win.{SPLIT_VERTICAL}");
+    let close_split = format!("win.{CLOSE_SPLIT}");
+    let close_pane = format!("win.{CLOSE_PANE}");
+    split_menu.append(Some("Split _Horizontally"), Some(horizontal.as_str()));
+    split_menu.append(Some("Split _Vertically"), Some(vertical.as_str()));
+    split_menu.append(Some("_Close Split"), Some(close_split.as_str()));
+    split_menu.append(Some("Close _Pane"), Some(close_pane.as_str()));
+    view_menu.append_submenu(Some("_Split"), &split_menu);
 }
 
 fn split_current(shell: &Rc<Shell>, orientation: SplitOrientation) {
@@ -76,6 +104,7 @@ fn split_current(shell: &Rc<Shell>, orientation: SplitOrientation) {
             shell.show_status(StatusKind::Info, "Split view opened");
             shell.tabs().changed();
             shell.schedule_state_after_change();
+            shell.focus_editor();
         }
         Err(error) => shell.show_status(StatusKind::Error, error),
     }

@@ -37,6 +37,32 @@ pub use rustpad_storage::codec::{
 
 use crate::ports::{StatusKind, StatusMessage};
 
+/// Whether `encoding` is one that automatic BOM/UTF-8 detection can produce.
+/// Auto-detected documents let watcher reloads re-detect a changed BOM instead
+/// of forcing the previously recorded codec onto the new bytes.
+pub fn is_auto_detected_encoding(encoding: Encoding) -> bool {
+    matches!(
+        encoding,
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Utf16LeBom | Encoding::Utf16BeBom
+    )
+}
+
+/// The codec to remember for a path in recent/closed/reopen/folder/search
+/// history. Auto-detectable UTF-8/UTF-16 BOM codecs must be re-detected from
+/// the current file on reopen (a BOM may have been added or removed while the
+/// file was closed), so they are stored as `None`. Explicit single-byte codecs
+/// and BOM-less UTF-16 are kept because auto-detection cannot reproduce them.
+pub fn remembered_encoding(encoding: Encoding) -> Option<Encoding> {
+    if is_auto_detected_encoding(encoding) {
+        None
+    } else {
+        Some(encoding)
+    }
+}
+
+mod open;
+pub use open::{legacy_format_for, open_document, parse_encoding_label, OpenedDocument};
+
 #[cfg(test)]
 mod tests;
 
@@ -63,6 +89,7 @@ pub const ACTION_REOPEN: &str = "reopen-with-encoding";
 pub const ACTION_CONVERT: &str = "convert-encoding";
 pub const ACTION_BOM: &str = "set-bom";
 pub const ACTION_LINE_ENDING: &str = "set-line-ending";
+pub const ACTION_OPEN_WITH_ENCODING: &str = "open-with-encoding";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuSection {
@@ -508,6 +535,16 @@ impl DocumentEncoding {
         Self {
             decoded_as: encoding,
             save_encoding: encoding,
+        }
+    }
+
+    /// State for a document whose file bytes were decoded with `decoded_as`
+    /// while the next save converts to `save_encoding` (an unsaved "Save
+    /// with Encoding" conversion, for example restored from the journal).
+    pub fn converting(decoded_as: Encoding, save_encoding: Encoding) -> Self {
+        Self {
+            decoded_as,
+            save_encoding,
         }
     }
 

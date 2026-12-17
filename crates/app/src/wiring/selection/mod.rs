@@ -63,6 +63,10 @@ struct RectState {
 /// one live `SourceEngine` with its native undo history.
 pub struct SelectionController {
     engine: SourceEngine,
+    /// Owning tab, used to enforce its full read-only policy (explicit mode,
+    /// filesystem restriction and active log follow) in addition to the
+    /// view's editable state.
+    tab: Weak<Tab>,
     view: sourceview5::View,
     buffer: sourceview5::Buffer,
     carets: SourceCarets,
@@ -74,7 +78,7 @@ pub struct SelectionController {
 }
 
 impl SelectionController {
-    fn new(engine: SourceEngine) -> Rc<Self> {
+    fn new(engine: SourceEngine, tab: Weak<Tab>) -> Rc<Self> {
         let view = engine.view().clone();
         let buffer = engine.buffer().clone();
         let carets = SourceCarets::new(&engine);
@@ -85,6 +89,7 @@ impl SelectionController {
         buffer.tag_table().add(&selection_tag);
         let controller = Rc::new(Self {
             engine,
+            tab,
             view,
             buffer,
             carets,
@@ -96,6 +101,11 @@ impl SelectionController {
         });
         controller.install_signals();
         controller
+    }
+
+    /// True when the owning document refuses edits.
+    fn is_read_only(&self) -> bool {
+        !self.view.is_editable() || self.tab.upgrade().is_some_and(|tab| tab.is_read_only())
     }
 
     fn install_signals(self: &Rc<Self>) {
@@ -200,6 +210,11 @@ impl SelectionController {
 
     /// Apply a multicaret/rectangular operation as one native undo step.
     pub fn apply(&self, operation: &CaretEdit) -> Result<Option<Version>, CommandError> {
+        if self.is_read_only() {
+            // Read-only mode refuses every buffer mutation, even if a special
+            // selection was somehow still active when the view changed.
+            return Ok(None);
+        }
         self.applying.set(true);
         let result = self
             .carets
@@ -250,7 +265,7 @@ impl SelectionController {
     }
 
     pub fn cut(&self) -> Result<Option<Version>, CommandError> {
-        if !self.is_active() {
+        if !self.is_active() || self.is_read_only() {
             return Ok(None);
         }
         self.copy();
@@ -259,7 +274,7 @@ impl SelectionController {
 
     /// Read the clipboard asynchronously and paste into every active range.
     pub fn paste(self: &Rc<Self>) {
-        if !self.is_active() || !self.view.is_editable() {
+        if !self.is_active() || self.is_read_only() {
             return;
         }
         let clipboard = self.view.clipboard();
@@ -272,7 +287,7 @@ impl SelectionController {
             };
             if controller.engine.version() != version
                 || !controller.is_active()
-                || !controller.view.is_editable()
+                || controller.is_read_only()
                 || controller.carets.ranges() != ranges
             {
                 return;
@@ -294,6 +309,9 @@ impl SelectionController {
 
     /// Action entry point for Cut.
     pub fn cut_action(&self) {
+        if self.is_read_only() {
+            return;
+        }
         if self.is_active() {
             let _ = self.cut();
         } else {
@@ -305,6 +323,9 @@ impl SelectionController {
 
     /// Action entry point for Paste.
     pub fn paste_action(self: &Rc<Self>) {
+        if self.is_read_only() {
+            return;
+        }
         if self.is_active() {
             self.paste();
         } else {
@@ -978,7 +999,7 @@ fn ensure_tab(tab: &Rc<Tab>) -> Rc<SelectionController> {
     if let Some(controller) = tab.selection_controller() {
         return controller;
     }
-    let controller = SelectionController::new(tab.engine().clone());
+    let controller = SelectionController::new(tab.engine().clone(), Rc::downgrade(tab));
     tab.set_selection_controller(controller.clone());
     controller
 }
@@ -1020,6 +1041,37 @@ fn action_handler(
             if let Some(controller) = tab.selection_controller() {
                 run(&shell, &controller);
             }
+        }
+        shell.focus_editor();
+    })
+}
+
+/// Handler for a mutating clipboard action: read-only documents refuse it
+/// with a visible status before any buffer operation is attempted.
+fn guarded_action_handler(
+    shell: &Rc<Shell>,
+    label: &'static str,
+    run: impl Fn(&Rc<Shell>, &Rc<SelectionController>) + 'static,
+) -> Handler {
+    let weak = Rc::downgrade(shell);
+    Rc::new(move || {
+        let Some(shell) = weak.upgrade() else {
+            return;
+        };
+        let Some(tab) = shell.current() else {
+            shell.focus_editor();
+            return;
+        };
+        if tab.is_read_only() || !tab.engine().view().is_editable() {
+            shell.show_status(
+                StatusKind::Error,
+                format!("{label}: the document is read-only"),
+            );
+            shell.focus_editor();
+            return;
+        }
+        if let Some(controller) = tab.selection_controller() {
+            run(&shell, &controller);
         }
         shell.focus_editor();
     })
@@ -1082,6 +1134,8 @@ fn register_selection_actions(shell: &Rc<Shell>) {
         ),
     ] {
         if let Some(spec) = shell.registry().spec(action) {
+            // Selection is not a buffer mutation: rectangular selection and
+            // copying stay available on read-only content.
             let handler = action_handler(shell, move |shell, controller| {
                 controller.extend_rectangle(direction);
                 shell.show_status(StatusKind::Info, label);
@@ -1095,11 +1149,15 @@ fn register_selection_actions(shell: &Rc<Shell>) {
         let _ = shell.registry().set_handler(spec.action, handler);
     }
     if let Some(spec) = shell.registry().spec("cut") {
-        let handler = action_handler(shell, |_shell, controller| controller.cut_action());
+        let handler = guarded_action_handler(shell, "Cut", |_shell, controller| {
+            controller.cut_action();
+        });
         let _ = shell.registry().set_handler(spec.action, handler);
     }
     if let Some(spec) = shell.registry().spec("paste") {
-        let handler = action_handler(shell, |_shell, controller| controller.paste_action());
+        let handler = guarded_action_handler(shell, "Paste", |_shell, controller| {
+            controller.paste_action();
+        });
         let _ = shell.registry().set_handler(spec.action, handler);
     }
     if let Some(spec) = shell.registry().spec("select-all") {
@@ -1133,6 +1191,23 @@ mod tests {
         shell.present();
         pump();
         (window, shell)
+    }
+
+    fn read_clipboard(view: &sourceview5::View) -> String {
+        let result = Rc::new(RefCell::new(None::<String>));
+        let out = result.clone();
+        view.clipboard()
+            .read_text_async(None::<&gtk::gio::Cancellable>, move |value| {
+                *out.borrow_mut() = value.ok().flatten().map(|text| text.to_string());
+            });
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while result.borrow().is_none() && std::time::Instant::now() < deadline {
+            while context.iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let text = result.borrow().clone();
+        text.unwrap_or_default()
     }
 
     #[test]
@@ -1373,6 +1448,141 @@ mod tests {
             // Ctrl+Z native path still uses the buffer's undo stack.
             engine.buffer().undo();
             assert_eq!(engine.text(), "hello");
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn t066_read_only_special_selection_copies_but_refuses_mutations() {
+        gtk_thread::run(|| {
+            let (window, shell) = open_shell();
+            let tab = shell.current().unwrap();
+            let engine = tab.engine();
+            let original = "aaaa\nbbbb\ncccc";
+            engine.load(original);
+            let buffer = engine.buffer();
+            buffer.place_cursor(&buffer.iter_at_offset(1));
+            let controller = tab.selection_controller().unwrap();
+
+            window
+                .activate_action("win.toggle-read-only", None)
+                .unwrap();
+            pump();
+            assert!(tab.is_read_only());
+            assert!(!engine.view().is_editable());
+
+            // Rectangular selection and multiple carets are non-mutating and
+            // remain available on read-only content through the real actions.
+            for action in [
+                "win.rect-select-right",
+                "win.rect-select-right",
+                "win.rect-select-down",
+                "win.rect-select-down",
+            ] {
+                window.activate_action(action, None).unwrap();
+                pump();
+            }
+            assert!(controller.is_active());
+            assert_eq!(controller.ranges(), vec![1..3, 6..8, 11..13]);
+            window.activate_action("win.copy", None).unwrap();
+            pump();
+            assert_eq!(
+                read_clipboard(engine.view()),
+                "aa\nbb\ncc",
+                "Copy on read-only content copies the rectangular selection"
+            );
+            window.activate_action("win.clear-carets", None).unwrap();
+            pump();
+            buffer.place_cursor(&buffer.iter_at_offset(1));
+            window.activate_action("win.add-caret-below", None).unwrap();
+            pump();
+            assert_eq!(controller.ranges(), vec![1..1, 6..6]);
+            window.activate_action("win.copy", None).unwrap();
+            pump();
+
+            // Alt+drag rectangular selection also stays available read-only.
+            controller.clear_special();
+            pump();
+            let view = engine.view();
+            let (start_x, start_y) =
+                view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, 0);
+            let (end_x, end_y) = view.buffer_to_window_coords(gtk::TextWindowType::Widget, 500, 0);
+            controller.begin_rectangle_drag(start_x as f64, (start_y + 4) as f64);
+            controller.end_rectangle_drag(end_x as f64, (end_y + 4) as f64);
+            pump();
+            assert!(controller.is_active(), "Alt+drag selection on read-only");
+            assert_eq!(controller.ranges(), vec![0..4]);
+            window.activate_action("win.copy", None).unwrap();
+            pump();
+            assert_eq!(read_clipboard(engine.view()), "aaaa");
+
+            // Ctrl+C stays non-mutating and copies the special range.
+            engine.view().clipboard().set_text("reset");
+            assert!(matches!(
+                controller.handle_key(
+                    gtk::gdk::Key::from_name("c").expect("c keyval"),
+                    gtk::gdk::ModifierType::CONTROL_MASK
+                ),
+                glib::Propagation::Stop
+            ));
+            assert_eq!(read_clipboard(engine.view()), "aaaa");
+
+            // Every actual mutation path refuses the edit without dirtying.
+            assert!(controller.type_text("Z").unwrap().is_none());
+            assert!(controller.apply(&CaretEdit::Delete).unwrap().is_none());
+            let z = gtk::gdk::Key::from_name("z").expect("z keyval");
+            let ctrl = gtk::gdk::ModifierType::CONTROL_MASK;
+            for (key, state) in [
+                (gtk::gdk::Key::BackSpace, gtk::gdk::ModifierType::empty()),
+                (gtk::gdk::Key::Delete, gtk::gdk::ModifierType::empty()),
+                (gtk::gdk::Key::Return, gtk::gdk::ModifierType::empty()),
+                (gtk::gdk::Key::Tab, gtk::gdk::ModifierType::empty()),
+                (z, gtk::gdk::ModifierType::empty()),
+            ] {
+                assert!(matches!(
+                    controller.handle_key(key, state),
+                    glib::Propagation::Stop
+                ));
+            }
+            assert!(matches!(
+                controller.handle_key(gtk::gdk::Key::from_name("x").expect("x keyval"), ctrl),
+                glib::Propagation::Stop
+            ));
+            assert!(matches!(
+                controller.handle_key(gtk::gdk::Key::from_name("v").expect("v keyval"), ctrl),
+                glib::Propagation::Stop
+            ));
+            engine.view().clipboard().set_text("PASTE");
+            controller.cut_action();
+            controller.paste_action();
+            pump();
+            assert_eq!(engine.text(), original);
+            assert!(
+                !tab.is_dirty(),
+                "refused special-selection edits must not dirty the tab"
+            );
+
+            // Defense in depth: even when only the view is non-editable, a
+            // lingering special selection cannot mutate but can still copy.
+            window
+                .activate_action("win.toggle-read-only", None)
+                .unwrap();
+            pump();
+            assert!(!tab.is_read_only());
+            assert!(controller.is_active());
+            engine.view().set_editable(false);
+            assert!(controller.type_text("Z").unwrap().is_none());
+            assert!(matches!(
+                controller.handle_key(gtk::gdk::Key::BackSpace, gtk::gdk::ModifierType::empty()),
+                glib::Propagation::Stop
+            ));
+            window.activate_action("win.copy", None).unwrap();
+            pump();
+            assert_eq!(read_clipboard(engine.view()), "aaaa");
+            engine.view().set_editable(true);
+            controller.clear_special();
+            assert_eq!(engine.text(), original);
+            assert!(!tab.is_dirty());
             window.destroy();
         });
     }

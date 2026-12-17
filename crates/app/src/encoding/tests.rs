@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustpad_contracts::Edit;
 use rustpad_editor::{EditorEngine, MemoryEngine};
+use rustpad_storage::files::LocalFiles;
 
 use super::*;
 
@@ -791,6 +792,37 @@ fn t059_clean_reopen_reloads_disk_and_refreshes_status() {
     // Saving unchanged after the reopen writes the exact bytes read.
     save(&mut state, &engine, &file);
     assert_eq!(file.bytes(), b"ikinci\r\nsatir\r\n");
+}
+
+#[test]
+fn t066_open_document_explicit_decodes_windows1254_without_guessing() {
+    let text = "Türkçe İstanbul\nğüşıöç\n";
+    let cp1254 = Encoding::Windows1254.encode_checked(text).unwrap();
+    let file = TempFile::new("turkce-1254.txt", &cp1254);
+    let store = LocalFiles::new();
+
+    // Auto-detection stays strict UTF-8/BOM, so it rejects these bytes.
+    assert!(open_document(&store, &file.path, None).is_err());
+    // An explicit codec decodes them exactly and keeps them clean.
+    let opened = open_document(&store, &file.path, Some(Encoding::Windows1254)).unwrap();
+    assert_eq!(opened.text, text);
+    assert_eq!(opened.encoding, Encoding::Windows1254);
+    assert!(!opened.state.is_dirty(&opened.text));
+    assert_eq!(opened.state.path(), Some(file.path.as_path()));
+    assert_eq!(
+        Encoding::Windows1254
+            .encode_checked(opened.state.saved_text())
+            .unwrap(),
+        cp1254
+    );
+    assert_eq!(
+        parse_encoding_label("windows-1254"),
+        Some(Encoding::Windows1254)
+    );
+    assert_eq!(
+        parse_encoding_label("Windows-1254 (Turkish)"),
+        Some(Encoding::Windows1254)
+    );
 }
 
 #[test]

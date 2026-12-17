@@ -9,12 +9,13 @@
 
 mod encoding;
 mod files;
-mod session;
+#[path = "session.rs"]
+mod session_controller;
 mod views;
 
 pub use encoding::{apply_current, apply_for_tab, install_encoding};
 pub use files::install_files;
-pub use session::{install_session, install_session_controller, SessionController};
+pub use session_controller::{install_session, install_session_controller, SessionController};
 pub use views::install_views;
 
 use std::cell::RefCell;
@@ -26,14 +27,14 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::conflicts::{
-    ChangeOutcome, Conflict, ConflictChoice, ConflictDialog, ResolutionOutcome,
+    ChangeOutcome, Conflict, ConflictChoice, ConflictDialog, ResolutionOutcome, WatchDocument,
 };
 use crate::ports::{DocumentId, StatusKind};
 use crate::shell::{Shell, Tab};
 
 struct ConflictPrompt {
     window: gtk::Window,
-    _dialog: Rc<ConflictDialog>,
+    dialog: Rc<ConflictDialog>,
 }
 
 /// Live file-mode wiring attached to one shell window.
@@ -69,6 +70,15 @@ impl FileModesWiring {
     pub fn present_conflict(self: &Rc<Self>, conflict: &Conflict) {
         let document = conflict.document;
         if let Some(existing) = self.prompts.borrow().get(&document).cloned() {
+            // A newer external change (for example a deleted file that was
+            // recreated) replaces the retained disk version in the pending
+            // conflict and must update the already-open prompt as well.
+            existing.dialog.offer(conflict.clone());
+            if self.shell().is_some_and(|shell| {
+                shell.with_conflicts(|manager| manager.is_save_as_conflict(document))
+            }) {
+                existing.dialog.reload_button().set_sensitive(false);
+            }
             existing.window.present();
             return;
         }
@@ -77,6 +87,11 @@ impl FileModesWiring {
         };
         let dialog = ConflictDialog::new();
         dialog.offer(conflict.clone());
+        if shell.with_conflicts(|manager| manager.is_save_as_conflict(document)) {
+            // The blocked Save As target is not this tab's file; reloading it
+            // would replace the tab's own unsaved text and recovery record.
+            dialog.reload_button().set_sensitive(false);
+        }
         let window = gtk::Window::builder()
             .title("File changed on disk")
             .transient_for(shell.window())
@@ -103,7 +118,7 @@ impl FileModesWiring {
             document,
             Rc::new(ConflictPrompt {
                 window: window.clone(),
-                _dialog: dialog,
+                dialog,
             }),
         );
         window.present();
@@ -120,12 +135,22 @@ impl FileModesWiring {
             .map(|prompt| prompt.window.clone())
     }
 
+    /// The live conflict dialog for `document`, if a prompt is open.
+    pub fn prompt_dialog(&self, document: DocumentId) -> Option<Rc<ConflictDialog>> {
+        self.prompts
+            .borrow()
+            .get(&document)
+            .map(|prompt| prompt.dialog.clone())
+    }
+
     fn remove_prompt(&self, document: DocumentId) {
         let prompt = self.prompts.borrow_mut().remove(&document);
         if let Some(prompt) = prompt {
             prompt.window.set_visible(false);
-            let window = prompt.window.clone();
-            glib::idle_add_local_once(move || window.destroy());
+            // The parent can close before the deferred callback runs.
+            prompt.window.set_destroy_with_parent(false);
+            prompt.window.set_transient_for(None::<&gtk::Window>);
+            glib::idle_add_local_once(move || prompt.window.destroy());
         }
     }
 
@@ -146,17 +171,93 @@ impl FileModesWiring {
             self.remove_prompt(document);
             return;
         };
+        // The exact external version shown in the prompt, captured before
+        // the choice is applied (Keep Local acknowledges only this version).
+        let shown_disk = shell.with_conflicts(|manager| {
+            manager
+                .pending(document)
+                .and_then(|conflict| conflict.disk.clone())
+        });
+        let save_as_target = shell.with_conflicts(|manager| manager.is_save_as_conflict(document));
         let outcome =
             shell.with_conflicts(|manager| manager.resolve(document, choice, tab.engine()));
         match outcome {
-            Ok(ResolutionOutcome::Compared(_)) => {
-                // The dialog already displays the side-by-side comparison.
+            Ok(ResolutionOutcome::Compared(comparison)) => {
+                // Compare must show the current buffer text and the latest
+                // retained external version, not the snapshot captured when
+                // the prompt first opened.
+                let dialog = self
+                    .prompts
+                    .borrow()
+                    .get(&document)
+                    .map(|prompt| prompt.dialog.clone());
+                if let Some(dialog) = dialog {
+                    dialog.show_comparison(&comparison);
+                }
             }
             Ok(ResolutionOutcome::Cancelled { .. }) => {
                 // Keep the conflict pending; only close the prompt.
                 self.remove_prompt(document);
             }
+            Ok(ResolutionOutcome::KeptLocal { path, .. }) if save_as_target => {
+                // A blocked Save As target: keep the buffer, its own file
+                // binding, baseline and recovery record exactly as they are.
+                shell.show_status(
+                    StatusKind::Info,
+                    format!(
+                        "Kept the local buffer; {} was not replaced. Choose Save As again to replace it",
+                        path.display()
+                    ),
+                );
+                self.remove_prompt(document);
+                shell.tabs().changed();
+            }
             Ok(ResolutionOutcome::KeptLocal { path, .. }) => {
+                // Acknowledging the disk version makes it the baseline for the
+                // next deliberate save, including exact bytes for documents in
+                // a custom encoding.
+                if tab.path().as_deref() == Some(path.as_path()) {
+                    // Acknowledge exactly the disk version shown in the
+                    // prompt; a write after it must still be caught.
+                    match shown_disk.as_ref().filter(|disk| disk.path == path) {
+                        Some(disk) => tab.acknowledge_disk_version(&path, &disk.text, disk.format),
+                        None => {
+                            let _ = tab.acknowledge_current_disk(&path);
+                        }
+                    }
+                } else {
+                    // A rename conflict always moves the tab to the
+                    // destination path, even when the new path is unreadable.
+                    // Prefer the exact version shown in the prompt; otherwise
+                    // acknowledge the current raw bytes (which also works for
+                    // undecodable content) or clear the baseline if it is gone.
+                    let bytes = shown_disk
+                        .as_ref()
+                        .filter(|disk| disk.path == path)
+                        .map(|disk| tab.disk_version_bytes(&disk.text, disk.format))
+                        .or_else(|| {
+                            shell.with_conflicts(|manager| {
+                                manager
+                                    .baseline(document)
+                                    .filter(|baseline| baseline.path == path)
+                                    .map(|baseline| {
+                                        tab.disk_version_bytes(&baseline.text, baseline.format)
+                                    })
+                            })
+                        })
+                        .or_else(|| rustpad_storage::files::read_exact(&path).ok());
+                    match bytes {
+                        Some(bytes) => tab.rebind_renamed_draft(&path, bytes),
+                        None => tab.rebind_renamed_draft_missing(&path),
+                    }
+                }
+                // Keep Local updated the disk baseline (and possibly the
+                // path). Journal that metadata at the same editor revision so
+                // a forced exit does not classify the draft against a stale
+                // baseline or path.
+                if let Some(runtime) = shell.session() {
+                    runtime.submit_journal(&tab);
+                }
                 shell.show_status(
                     StatusKind::Info,
                     format!(
@@ -170,6 +271,9 @@ impl FileModesWiring {
             }
             Ok(ResolutionOutcome::Reloaded { disk, .. }) => {
                 tab.adopt_disk_version(&disk.path, &disk.text, disk.format);
+                if let Some(runtime) = shell.session() {
+                    runtime.discard_draft(&tab);
+                }
                 shell.show_status(
                     StatusKind::Info,
                     format!("Reloaded {}", disk.path.display()),
@@ -200,6 +304,11 @@ impl FileModesWiring {
     pub fn poll_watchers(self: &Rc<Self>, shell: &Shell) {
         let tabs: Vec<Rc<Tab>> = shell.tabs().tabs();
         for tab in tabs {
+            // A chmod that does not change file content is not a watcher
+            // event, so re-read the path's restriction on every poll.
+            if tab.refresh_filesystem_read_only() {
+                shell.tabs().changed();
+            }
             if tab.is_following() {
                 // FollowMode owns the log reader and replaces the buffer
                 // itself; conflict prompts would duplicate its updates.
@@ -213,17 +322,28 @@ impl FileModesWiring {
             };
             let document = tab.id();
             let dirty = tab.is_dirty();
+            let encoding = tab.watch_encoding();
             let store = shell.store();
+            let had_save_as_conflict =
+                shell.with_conflicts(|manager| manager.is_save_as_conflict(document));
             let outcome = shell.with_conflicts(|manager| {
-                manager.poll_document(
-                    document,
-                    &path,
-                    tab.engine(),
-                    dirty,
+                manager.poll_document_with_encoding(
+                    WatchDocument {
+                        id: document,
+                        path: &path,
+                        engine: tab.engine(),
+                        dirty,
+                        encoding,
+                    },
                     store.as_ref(),
                     &watcher,
                 )
             });
+            if outcome.is_some() && had_save_as_conflict {
+                // A change to the tab's own file superseded a stale blocked
+                // Save As target conflict; its prompt describes another file.
+                self.remove_prompt(document);
+            }
             match outcome {
                 None => {}
                 Some(ChangeOutcome::Reloaded { disk, .. }) => {
@@ -317,6 +437,26 @@ pub(crate) fn add_string_action(
         run(&shell, &target);
     });
     shell.actions().add_action(&action);
+}
+
+/// Find the top-level GTK menu model for `slot` so later wiring can add real
+/// menu entries alongside the registry items.
+pub(crate) fn slot_menu(shell: &Shell, slot: crate::shell::MenuSlot) -> Option<gtk::gio::Menu> {
+    let model = shell.menu_model();
+    let wanted = slot.label();
+    let bare = wanted.trim_start_matches('_');
+    for index in 0..model.n_items() {
+        let matches = model
+            .item_attribute_value(index, "label", None)
+            .and_then(|value| value.str().map(str::to_owned))
+            .is_some_and(|label| label == wanted || label.trim_start_matches('_') == bare);
+        if matches {
+            return model
+                .item_link(index, "submenu")
+                .and_then(|link| link.downcast::<gtk::gio::Menu>().ok());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -597,6 +597,17 @@ impl EditorPane {
         self.inner.set_selection_marks(range.start, range.end)
     }
 
+    /// Place this pane's caret at `caret` with the selection's other end at
+    /// `anchor` (UTF-8 byte offsets), keeping the selection direction. Used
+    /// to restore saved view state; other panes are not disturbed.
+    pub fn set_caret_and_anchor(&self, caret: usize, anchor: usize) -> Result<(), CommandError> {
+        let text = self.inner.document.text();
+        if !text.is_char_boundary(caret) || !text.is_char_boundary(anchor) {
+            return Err(CommandError::InvalidSelection);
+        }
+        self.inner.set_selection_marks(caret, anchor)
+    }
+
     /// Apply one edit as one undo unit on the shared document. Checked against
     /// `expected`; the document's other views update automatically.
     pub fn replace(&self, expected: Version, edit: &Edit) -> Result<Version, CommandError> {
@@ -1401,7 +1412,7 @@ mod tests {
             assert_eq!(first.text(), "hello world\nsecond line");
             assert_eq!(second.text(), "hello world\nsecond line");
             assert!(!workspace.undo());
-            assert!(document.can_undo() == false);
+            assert!(!document.can_undo());
             assert!(workspace.redo());
             assert_eq!(first.text(), expected);
             assert_eq!(second.text(), expected);
@@ -1462,9 +1473,8 @@ mod tests {
             assert_eq!(workspace.focused().unwrap().id(), first.id());
             assert_eq!(first.selection(), Some(1..4));
             assert_eq!(second.selection(), Some(6..9));
-            assert_eq!(
+            assert!(
                 first.buffer().selection_bounds().is_some(),
-                true,
                 "active pane's selection is the native buffer selection"
             );
 

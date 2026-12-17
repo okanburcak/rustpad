@@ -755,3 +755,161 @@ fn t051_search_marks_actions_highlight_and_bookmark_in_shell() {
         window.destroy();
     });
 }
+
+#[test]
+fn t066_folder_replace_reload_keeps_explicit_encoding() {
+    gtk_thread::run(|| {
+        let scratch = Scratch::new("reload-encoding");
+        let path = scratch.file("ascii.txt", "old text\n");
+        let (window, shell, _) = new_shell();
+        let encoding = rustpad_storage::codec::Encoding::Windows1254;
+        let tab = shell
+            .open_path_with_encoding(&path, Some(encoding))
+            .unwrap();
+        assert_eq!(
+            tab.document_encoding().decoded_as(),
+            rustpad_storage::codec::Encoding::Windows1254
+        );
+
+        // The folder writer rewrote the clean ASCII-compatible file as UTF-8
+        // (byte-identical for ASCII). Reloading must keep the tab's explicit
+        // Windows-1254 codec instead of re-detecting UTF-8.
+        fs::write(&path, b"pin text\n").unwrap();
+        reload_written(
+            &shell,
+            &[FileWriteReport {
+                path: path.clone(),
+                status: FileWriteStatus::Written {
+                    replacements: 1,
+                    backup: None,
+                },
+            }],
+        );
+        assert_eq!(tab.engine().text(), "pin text\n");
+        assert!(!tab.is_dirty());
+        assert_eq!(
+            tab.document_encoding().decoded_as(),
+            rustpad_storage::codec::Encoding::Windows1254
+        );
+        assert_eq!(
+            tab.document_encoding().save_encoding(),
+            rustpad_storage::codec::Encoding::Windows1254
+        );
+
+        // A later edit with a Turkish character saves as Windows-1254.
+        let buffer = tab.engine().buffer();
+        buffer.begin_user_action();
+        buffer.insert(&mut buffer.end_iter(), "ğ\n");
+        buffer.end_user_action();
+        shell.save_current();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            encoding.encode_checked("pin text\nğ\n").unwrap()
+        );
+        window.destroy();
+    });
+}
+
+#[test]
+fn t066_folder_replace_preserves_explicit_windows1254_encoding() {
+    gtk_thread::run(|| {
+        let scratch = Scratch::new("folder-real-encoding");
+        let backups = Scratch::new("folder-real-encoding-backups");
+        let path = scratch.file("ascii.txt", "old text\n");
+        let (window, shell, search) = new_shell();
+        search.set_backup_root(&backups.0);
+        let encoding = rustpad_storage::codec::Encoding::Windows1254;
+        let tab = shell
+            .open_path_with_encoding(&path, Some(encoding))
+            .unwrap();
+        assert_eq!(tab.document_encoding().decoded_as(), encoding);
+
+        assert!(press(&shell, "<Control><Shift>f"));
+        pump();
+        let dialog = search.dialog().clone();
+        dialog
+            .folder_entry()
+            .set_text(&scratch.0.display().to_string());
+        dialog.query_entry().set_text("old");
+        dialog.replace_entry().set_text("ğ");
+        let confirmation = run_folder_replace(&search);
+        assert_eq!(confirmation.paths().as_slice(), std::slice::from_ref(&path));
+        assert_eq!(
+            confirmation.preview().file(&path).unwrap().encoding(),
+            encoding
+        );
+        confirmation.confirm_button().emit_clicked();
+        pump();
+
+        // The real production writer must emit Windows-1254 bytes, not the
+        // UTF-8 bytes that reload would misread as "ÄŸ".
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, encoding.encode_checked("ğ text\n").unwrap());
+        assert_eq!(bytes, [0xF0, b' ', b't', b'e', b'x', b't', b'\n']);
+        assert_eq!(tab.engine().text(), "ğ text\n");
+        assert_eq!(tab.document_encoding().decoded_as(), encoding);
+        assert_eq!(tab.document_encoding().save_encoding(), encoding);
+        assert!(!tab.is_dirty());
+        let reports = search.last_write_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].written(), Some(1));
+        window.destroy();
+    });
+}
+
+#[test]
+fn t066_folder_replace_skips_codec_changed_after_preview() {
+    gtk_thread::run(|| {
+        let scratch = Scratch::new("folder-codec-change");
+        let backups = Scratch::new("folder-codec-change-backups");
+        let path = scratch.file("ascii.txt", "old text\n");
+        let (window, shell, search) = new_shell();
+        search.set_backup_root(&backups.0);
+        let tab = shell.open_path(&path).unwrap();
+        assert_eq!(
+            tab.document_encoding().decoded_as(),
+            rustpad_storage::codec::Encoding::Utf8
+        );
+
+        assert!(press(&shell, "<Control><Shift>f"));
+        pump();
+        let dialog = search.dialog().clone();
+        dialog
+            .folder_entry()
+            .set_text(&scratch.0.display().to_string());
+        dialog.query_entry().set_text("old");
+        dialog.replace_entry().set_text("ğ");
+        let confirmation = run_folder_replace(&search);
+        assert_eq!(confirmation.paths().as_slice(), std::slice::from_ref(&path));
+
+        // Reopen the clean ASCII document as Windows-1254 after the preview;
+        // the preview planned UTF-8, so confirming must skip the target and
+        // leave its original bytes intact.
+        crate::wiring::session::apply_for_tab(
+            &shell,
+            &tab,
+            crate::encoding::EncodingCommand::ReopenWith(
+                rustpad_storage::codec::Encoding::Windows1254,
+            ),
+        );
+        assert_eq!(
+            tab.document_encoding().decoded_as(),
+            rustpad_storage::codec::Encoding::Windows1254
+        );
+        confirmation.confirm_button().emit_clicked();
+        pump();
+
+        assert_eq!(fs::read(&path).unwrap(), b"old text\n");
+        assert_eq!(tab.engine().text(), "old text\n");
+        assert!(!tab.is_dirty());
+        let reports = search.last_write_reports();
+        assert_eq!(reports.len(), 1);
+        match &reports[0].status {
+            FileWriteStatus::Skipped(reason) => {
+                assert!(reason.to_lowercase().contains("encoding"), "{reason}");
+            }
+            other => panic!("expected a codec skip, got {other:?}"),
+        }
+        window.destroy();
+    });
+}

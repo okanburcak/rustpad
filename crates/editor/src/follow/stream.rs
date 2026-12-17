@@ -821,12 +821,7 @@ mod tests {
         assert!(concurrent.offset() < big.len() as u64);
         assert!(!concurrent.text().contains('\u{FFFD}'));
         // Finish the append.
-        loop {
-            match concurrent.poll().unwrap() {
-                Some(_) => {}
-                None => break,
-            }
-        }
+        while concurrent.poll().unwrap().is_some() {}
         assert_eq!(concurrent.text(), big);
         assert_eq!(lines(concurrent.text()).len(), 8001);
         assert!(!concurrent.text().contains('\u{FFFD}'));

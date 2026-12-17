@@ -26,8 +26,9 @@ pub use model::{
 };
 pub use panel::{OpenCallback, WorkspacePanel};
 pub use wiring::{
-    install, install_at, install_with, WorkspaceWiring, HIDDEN_ACTION, OPEN_IN_TAB_ACTION,
-    OPEN_SELECTED_ACTION, REFRESH_ACTION, REVEAL_ACTION, TOGGLE_ACTION,
+    install, install_at, install_with, WorkspaceWiring, CHANGE_ROOT_ACTION, HIDDEN_ACTION,
+    OPEN_FOLDER_ACTION, OPEN_IN_TAB_ACTION, OPEN_SELECTED_ACTION, REFRESH_ACTION, REVEAL_ACTION,
+    TOGGLE_ACTION,
 };
 
 #[cfg(test)]

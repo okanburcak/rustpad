@@ -239,6 +239,16 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("zoom-out", "Zoom _Out", View, 5, Shell("<Control>minus"), None),
         spec("zoom-reset", "_Reset Zoom", View, 5, Shell("<Control>0"), None),
     ];
+    // T057: Reopen Closed and recent-file history live in the File menu and
+    // share the same registry/action path as every other shell command.
+    for command in crate::recents::RECENT_COMMANDS {
+        let binding = if command.accelerator.is_empty() {
+            Binding::None
+        } else {
+            Shell(command.accelerator)
+        };
+        specs.push(spec(command.action, command.label, File, 2, binding, None));
+    }
     for command in Command::ALL {
         let d = command.descriptor();
         let icon = match command {

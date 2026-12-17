@@ -621,7 +621,7 @@ impl FindDialogModel {
             action,
             query: self.query(),
             scope,
-            replacement: action.replaces().then(|| self.replacement.clone()),
+            replacement: action.replaces().then_some(self.replacement.clone()),
         };
         self.next_id += 1;
         self.pending = Some(request.clone());

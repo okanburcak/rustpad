@@ -104,6 +104,8 @@ pub struct RestorePlan {
     /// Unavailable clean tabs; keep them in the next saved state.
     pub parked: Vec<ParkedTab>,
     pub notices: Vec<String>,
+    /// Saved folder workspace root, if any.
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl RestorePlan {
@@ -115,6 +117,7 @@ impl RestorePlan {
             active: self.active.map(|i| self.tabs[i].tab.key),
             layout: self.layout.clone(),
             parked: self.parked.clone(),
+            workspace_root: self.workspace_root.clone(),
         };
         state.normalize();
         state
@@ -295,6 +298,7 @@ pub fn plan_restore(
         layout,
         parked,
         notices,
+        workspace_root: state.workspace_root.clone(),
     };
     // Apply the parked bound now so the notice is shown at restore time.
     let mut bounded = WorkspaceState {
@@ -517,6 +521,7 @@ mod tests {
                 ..ViewLayout::default()
             },
             parked: Vec::new(),
+            ..WorkspaceState::default()
         };
         let plan = plan_restore(&state, &FakeProbe, &none);
         assert_eq!(opened(&plan), vec!["ok1", "ok22"]);

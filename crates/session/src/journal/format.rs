@@ -13,6 +13,8 @@
 //! encoding     u8 tag, then u64 length + UTF-8 label when tag = 1
 //! base         u8 tag, then u64 length + u64 mtime (ns) when tag = 1
 //! text         u64 length + UTF-8
+//! [disk enc]   optional (v0.4): u8 tag, then u64 length + UTF-8 label when
+//!              tag = 1. Absent in older records, which decode unchanged.
 //! crc32        u32   IEEE CRC of every byte above
 //! end          b"\nEND"
 //! ```
@@ -59,6 +61,10 @@ pub(crate) fn encode(record: &RecordRef<'_>) -> Vec<u8> {
         None => out.push(0),
     }
     put_bytes(&mut out, record.text.as_bytes());
+    // Only written when known, so records without it keep the v0.3 layout.
+    if let Some(disk) = meta.disk_encoding.as_deref() {
+        put_opt(&mut out, Some(disk.as_bytes()));
+    }
     let crc = crc32(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(END);
@@ -103,6 +109,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<DraftSnapshot, String> {
         tag => return Err(format!("invalid base tag {tag}")),
     };
     let text = utf8(r.bytes()?, "text")?;
+    let disk_encoding = if r.pos < r.data.len() {
+        r.opt_bytes()?
+            .map(|bytes| utf8(bytes, "disk encoding"))
+            .transpose()?
+    } else {
+        None
+    };
     if r.pos != r.data.len() {
         return Err("trailing data in draft record".into());
     }
@@ -116,6 +129,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<DraftSnapshot, String> {
             title,
             encoding,
             base,
+            disk_encoding,
         },
         text,
     })

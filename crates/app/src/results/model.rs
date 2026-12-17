@@ -960,7 +960,7 @@ pub(crate) mod tests {
         }
 
         let mut model = ResultsModel::new();
-        model.set_document_namer(|id| (id == DocumentId(7)).then(|| "notes.txt".to_owned()));
+        model.set_document_namer(|id| (id == DocumentId(7)).then_some("notes.txt".to_owned()));
         let run = model.begin(Cancellation::default());
         let added = model
             .push_batch(

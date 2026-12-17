@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::journal::{RetentionPolicy, SnapshotOutcome};
-use crate::state::{LanguageChoice, StateStore, ViewState};
+use crate::state::{FileStamp, LanguageChoice, StateStore, ViewState};
 
 struct Scratch(PathBuf);
 
@@ -634,12 +634,61 @@ fn t058_restore_preserves_recorded_encoding_and_conflicting_disk() {
     );
     assert_eq!(tabs[1].content, TabContent::LoadFromDisk);
     assert_eq!(tabs[1].encoding, None);
+    assert_eq!(tabs[1].tab.encoding.as_deref(), Some("windows-1254"));
     assert_eq!(fs::read(&file).unwrap(), external, "disk copy stays intact");
     assert_eq!(
         journal.recover().unwrap().drafts[0].snapshot.text,
         "İzmir düzenlendi\n",
         "restoring keeps the journal copy available"
     );
+}
+
+#[test]
+fn t066_pending_save_conversion_does_not_change_disk_decoding() {
+    let scratch = Scratch::new("conversion");
+    let file = scratch.path().join("istanbul.txt");
+    fs::write(&file, "İstanbul ışık\n").unwrap();
+    let journal = open_journal(&scratch.journal_root());
+    let mut meta = DraftMeta::for_file(&file, "istanbul.txt");
+    // Decoded as UTF-8, "Save with Encoding > Windows-1254" not yet saved.
+    meta.encoding = Some("windows-1254".into());
+    meta.disk_encoding = Some("utf-8".into());
+    journal
+        .snapshot(SnapshotRequest {
+            id: draft_id_for(TabKey(3)),
+            source_revision: 2,
+            meta: &meta,
+            text: "İstanbul ışık edited\n",
+        })
+        .unwrap();
+    // Externally rewritten (still UTF-8) while RustPad was closed.
+    fs::write(&file, "Ankara ğüşiöç değişti\n").unwrap();
+
+    let state = WorkspaceState {
+        tabs: vec![TabState::file(TabKey(3), &file)],
+        ..WorkspaceState::default()
+    };
+    let offered = offer(&journal, &state).unwrap();
+    let candidate = &offered.candidates[0];
+    assert_eq!(candidate.kind, RecoveryKind::ExternallyChanged);
+    assert_eq!(
+        candidate.snapshot.meta.disk_encoding.as_deref(),
+        Some("utf-8")
+    );
+    let mut next = 10u64;
+    let mut fresh = || {
+        next += 1;
+        TabKey(next)
+    };
+    let tabs = restore_tabs(candidate, &mut fresh);
+    assert_eq!(tabs.len(), 2);
+    // The draft keeps its pending conversion and knows the disk codec.
+    assert_eq!(tabs[0].encoding.as_deref(), Some("windows-1254"));
+    assert_eq!(tabs[0].disk_encoding.as_deref(), Some("utf-8"));
+    // The disk copy is read as UTF-8, not as the draft's save encoding.
+    assert_eq!(tabs[1].content, TabContent::LoadFromDisk);
+    assert_eq!(tabs[1].tab.encoding.as_deref(), Some("utf-8"));
+    assert_eq!(tabs[1].encoding, None);
 }
 
 #[test]
@@ -702,4 +751,46 @@ fn t058_check_disk_distinguishes_states() {
         check_disk(&file.join("below-a-file"), base),
         DiskState::Missing
     );
+}
+
+#[test]
+fn t066_moved_file_draft_joins_at_new_path() {
+    let scratch = Scratch::new("moved-draft");
+    let a = scratch.path().join("a.txt");
+    let b = scratch.path().join("b.txt");
+    fs::write(&a, "base\n").unwrap();
+    let meta = DraftMeta::for_file(&a, "a.txt");
+    let key = TabKey(1);
+    let journal = open_journal(&scratch.journal_root());
+    snap(&journal, key, 1, &meta, "base edited\n");
+
+    let mut state_tab = TabState::file(key, &a);
+    state_tab.stamp = FileStamp::of(&a).ok();
+    let mut state = WorkspaceState {
+        tabs: vec![state_tab],
+        active: Some(key),
+        ..WorkspaceState::default()
+    };
+    fs::rename(&a, &b).unwrap();
+    // This is the state after plan_restore followed the moved file identity.
+    state.tabs[0].path = Some(b.clone());
+    state.tabs[0].title = "b.txt".into();
+    state.tabs[0].stamp = FileStamp::of(&b).ok();
+
+    let offered = offer(&journal, &state).unwrap();
+    assert_eq!(offered.candidates.len(), 1);
+    let candidate = &offered.candidates[0];
+    assert_eq!(candidate.kind, RecoveryKind::Unsaved);
+    assert_eq!(candidate.tab.path.as_deref(), Some(b.as_path()));
+
+    let mut fresh = no_keys;
+    let tabs = restore_tabs(candidate, &mut fresh);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].tab.path.as_deref(), Some(b.as_path()));
+    assert_eq!(tabs[0].origin_hint.as_deref(), Some(b.as_path()));
+    assert_eq!(
+        tabs[0].content,
+        TabContent::Recovered("base edited\n".into())
+    );
+    assert_eq!(fs::read(&b).unwrap(), b"base\n");
 }

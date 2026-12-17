@@ -21,13 +21,14 @@
 //! disk, so a later deliberate save replaces it, while any *new* external edit
 //! is caught by the pre-write recheck again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use rustpad_contracts::DocumentId;
 use rustpad_editor::EditorEngine;
+use rustpad_storage::codec::{DecodedText, Encoding as CodecEncoding};
 use rustpad_storage::watch::{ChangeKind, FileWatcher, WatchEvent};
 use rustpad_storage::{FileFormat, FileStore, LineEnding, LoadedText, StorageError};
 
@@ -128,6 +129,65 @@ fn disk_error(error: &StorageError) -> DiskCheck {
             DiskCheck::Removed
         }
         other => DiskCheck::Unreadable(other.to_string()),
+    }
+}
+
+enum DiskReadFailure {
+    Removed,
+    Unreadable(String),
+}
+
+/// Read `path` for a watcher/conflict check. When the tab has an explicit
+/// codec encoding, decode the exact bytes with that codec instead of letting
+/// the store guess BOM/UTF-8.
+fn load_disk_version(
+    store: &dyn FileStore,
+    path: &Path,
+    encoding: Option<CodecEncoding>,
+) -> Result<DiskVersion, DiskReadFailure> {
+    let Some(encoding) = encoding else {
+        return load_disk_version_auto(store, path);
+    };
+    match store.load_bytes(path) {
+        Ok(bytes) => match DecodedText::decode_explicit(&bytes, encoding) {
+            Ok(decoded) => {
+                let format = crate::encoding::legacy_format_for(encoding, &decoded.text);
+                Ok(DiskVersion {
+                    path: path.to_path_buf(),
+                    text: decoded.text,
+                    format,
+                })
+            }
+            Err(error) => Err(DiskReadFailure::Unreadable(error.to_string())),
+        },
+        Err(StorageError::Io(io_error)) if io_error.kind() == io::ErrorKind::Unsupported => {
+            // In-memory or older stores may not expose raw bytes; fall back to
+            // their decoded load, which can still handle BOM/UTF-8 documents.
+            load_disk_version_auto(store, path)
+        }
+        Err(error) => match disk_error(&error) {
+            DiskCheck::Removed => Err(DiskReadFailure::Removed),
+            DiskCheck::Unreadable(message) => Err(DiskReadFailure::Unreadable(message)),
+            DiskCheck::Unchanged | DiskCheck::Changed(_) => {
+                Err(DiskReadFailure::Unreadable(error.to_string()))
+            }
+        },
+    }
+}
+
+fn load_disk_version_auto(
+    store: &dyn FileStore,
+    path: &Path,
+) -> Result<DiskVersion, DiskReadFailure> {
+    match store.load(path) {
+        Ok(loaded) => Ok(DiskVersion::from_loaded(path, loaded)),
+        Err(error) => match disk_error(&error) {
+            DiskCheck::Removed => Err(DiskReadFailure::Removed),
+            DiskCheck::Unreadable(message) => Err(DiskReadFailure::Unreadable(message)),
+            DiskCheck::Unchanged | DiskCheck::Changed(_) => {
+                Err(DiskReadFailure::Unreadable(error.to_string()))
+            }
+        },
     }
 }
 
@@ -329,6 +389,9 @@ pub enum ConflictError {
     UnknownDocument,
     /// Reload was requested for a deleted/unreadable external version.
     NoExternalVersion,
+    /// Reload was requested for a blocked Save As target. The target is not
+    /// the document's file, so loading it would replace unrelated local text.
+    SaveAsTarget,
 }
 
 impl fmt::Display for ConflictError {
@@ -336,6 +399,9 @@ impl fmt::Display for ConflictError {
         match self {
             Self::UnknownDocument => f.write_str("no pending file conflict for this document"),
             Self::NoExternalVersion => f.write_str("no readable external version to reload"),
+            Self::SaveAsTarget => f.write_str(
+                "the Save As target is not this document's file; choose Save As again to replace it",
+            ),
         }
     }
 }
@@ -390,6 +456,19 @@ pub enum ResolutionOutcome {
 pub struct ConflictManager {
     pending: HashMap<DocumentId, Conflict>,
     baselines: HashMap<DocumentId, DiskBaseline>,
+    /// Documents whose pending conflict is a blocked Save As *target*, not a
+    /// change to the document's own file. Such a conflict never replaces the
+    /// buffer, never moves the document's baseline and never suppresses the
+    /// automatic reload of the document's own file.
+    save_as_targets: HashSet<DocumentId>,
+}
+
+pub(crate) struct WatchDocument<'a> {
+    pub id: DocumentId,
+    pub path: &'a Path,
+    pub engine: &'a dyn EditorEngine,
+    pub dirty: bool,
+    pub encoding: Option<CodecEncoding>,
 }
 
 impl ConflictManager {
@@ -412,7 +491,25 @@ impl ConflictManager {
     }
 
     pub fn take_pending(&mut self, document: DocumentId) -> Option<Conflict> {
+        self.save_as_targets.remove(&document);
         self.pending.remove(&document)
+    }
+
+    /// Whether the document's pending conflict is a blocked Save As target
+    /// rather than an external change to the document's own file.
+    pub fn is_save_as_conflict(&self, document: DocumentId) -> bool {
+        self.pending.contains_key(&document) && self.save_as_targets.contains(&document)
+    }
+
+    /// Drop a pending Save As target conflict, leaving an own-file conflict
+    /// untouched. Returns whether one was dropped.
+    fn drop_save_as_conflict(&mut self, document: DocumentId) -> bool {
+        if self.save_as_targets.remove(&document) {
+            self.pending.remove(&document);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn baseline(&self, document: DocumentId) -> Option<&DiskBaseline> {
@@ -431,13 +528,70 @@ impl ConflictManager {
         Ok(baseline)
     }
 
+    /// Record the disk state from the exact bytes a document was loaded from,
+    /// without reading the file again. Falls back to a fresh read only when
+    /// the bytes cannot be decoded by the storage layer (custom encodings);
+    /// those documents are protected by the tab's exact raw baseline.
+    pub fn track_loaded(
+        &mut self,
+        document: DocumentId,
+        store: &dyn FileStore,
+        path: &Path,
+        bytes: Option<&[u8]>,
+    ) -> Result<DiskBaseline, StorageError> {
+        self.track_loaded_with_encoding(document, store, path, bytes, None)
+    }
+
+    /// Record the disk state from the exact bytes a document was loaded from,
+    /// decoding with the tab's explicit codec when one is present. This keeps
+    /// custom encodings (for example Windows-1254) from falling back to a
+    /// fresh BOM/UTF-8 read.
+    pub fn track_loaded_with_encoding(
+        &mut self,
+        document: DocumentId,
+        store: &dyn FileStore,
+        path: &Path,
+        bytes: Option<&[u8]>,
+        encoding: Option<CodecEncoding>,
+    ) -> Result<DiskBaseline, StorageError> {
+        if let Some(bytes) = bytes {
+            match encoding {
+                Some(encoding) => {
+                    if let Ok(decoded) = DecodedText::decode_explicit(bytes, encoding) {
+                        let format = crate::encoding::legacy_format_for(encoding, &decoded.text);
+                        let baseline = DiskVersion {
+                            path: path.to_path_buf(),
+                            text: decoded.text,
+                            format,
+                        }
+                        .into_baseline();
+                        self.baselines.insert(document, baseline.clone());
+                        return Ok(baseline);
+                    }
+                }
+                None => {
+                    if let Ok(loaded) = LoadedText::from_bytes(bytes) {
+                        let baseline = DiskVersion::from_loaded(path, loaded).into_baseline();
+                        self.baselines.insert(document, baseline.clone());
+                        return Ok(baseline);
+                    }
+                }
+            }
+        }
+        self.track_opened(document, store, path)
+    }
+
     /// Record the disk state produced by a successful self-save.
     pub fn note_saved(&mut self, document: DocumentId, disk: DiskVersion) {
         self.baselines.insert(document, disk.into_baseline());
         self.pending.remove(&document);
+        self.save_as_targets.remove(&document);
     }
 
     fn remember_conflict(&mut self, mut conflict: Conflict) -> Conflict {
+        // A conflict about the document's own file supersedes a stale Save As
+        // target conflict entirely; the two describe different files.
+        self.drop_save_as_conflict(conflict.document);
         // Keep the local version retained from the first conflict while the
         // latest external version is available for comparison/reload.
         if let Some(existing) = self.pending.get(&conflict.document) {
@@ -463,6 +617,31 @@ impl ConflictManager {
         store: &dyn FileStore,
         event: &WatchEvent,
     ) -> ChangeOutcome {
+        let document = WatchDocument {
+            id: document,
+            path,
+            engine,
+            dirty,
+            encoding: None,
+        };
+        self.on_watch_event_with_encoding(document, store, event)
+    }
+
+    /// Feed a watcher event to the conflict manager, decoding the changed disk
+    /// file with the tab's explicit encoding when one was used to open it.
+    fn on_watch_event_with_encoding(
+        &mut self,
+        document: WatchDocument<'_>,
+        store: &dyn FileStore,
+        event: &WatchEvent,
+    ) -> ChangeOutcome {
+        let WatchDocument {
+            id: document,
+            path,
+            engine,
+            dirty,
+            encoding,
+        } = document;
         let change = ExternalChange::from_watch_event(event);
         let disk_path = match &change {
             ExternalChange::Renamed { to } => to.clone(),
@@ -471,16 +650,16 @@ impl ConflictManager {
         let (disk, disk_error) = if matches!(&change, ExternalChange::Removed) {
             (None, None)
         } else {
-            match store.load(&disk_path) {
-                Ok(loaded) => (Some(DiskVersion::from_loaded(&disk_path, loaded)), None),
-                Err(error) => match disk_error(&error) {
-                    DiskCheck::Removed => (None, None),
-                    DiskCheck::Unreadable(message) => (None, Some(message)),
-                    DiskCheck::Unchanged | DiskCheck::Changed(_) => (None, None),
-                },
+            match load_disk_version(store, &disk_path, encoding) {
+                Ok(disk) => (Some(disk), None),
+                Err(DiskReadFailure::Removed) => (None, None),
+                Err(DiskReadFailure::Unreadable(message)) => (None, Some(message)),
             }
         };
 
+        // A blocked Save As target is a different file: it must not turn a
+        // clean external change to this document's own file into a prompt.
+        self.drop_save_as_conflict(document);
         let already_pending = self.pending.contains_key(&document);
         if !dirty && !already_pending {
             match (&change, disk.as_ref()) {
@@ -535,8 +714,26 @@ impl ConflictManager {
         store: &dyn FileStore,
         watcher: &FileWatcher,
     ) -> Option<ChangeOutcome> {
+        let document = WatchDocument {
+            id: document,
+            path,
+            engine,
+            dirty,
+            encoding: None,
+        };
+        self.poll_document_with_encoding(document, store, watcher)
+    }
+
+    /// Poll a document's shared watcher and decode with the tab's explicit
+    /// codec encoding when present.
+    pub(crate) fn poll_document_with_encoding(
+        &mut self,
+        document: WatchDocument<'_>,
+        store: &dyn FileStore,
+        watcher: &FileWatcher,
+    ) -> Option<ChangeOutcome> {
         let event = watcher.poll()?;
-        Some(self.on_watch_event(document, path, engine, dirty, store, &event))
+        Some(self.on_watch_event_with_encoding(document, store, &event))
     }
 
     /// Apply a deliberate choice to a pending conflict.
@@ -554,6 +751,29 @@ impl ConflictManager {
         let Some(conflict) = self.pending.get(&document).cloned() else {
             return Err(ConflictError::UnknownDocument);
         };
+        if self.save_as_targets.contains(&document) {
+            // The conflict is about a Save As target, not the document's own
+            // file: never load the target into the buffer and never move the
+            // document's baseline to it.
+            return match choice {
+                ConflictChoice::Compare => {
+                    Ok(ResolutionOutcome::Compared(conflict.compare(engine)))
+                }
+                ConflictChoice::Cancel => Ok(ResolutionOutcome::Cancelled {
+                    document,
+                    path: conflict.path.clone(),
+                }),
+                ConflictChoice::KeepLocal => {
+                    self.drop_save_as_conflict(document);
+                    Ok(ResolutionOutcome::KeptLocal {
+                        document,
+                        path: conflict.path.clone(),
+                        local_text: engine.text(),
+                    })
+                }
+                ConflictChoice::ReloadDisk => Err(ConflictError::SaveAsTarget),
+            };
+        }
         match choice {
             ConflictChoice::Compare => Ok(ResolutionOutcome::Compared(conflict.compare(engine))),
             ConflictChoice::Cancel => Ok(ResolutionOutcome::Cancelled {
@@ -562,6 +782,7 @@ impl ConflictManager {
             }),
             ConflictChoice::KeepLocal => {
                 self.pending.remove(&document);
+                let destination = conflict.destination_path();
                 match &conflict.disk {
                     Some(disk) => {
                         self.baselines
@@ -571,7 +792,18 @@ impl ConflictManager {
                         // The file is gone; a deliberate later save recreates it.
                         self.baselines.remove(&document);
                     }
-                    None => {}
+                    None => {
+                        // An unreadable rename still changes the document's
+                        // path; never retain the old path's baseline as if it
+                        // described the new destination.
+                        let stale = self
+                            .baselines
+                            .get(&document)
+                            .is_some_and(|baseline| baseline.path != destination);
+                        if stale {
+                            self.baselines.remove(&document);
+                        }
+                    }
                 }
                 Ok(ResolutionOutcome::KeptLocal {
                     document,
@@ -635,11 +867,56 @@ impl ConflictManager {
                 self.pending.remove(&document);
             }
             WriteResult::Conflict(conflict) => {
-                let conflict = self.remember_conflict(conflict.clone());
-                let _ = conflict;
+                let _ = self.remember_conflict(conflict.clone());
             }
         }
         Ok(result)
+    }
+
+    /// Save a document to a Save As target that is not its current file,
+    /// rechecking the target against `expectation` first.
+    ///
+    /// A blocked write is retained as a *Save As target* conflict: it can be
+    /// compared, kept (dismissed) or cancelled, but never reloaded into the
+    /// buffer, and it never replaces a pending conflict about the document's
+    /// own file or that file's baseline.
+    pub fn save_as_with_expectation(
+        &mut self,
+        document: DocumentId,
+        store: &dyn FileStore,
+        path: &Path,
+        text: &str,
+        format: FileFormat,
+        expectation: WriteExpectation,
+    ) -> Result<WriteResult, StorageError> {
+        let result = save_with_recheck(document, store, path, text, format, &expectation)?;
+        match &result {
+            WriteResult::Written(disk) => self.note_saved(document, disk.clone()),
+            WriteResult::Conflict(conflict) => {
+                self.record_blocked_save(conflict.clone(), true);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Record a write that was blocked by a caller-side pre-write check (for
+    /// example a custom codec written as exact bytes, which cannot go through
+    /// the legacy `FileStore::save` format). A Save As target conflict never
+    /// replaces the document's own pending conflict or baseline and refuses
+    /// Reload; an own-file conflict follows the same merge rules as
+    /// `save_with_expectation`.
+    pub(crate) fn record_blocked_save(&mut self, conflict: Conflict, save_as_target: bool) {
+        let document = conflict.document;
+        if save_as_target {
+            let own_file_pending =
+                self.pending.contains_key(&document) && !self.save_as_targets.contains(&document);
+            if !own_file_pending {
+                self.pending.insert(document, conflict);
+                self.save_as_targets.insert(document);
+            }
+        } else {
+            let _ = self.remember_conflict(conflict);
+        }
     }
 }
 
@@ -654,13 +931,19 @@ pub enum WriteExpectation {
     Absent,
     /// The target must still contain exactly this baseline.
     Unchanged(DiskBaseline),
+    /// The target existed with exactly these bytes, which the store cannot
+    /// decode (for example a Windows-1254 file chosen as a Save As target).
+    /// The confirmed overwrite proceeds only while the bytes are unchanged.
+    ExactBytes(Vec<u8>),
     /// No precondition. Use only for an explicitly confirmed overwrite.
     Unconditional,
 }
 
 impl WriteExpectation {
     /// Capture the current target state. A missing path yields `Absent`;
-    /// an existing readable file yields `Unchanged`.
+    /// an existing readable file yields `Unchanged`; an existing file the
+    /// store cannot decode yields its exact bytes (`ExactBytes`) when the
+    /// store can read raw bytes.
     pub fn capture(store: &dyn FileStore, path: &Path) -> Result<Self, StorageError> {
         match store.load(path) {
             Ok(loaded) => Ok(Self::Unchanged(DiskBaseline {
@@ -670,7 +953,13 @@ impl WriteExpectation {
             })),
             Err(error) => match disk_error(&error) {
                 DiskCheck::Removed => Ok(Self::Absent),
-                _ => Err(error),
+                _ => match store.load_bytes(path) {
+                    Ok(bytes) => Ok(Self::ExactBytes(bytes)),
+                    Err(bytes_error) => match disk_error(&bytes_error) {
+                        DiskCheck::Removed => Ok(Self::Absent),
+                        _ => Err(error),
+                    },
+                },
             },
         }
     }
@@ -686,6 +975,134 @@ pub enum WriteResult {
     Conflict(Conflict),
 }
 
+/// How an [`WriteExpectation::Absent`] precondition checks that the target is
+/// still missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AbsentProbe {
+    /// Probe through decoded `load_text` (store-backed writes).
+    Decoded,
+    /// Probe through `read_bytes` first (raw custom-codec writes that bypass
+    /// the `FileStore` for writing and must still see physical files).
+    RawBytes,
+}
+
+/// Re-read `path` and check `expectation` without writing anything.
+///
+/// `read_bytes` supplies the exact-byte probe (`FileStore::load_bytes` for
+/// store-backed writes, `rustpad_storage::files::read_exact` for raw custom
+/// codec writes that bypass the FileStore abstraction). `load_text` supplies
+/// decoded versions for conflict details and the `Unchanged` baseline check.
+///
+/// Returns the blocking [`Conflict`] when the precondition fails, or `Ok(())`
+/// when the caller may proceed with its write.
+pub(crate) fn check_expectation<RB, LT>(
+    document: DocumentId,
+    path: &Path,
+    text: &str,
+    expectation: &WriteExpectation,
+    read_bytes: RB,
+    load_text: LT,
+    absent_probe: AbsentProbe,
+) -> Result<(), Box<Conflict>>
+where
+    RB: Fn(&Path) -> Result<Vec<u8>, StorageError>,
+    LT: Fn(&Path) -> Result<LoadedText, StorageError>,
+{
+    let blocked =
+        |change: ExternalChange, disk: Option<DiskVersion>, disk_error: Option<String>| {
+            Box::new(blocked_conflict(
+                document, path, text, change, disk, disk_error,
+            ))
+        };
+    let unreadable = |error: StorageError| {
+        let (change, message) = match disk_error(&error) {
+            DiskCheck::Removed => (ExternalChange::Removed, None),
+            DiskCheck::Unreadable(message) => (ExternalChange::Unreadable, Some(message)),
+            DiskCheck::Unchanged | DiskCheck::Changed(_) => {
+                (ExternalChange::Unreadable, Some(error.to_string()))
+            }
+        };
+        blocked(change, None, message)
+    };
+    match expectation {
+        WriteExpectation::Unconditional => Ok(()),
+        WriteExpectation::Unchanged(baseline) => {
+            let expected = DiskBaseline {
+                path: path.to_path_buf(),
+                text: baseline.text.clone(),
+                format: baseline.format,
+            };
+            match load_text(path) {
+                Ok(loaded) if expected.matches_loaded(&loaded) => Ok(()),
+                Ok(loaded) => Err(blocked(
+                    ExternalChange::Modified,
+                    Some(DiskVersion::from_loaded(path, loaded)),
+                    None,
+                )),
+                Err(error) => Err(unreadable(error)),
+            }
+        }
+        WriteExpectation::ExactBytes(expected) => match read_bytes(path) {
+            Ok(current) if current == *expected => Ok(()),
+            Ok(_) => {
+                // Show the new external version when it can be decoded;
+                // otherwise report it as changed but undecodable.
+                let (disk, disk_error) = match load_text(path) {
+                    Ok(loaded) => (Some(DiskVersion::from_loaded(path, loaded)), None),
+                    Err(error) => (
+                        None,
+                        Some(format!(
+                            "the file changed on disk and cannot be decoded: {error}"
+                        )),
+                    ),
+                };
+                Err(blocked(ExternalChange::Modified, disk, disk_error))
+            }
+            Err(error) => Err(unreadable(error)),
+        },
+        WriteExpectation::Absent => match absent_probe {
+            AbsentProbe::Decoded => match load_text(path) {
+                Err(error) if disk_error(&error) == DiskCheck::Removed => Ok(()),
+                Ok(loaded) => Err(blocked(
+                    ExternalChange::Modified,
+                    Some(DiskVersion::from_loaded(path, loaded)),
+                    None,
+                )),
+                Err(error) => Err(blocked(
+                    ExternalChange::Unreadable,
+                    None,
+                    Some(error.to_string()),
+                )),
+            },
+            AbsentProbe::RawBytes => match read_bytes(path) {
+                Ok(_) => match load_text(path) {
+                    Ok(loaded) => Err(blocked(
+                        ExternalChange::Modified,
+                        Some(DiskVersion::from_loaded(path, loaded)),
+                        None,
+                    )),
+                    Err(error) => Err(blocked(
+                        ExternalChange::Unreadable,
+                        None,
+                        Some(error.to_string()),
+                    )),
+                },
+                Err(error) => match disk_error(&error) {
+                    DiskCheck::Removed => Ok(()),
+                    DiskCheck::Unreadable(message) => {
+                        Err(blocked(ExternalChange::Unreadable, None, Some(message)))
+                    }
+                    DiskCheck::Unchanged | DiskCheck::Changed(_) => Err(blocked(
+                        ExternalChange::Unreadable,
+                        None,
+                        Some(error.to_string()),
+                    )),
+                },
+            },
+        },
+    }
+}
+
 /// Re-read the target and only write when the expectation still holds.
 ///
 /// The encoding is preserved from `format`; the line-ending metadata is
@@ -699,72 +1116,16 @@ pub fn save_with_recheck(
     format: FileFormat,
     expectation: &WriteExpectation,
 ) -> Result<WriteResult, StorageError> {
-    match expectation {
-        WriteExpectation::Unconditional => {}
-        WriteExpectation::Unchanged(baseline) => {
-            let expected = DiskBaseline {
-                path: path.to_path_buf(),
-                text: baseline.text.clone(),
-                format: baseline.format,
-            };
-            match recheck_disk(store, &expected) {
-                DiskCheck::Unchanged => {}
-                DiskCheck::Changed(disk) => {
-                    return Ok(WriteResult::Conflict(blocked_conflict(
-                        document,
-                        path,
-                        text,
-                        ExternalChange::Modified,
-                        Some(disk),
-                        None,
-                    )));
-                }
-                DiskCheck::Removed => {
-                    return Ok(WriteResult::Conflict(blocked_conflict(
-                        document,
-                        path,
-                        text,
-                        ExternalChange::Removed,
-                        None,
-                        None,
-                    )));
-                }
-                DiskCheck::Unreadable(message) => {
-                    return Ok(WriteResult::Conflict(blocked_conflict(
-                        document,
-                        path,
-                        text,
-                        ExternalChange::Unreadable,
-                        None,
-                        Some(message),
-                    )));
-                }
-            }
-        }
-        WriteExpectation::Absent => match store.load(path) {
-            Err(error) if matches!(&error, StorageError::Io(io) if io.kind() == io::ErrorKind::NotFound) =>
-                {}
-            Ok(loaded) => {
-                return Ok(WriteResult::Conflict(blocked_conflict(
-                    document,
-                    path,
-                    text,
-                    ExternalChange::Modified,
-                    Some(DiskVersion::from_loaded(path, loaded)),
-                    None,
-                )));
-            }
-            Err(error) => {
-                return Ok(WriteResult::Conflict(blocked_conflict(
-                    document,
-                    path,
-                    text,
-                    ExternalChange::Unreadable,
-                    None,
-                    Some(error.to_string()),
-                )));
-            }
-        },
+    if let Err(conflict) = check_expectation(
+        document,
+        path,
+        text,
+        expectation,
+        |path| store.load_bytes(path),
+        |path| store.load(path),
+        AbsentProbe::Decoded,
+    ) {
+        return Ok(WriteResult::Conflict(*conflict));
     }
 
     let write_format = FileFormat {
@@ -779,7 +1140,7 @@ pub fn save_with_recheck(
     }))
 }
 
-fn blocked_conflict(
+pub(crate) fn blocked_conflict(
     document: DocumentId,
     path: &Path,
     text: &str,

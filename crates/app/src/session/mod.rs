@@ -14,20 +14,17 @@
 //!   shown in a split view.
 
 use std::cell::RefCell;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gtk::glib;
-use gtk::prelude::*;
-
 use rustpad_session::journal::{
-    BaseFingerprint, DraftMeta, Journal, JournalStatus, JournalWriter, PendingSnapshot,
-    RetentionPolicy, WriterEvent,
+    DraftId, DraftMeta, Journal, JournalStatus, JournalWriter, PendingSnapshot, RetentionPolicy,
+    SkipReason, WriterEvent,
 };
 use rustpad_session::recovery::{
     apply_choice, draft_id_for, import_legacy, key_source, offer, ChoiceOutcome, RecoveredTab,
@@ -35,10 +32,13 @@ use rustpad_session::recovery::{
 };
 use rustpad_session::state::{
     plan_restore, FileStamp, FsProbe, ParkedTab, SplitOrientation as StateSplit, StateStore,
-    StateWriter, TabKey, TabState, ViewLayout, WorkspaceState,
+    StateWriter, TabKey, TabState, TabStatus, ViewLayout, WorkspaceState,
 };
 
-use crate::encoding::Encoding;
+use crate::encoding::{
+    is_auto_detected_encoding, open_document, parse_encoding_label, DocumentEncoding, Encoding,
+    OpenedDocument,
+};
 use crate::ports::{DocumentId, EditorEngine};
 use crate::shell::{Shell, Tab, TabHost};
 use rustpad_storage::files::FileState;
@@ -62,12 +62,14 @@ pub fn state_root() -> Option<PathBuf> {
         .map(|home| home.join(".local/state/rustpad"))
 }
 
-/// Single-writer lease for one private profile directory. The lease is a
-/// small lock file containing the owner's PID; a stale lock left by a killed
-/// process is detected through `/proc` and replaced safely.
+/// Single-writer lease for one private profile directory. The lease is an
+/// OS advisory `flock`/`File::try_lock` on the stable regular file
+/// `profile.lock`; the PID is written only for diagnostics. The lock is tied
+/// to the open file description, so killing the holder releases it in the
+/// kernel even though the file is never unlinked.
 pub struct ProfileLease {
     path: PathBuf,
-    pid: u32,
+    _file: File,
 }
 
 impl ProfileLease {
@@ -76,60 +78,128 @@ impl ProfileLease {
     }
 }
 
-impl Drop for ProfileLease {
-    fn drop(&mut self) {
-        let current = fs::read_to_string(&self.path).unwrap_or_default();
-        if current.trim() == self.pid.to_string() {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
+/// Linux `O_NOFOLLOW`; the numeric value is stable across supported Linux
+/// architectures (asm-generic and x86_64 both use 00400000).
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0o400000;
+
+fn invalid_lock(path: &Path, what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("the profile lock {} is {what}", path.display()),
+    )
 }
 
 /// Acquire the profile lease. Returns `Ok(None)` when another live instance
-/// holds it.
+/// holds it. The stable regular `profile.lock` is never unlinked, including on
+/// drop; only the kernel releases the advisory lock after the open file is
+/// closed (or the process exits).
 pub fn acquire_lock(root: &Path) -> io::Result<Option<ProfileLease>> {
     fs::create_dir_all(root)?;
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the session directory is not a real directory",
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
     }
     let path = root.join("profile.lock");
-    for _ in 0..3 {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let pid = std::process::id();
-                writeln!(file, "{pid}")?;
-                file.sync_all()?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-                }
-                return Ok(Some(ProfileLease { path, pid }));
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                return Err(invalid_lock(&path, "a symlink"));
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let existing = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok());
-                let live = existing.is_some_and(|pid| {
-                    pid == std::process::id() || Path::new(&format!("/proc/{pid}")).exists()
-                });
-                if live {
-                    return Ok(None);
-                }
-                let _ = fs::remove_file(&path);
+            if !file_type.is_file() {
+                return Err(invalid_lock(&path, "not a regular file"));
             }
-            Err(error) => return Err(error),
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = options.open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid_lock(&path, "not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = fs::symlink_metadata(&path)?;
+        if current.file_type().is_symlink()
+            || !current.file_type().is_file()
+            || current.dev() != meta.dev()
+            || current.ino() != meta.ino()
+        {
+            return Err(invalid_lock(&path, "not the stable regular file"));
         }
     }
-    Ok(None)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+
+    let pid = std::process::id();
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    writeln!(file, "{pid}")?;
+    file.sync_all()?;
+    Ok(Some(ProfileLease { path, _file: file }))
+}
+
+/// What the writer confirmed durable for one draft.
+struct ConfirmedDraft {
+    source_revision: u64,
+    meta: DraftMeta,
+}
+
+/// The journal metadata currently describing `tab`.
+fn draft_meta(tab: &Tab) -> DraftMeta {
+    let path = tab.path();
+    DraftMeta {
+        origin: path.clone(),
+        title: tab.title(),
+        encoding: Some(tab.document_encoding().save_encoding().label().to_owned()),
+        // `None` is meaningful: the buffer was not loaded from the file
+        // currently on disk (for example after Keep Local on a deleted file
+        // or Reload Disk adopting bytes the file has since changed past).
+        // Never replace an unknown base with a fresh fingerprint of the disk,
+        // or recovery would misclassify the draft as an unsaved edit of the
+        // current file and let a save overwrite the external version.
+        base: tab.base_fingerprint(),
+        // The codec of the bytes on disk stays separate from a pending
+        // "Save with Encoding" conversion of the draft.
+        disk_encoding: path
+            .as_ref()
+            .map(|_| tab.document_encoding().decoded_as().label().to_owned()),
+    }
 }
 
 /// Live session runtime for one window profile.
 pub struct SessionRuntime {
     root: PathBuf,
-    _lease: ProfileLease,
     state_store: Arc<StateStore>,
     state_writer: StateWriter,
     journal: Arc<Journal>,
@@ -137,7 +207,15 @@ pub struct SessionRuntime {
     journal_events: RefCell<Receiver<WriterEvent>>,
     recovery: RefCell<Option<RecoveryOffer>>,
     parked: RefCell<Vec<ParkedTab>>,
+    workspace_root: RefCell<Option<PathBuf>>,
     last_error: RefCell<Option<String>>,
+    /// Newest editor revision and metadata per draft confirmed durable by the
+    /// writer. Metadata is part of the check because encoding/BOM, conflict
+    /// base and rename updates do not advance the editor revision.
+    confirmed: RefCell<std::collections::HashMap<DraftId, ConfirmedDraft>>,
+    /// Declared last so both background writers are drained and joined before
+    /// the profile lease is released.
+    _lease: ProfileLease,
 }
 
 impl SessionRuntime {
@@ -159,7 +237,6 @@ impl SessionRuntime {
                 .map_err(|error| format!("could not start the journal writer: {error}"))?;
         Ok(Some(Self {
             root: root.to_path_buf(),
-            _lease: lease,
             state_store,
             state_writer,
             journal,
@@ -167,7 +244,10 @@ impl SessionRuntime {
             journal_events: RefCell::new(journal_events),
             recovery: RefCell::new(None),
             parked: RefCell::new(Vec::new()),
+            workspace_root: RefCell::new(None),
             last_error: RefCell::new(None),
+            confirmed: RefCell::default(),
+            _lease: lease,
         }))
     }
 
@@ -199,57 +279,109 @@ impl SessionRuntime {
         self.last_error.borrow().clone()
     }
 
+    pub fn workspace_root(&self) -> Option<PathBuf> {
+        self.workspace_root.borrow().clone()
+    }
+
+    pub fn set_workspace_root(&self, root: Option<PathBuf>) {
+        *self.workspace_root.borrow_mut() = root;
+    }
+
     /// Submit the current shell state to the background state writer.
     pub fn submit_state(&self, host: &TabHost) {
         let mut state = capture_workspace(host);
         state.parked = self.parked.borrow().clone();
+        state.workspace_root = self.workspace_root.borrow().clone();
         state.normalize();
         self.state_writer.submit(state);
     }
 
-    /// Persist the current state and flush the journal. Used at quit, never
-    /// during ordinary editing.
-    pub fn flush(&self, host: &TabHost) -> Result<(), String> {
+    /// Persist the current workspace state only (no journal work).
+    pub fn flush_state(&self, host: &TabHost) -> Result<(), String> {
         let mut state = capture_workspace(host);
         state.parked = self.parked.borrow().clone();
+        state.workspace_root = self.workspace_root.borrow().clone();
         state.normalize();
         self.state_writer.submit(state);
         self.state_writer
             .flush(Duration::from_secs(5))
-            .map_err(|error| {
+            .inspect_err(|error| {
                 *self.last_error.borrow_mut() = Some(error.clone());
-                error
-            })?;
+            })
+    }
+
+    /// Persist the current state and flush the journal. Used at quit, never
+    /// during ordinary editing.
+    ///
+    /// Every document that needs protection is queued here as well, so an
+    /// edit whose idle-priority journal callback has not run yet (for example
+    /// a keystroke and Ctrl+Q in the same input batch) is still written
+    /// before the window closes. `Ok` only means the workspace state was
+    /// recorded; use [`SessionRuntime::unprotected_tabs`] to learn whether
+    /// every dirty text revision is durable.
+    pub fn flush(&self, host: &TabHost) -> Result<(), String> {
+        self.flush_state(host)?;
+        for tab in host.tabs() {
+            self.submit_journal(&tab);
+        }
         self.journal_writer.flush();
+        if let Some(warning) = self.poll_journal_events() {
+            *self.last_error.borrow_mut() = Some(warning);
+        }
         if let Some(message) = self.journal.status().user_message() {
             *self.last_error.borrow_mut() = Some(message.to_owned());
         }
         Ok(())
     }
 
+    /// Whether `tab` holds text that only exists in memory unless journaled.
+    fn needs_protection(tab: &Tab) -> bool {
+        tab.is_dirty() || (tab.path().is_none() && !tab.engine().text().is_empty())
+    }
+
+    /// Tabs whose current editor revision and metadata are not confirmed as
+    /// durable in the journal. Closing the window must ask before discarding
+    /// these.
+    pub fn unprotected_tabs(&self, host: &TabHost) -> Vec<Rc<Tab>> {
+        let _ = self.poll_journal_events();
+        let confirmed = self.confirmed.borrow();
+        host.tabs()
+            .into_iter()
+            .filter(|tab| Self::needs_protection(tab))
+            .filter(|tab| {
+                let revision = tab.engine().version().revision.0;
+                let meta = draft_meta(tab);
+                !tab.draft_id()
+                    .and_then(|id| confirmed.get(&id))
+                    .is_some_and(|durable| {
+                        durable.source_revision >= revision && durable.meta == meta
+                    })
+            })
+            .collect()
+    }
+
     /// Queue a durable snapshot of one dirty/untitled document. The journal
     /// writer coalesces bursts and the journal itself skips unchanged text.
     pub fn submit_journal(&self, tab: &Tab) {
         let text = tab.engine().text();
-        let path = tab.path();
-        if !tab.is_dirty() && (path.is_some() || text.is_empty()) {
+        if !Self::needs_protection(tab) {
+            // Undoing back to the saved text (or clearing an untitled buffer)
+            // makes the tab clean. Remove any recovery draft left by the
+            // earlier edit so it cannot be resurrected after restart. The
+            // clean revision itself is not discarded, because a conversion
+            // made without advancing the editor revision must still journal.
+            if tab.draft_id().is_some() {
+                let through = tab.engine().version().revision.0.saturating_sub(1);
+                self.discard_draft_through(tab, through);
+            }
             return;
         }
         let id = tab.draft_id().unwrap_or_else(|| draft_id_for(tab.key()));
         tab.set_draft_id(Some(id));
-        let meta = DraftMeta {
-            origin: path.clone(),
-            title: tab.title(),
-            encoding: Some(tab.document_encoding().save_encoding().label().to_owned()),
-            base: tab.base_fingerprint().or_else(|| {
-                path.as_deref()
-                    .and_then(|path| BaseFingerprint::of(path).ok())
-            }),
-        };
         self.journal_writer.submit(PendingSnapshot {
             id,
             source_revision: tab.engine().version().revision.0,
-            meta,
+            meta: draft_meta(tab),
             text,
         });
     }
@@ -258,14 +390,41 @@ impl SessionRuntime {
     /// covered revision is retained in the bounded backup history.
     pub fn mark_saved(&self, tab: &Tab, source_revision: u64) {
         let id = tab.draft_id().unwrap_or_else(|| draft_id_for(tab.key()));
-        let _ = self.journal.mark_saved(id, source_revision);
+        // Any snapshot still queued for this draft was taken from the text
+        // and metadata that this save just wrote; drop it before marking the
+        // save so stale pre-save metadata cannot be re-journaled afterwards.
+        self.journal_writer.cancel(id);
+        let text = tab.engine().text();
+        let meta = draft_meta(tab);
+        if self
+            .journal
+            .mark_saved_snapshot(id, source_revision, &meta, &text)
+            .is_ok()
+        {
+            // The save settled this draft. A later edit derives the same
+            // identity from the tab key and journals again.
+            tab.set_draft_id(None);
+        }
     }
 
     /// Discard recovery content only after a deliberate discard.
+    ///
+    /// Only the revisions up to the tab's current editor revision are
+    /// discarded. The tab keeps the same draft identity, so edits made after
+    /// a Reload Disk or Discard and Reopen are journaled again and remain
+    /// recoverable after a forced exit.
     pub fn discard_draft(&self, tab: &Tab) {
+        let through = tab.engine().version().revision.0;
+        self.discard_draft_through(tab, through);
+    }
+
+    fn discard_draft_through(&self, tab: &Tab, through: u64) {
         if let Some(id) = tab.draft_id() {
             self.journal_writer.cancel(id);
-            let _ = self.journal.discard(id);
+            if self.journal.discard_through(id, through).is_ok() {
+                tab.set_draft_id(None);
+            }
+            self.confirmed.borrow_mut().remove(&id);
         }
     }
 
@@ -273,12 +432,55 @@ impl SessionRuntime {
     /// warning, if any.
     pub fn poll_journal_events(&self) -> Option<String> {
         let mut warning = None;
-        let mut receiver = self.journal_events.borrow_mut();
+        let receiver = self.journal_events.borrow();
+        let mut confirmed = self.confirmed.borrow_mut();
         while let Ok(event) = receiver.try_recv() {
-            if let WriterEvent::Failed { message, .. } = event {
-                warning = Some(format!(
-                    "Unsaved changes could not be protected ({message}). They are only kept in memory."
-                ));
+            match event {
+                WriterEvent::Confirmed {
+                    id,
+                    source_revision,
+                    meta,
+                    ..
+                } => {
+                    let entry = confirmed.entry(id).or_insert_with(|| ConfirmedDraft {
+                        source_revision,
+                        meta: meta.clone(),
+                    });
+                    if source_revision >= entry.source_revision {
+                        entry.source_revision = source_revision;
+                        entry.meta = meta;
+                    }
+                }
+                // Both mean an equal or newer revision is already durable
+                // (or already saved to the file itself). Only a confirmation
+                // with matching metadata proves the current document state
+                // is protected, especially for metadata-only updates.
+                WriterEvent::Skipped {
+                    id,
+                    source_revision,
+                    reason: SkipReason::Stale | SkipReason::AlreadySaved,
+                    meta,
+                } => match confirmed.get_mut(&id) {
+                    Some(entry) if entry.meta == meta => {
+                        entry.source_revision = entry.source_revision.max(source_revision);
+                    }
+                    Some(_) => {}
+                    None => {
+                        confirmed.insert(
+                            id,
+                            ConfirmedDraft {
+                                source_revision,
+                                meta,
+                            },
+                        );
+                    }
+                },
+                WriterEvent::Skipped { .. } => {}
+                WriterEvent::Failed { message, .. } => {
+                    warning = Some(format!(
+                        "Unsaved changes could not be protected ({message}). They are only kept in memory."
+                    ));
+                }
             }
         }
         warning
@@ -326,26 +528,6 @@ fn orientation_to_editor(
     }
 }
 
-fn restore_split_ratio(workspace: &rustpad_editor::split::SplitWorkspace, ratio_permille: u16) {
-    let paned = workspace.paned().clone();
-    let tries = Rc::new(std::cell::Cell::new(0u32));
-    glib::timeout_add_local(Duration::from_millis(20), move || {
-        let width = paned.width();
-        if width > 0 || tries.get() >= 25 {
-            let position = if width > 0 {
-                ((i64::from(width) * i64::from(ratio_permille)) / 1000) as i32
-            } else {
-                paned.position()
-            };
-            paned.set_position(position);
-            glib::ControlFlow::Break
-        } else {
-            tries.set(tries.get() + 1);
-            glib::ControlFlow::Continue
-        }
-    });
-}
-
 /// Capture tab, view, language, bookmark and split-layout state. Dirty text
 /// belongs to the journal and is intentionally absent here.
 pub fn capture_workspace(host: &TabHost) -> WorkspaceState {
@@ -361,19 +543,12 @@ pub fn capture_workspace(host: &TabHost) -> WorkspaceState {
         .and_then(|tab| tab.split_orientation())
         .map(orientation_to_state)
         .unwrap_or(StateSplit::None);
+    // The layout record keeps the active tab's values for readers of older
+    // snapshots; each tab record below carries its own direction and ratio.
     let ratio_permille = active_tab
         .as_ref()
-        .and_then(|tab| tab.split_workspace())
-        .map(|workspace| {
-            let paned = workspace.paned();
-            let width = paned.width().max(0) as i64;
-            if width > 0 {
-                ((i64::from(paned.position().max(0)) * 1000) / width).clamp(50, 950) as u16
-            } else {
-                500
-            }
-        })
-        .unwrap_or(500);
+        .and_then(|tab| tab.split_ratio_permille())
+        .unwrap_or(rustpad_session::state::DEFAULT_SPLIT_RATIO);
     let focus_secondary = active_tab
         .as_ref()
         .and_then(|tab| tab.split_workspace())
@@ -399,10 +574,18 @@ pub fn capture_workspace(host: &TabHost) -> WorkspaceState {
         .map(|tab| TabState {
             key: tab.key(),
             path: tab.path(),
+            encoding: tab
+                .path()
+                .map(|_| tab.document_encoding().decoded_as().label().to_owned()),
             title: tab.title(),
             language: tab.language_choice(),
             primary: tab.view_state(false),
-            secondary: tab.is_split().then(|| tab.view_state(true)),
+            secondary: tab.is_split().then_some(tab.view_state(true)),
+            split: tab
+                .split_orientation()
+                .map(orientation_to_state)
+                .unwrap_or(StateSplit::None),
+            split_ratio: tab.split_ratio_permille(),
             bookmarks: tab.manual_bookmark_lines(),
             stamp: tab
                 .path()
@@ -415,19 +598,24 @@ pub fn capture_workspace(host: &TabHost) -> WorkspaceState {
         active,
         layout,
         parked: Vec::new(),
+        workspace_root: None,
     };
     state.normalize();
     state
 }
 
 fn apply_saved_tab_views(tab: &Tab, saved: &TabState, shell: &Shell) {
+    // The file may have changed while RustPad was closed, so saved offsets
+    // are clamped to character boundaries of the text actually loaded.
+    let mut clamped = saved.clone();
+    clamped.clamp_to(&tab.engine().text());
     let detected = match tab.path() {
         Some(path) => shell.detect_language(&path, &tab.engine().text()),
         None => None,
     };
-    tab.apply_language_choice(&saved.language, detected);
-    tab.apply_manual_bookmarks(&saved.bookmarks);
-    tab.apply_view_state(&saved.primary, false);
+    tab.apply_language_choice(&clamped.language, detected);
+    tab.apply_manual_bookmarks(&clamped.bookmarks);
+    tab.apply_view_state(&clamped.primary, false);
 }
 
 fn open_recovered_tab(
@@ -435,38 +623,98 @@ fn open_recovered_tab(
     recovered: RecoveredTab,
     messages: &mut Vec<String>,
 ) -> Option<(TabKey, Rc<Tab>, TabState)> {
-    let saved = recovered.tab.clone();
+    let mut saved = recovered.tab.clone();
+    let recovered_content = matches!(&recovered.content, TabContent::Recovered(_));
     let text_for_detect = match &recovered.content {
         TabContent::Recovered(text) => text.clone(),
         TabContent::LoadFromDisk => String::new(),
     };
     let path = saved.path.clone();
     let title = saved.title.clone();
+    // `recorded_encoding` is what the draft will be saved with;
+    // `disk_encoding` is how the file's bytes were decoded. They differ while
+    // an unsaved "Save with Encoding" conversion is pending, and disk reads
+    // (watcher, conflicts, Reload) must keep using the disk codec.
+    let recorded_encoding = recovered.encoding.as_deref().and_then(parse_encoding_label);
+    let disk_encoding = recovered
+        .disk_encoding
+        .as_deref()
+        .and_then(parse_encoding_label);
+    let saved_encoding = saved.encoding.as_deref().and_then(parse_encoding_label);
+    // Auto-detectable UTF-8/UTF-16 BOM codecs are re-detected from the current
+    // file so a BOM added or removed while RustPad was closed is handled.
+    let preferred_encoding = saved_encoding
+        .or(disk_encoding)
+        .or(recorded_encoding)
+        .filter(|encoding| !is_auto_detected_encoding(*encoding));
+    let draft_encoding = |decoded_as: Encoding| {
+        DocumentEncoding::converting(decoded_as, recorded_encoding.unwrap_or(decoded_as))
+    };
     let tab = shell.tabs().add_untitled_with_name(title);
     tab.set_key(saved.key);
     shell.tabs().reserve_key(saved.key);
+    // The exact bytes the tab's saved text was decoded from.
+    let mut loaded_bytes: Option<Vec<u8>> = None;
     match recovered.content {
         TabContent::Recovered(text) => match (&path, recovered.draft) {
-            (Some(path), Some(_)) => match FileState::open(shell.store().as_ref(), path) {
-                Ok((state, _disk_text)) => {
-                    tab.set_file_state_and_text(state, &text);
+            (Some(path), Some(_)) => {
+                match open_document(shell.store().as_ref(), path, preferred_encoding) {
+                    Ok(OpenedDocument {
+                        state,
+                        encoding,
+                        bytes,
+                        ..
+                    }) => {
+                        tab.set_file_state_and_text(state, &text);
+                        tab.set_document_encoding_with_origin(
+                            draft_encoding(encoding),
+                            !is_auto_detected_encoding(encoding),
+                        );
+                        loaded_bytes = bytes;
+                    }
+                    Err(error) => {
+                        messages.push(format!(
+                            "Could not read {} while restoring recovery content: {error}",
+                            path.display()
+                        ));
+                        tab.set_file_state_and_text(FileState::untitled(), &text);
+                        if let Some(encoding) = recorded_encoding {
+                            tab.set_document_encoding_with_origin(
+                                DocumentEncoding::new(encoding),
+                                !is_auto_detected_encoding(encoding),
+                            );
+                        }
+                    }
                 }
-                Err(error) => {
-                    messages.push(format!(
-                        "Could not read {} while restoring recovery content: {error}",
-                        path.display()
-                    ));
-                    tab.set_file_state_and_text(FileState::untitled(), &text);
-                }
-            },
+            }
             _ => {
                 tab.set_file_state_and_text(FileState::untitled(), &text);
+                if let Some(encoding) = recorded_encoding {
+                    let disk = disk_encoding.unwrap_or(encoding);
+                    tab.set_document_encoding_with_origin(
+                        DocumentEncoding::converting(disk, encoding),
+                        !is_auto_detected_encoding(disk),
+                    );
+                }
             }
         },
-        TabContent::LoadFromDisk => match &path {
-            Some(path) => match FileState::open(shell.store().as_ref(), path) {
-                Ok((state, text)) => {
+        TabContent::LoadFromDisk => {
+            let path = path.as_ref()?;
+            match open_document(shell.store().as_ref(), path, preferred_encoding) {
+                Ok(OpenedDocument {
+                    state,
+                    text,
+                    encoding,
+                    bytes,
+                }) => {
                     tab.load_file(state, &text);
+                    // A clean disk copy has no pending conversion: it is
+                    // saved in the codec it was decoded with.
+                    tab.set_document_encoding_with_origin(
+                        DocumentEncoding::new(encoding),
+                        !is_auto_detected_encoding(encoding),
+                    );
+                    loaded_bytes = bytes;
                 }
                 Err(error) => {
                     messages.push(format!(
@@ -475,24 +723,25 @@ fn open_recovered_tab(
                     ));
                     return None;
                 }
-            },
-            None => return None,
-        },
-    }
-    tab.set_draft_id(recovered.draft);
-    tab.set_base_fingerprint(recovered.base.or_else(|| {
-        path.as_deref()
-            .and_then(|path| BaseFingerprint::of(path).ok())
-    }));
-    if let Some(label) = recovered.encoding.as_deref() {
-        if let Some(encoding) = Encoding::from_label(label).or_else(|| {
-            Encoding::ALL
-                .into_iter()
-                .find(|encoding| encoding.display_name() == label)
-        }) {
-            tab.set_document_encoding(crate::encoding::DocumentEncoding::new(encoding));
+            }
         }
     }
+    tab.set_draft_id(recovered.draft);
+    if recovered_content {
+        // Recovery content counts as dirty even when the recovered text is
+        // empty and matches an untitled baseline, until it is saved or
+        // deliberately discarded. Otherwise closing the tab would neither
+        // prompt nor remove the journal record.
+        tab.set_recovered(true);
+    }
+    if let (Some(path), Some(bytes)) = (path.as_deref(), loaded_bytes.as_deref()) {
+        // `adopt_loaded_bytes` records the recovered base only when the disk
+        // still holds the version loaded into the buffer.
+        tab.adopt_loaded_bytes(path, bytes);
+    } else if let Some(base) = recovered.base {
+        tab.set_base_fingerprint(Some(base));
+    }
+    saved.clamp_to(&tab.engine().text());
     let detected = match &path {
         Some(path) => shell.detect_language(path, &text_for_detect),
         None => None,
@@ -501,8 +750,16 @@ fn open_recovered_tab(
     tab.apply_manual_bookmarks(&saved.bookmarks);
     tab.apply_view_state(&saved.primary, false);
     if let Some(path) = path.as_deref() {
-        let _ = shell
-            .with_conflicts(|manager| manager.track_opened(tab.id(), shell.store().as_ref(), path));
+        let tab_encoding = tab.document_encoding().decoded_as();
+        let _ = shell.with_conflicts(|manager| {
+            manager.track_loaded_with_encoding(
+                tab.id(),
+                shell.store().as_ref(),
+                path,
+                loaded_bytes.as_deref(),
+                Some(tab_encoding),
+            )
+        });
     }
     Some((saved.key, tab, saved))
 }
@@ -517,25 +774,80 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
     let mut messages = Vec::new();
     let loaded = runtime.state_store.load();
     messages.extend(loaded.notices.clone());
+    runtime.set_workspace_root(loaded.state.workspace_root.clone());
+    if let Some(root) = loaded.state.workspace_root.as_deref() {
+        if let Some(workspace) = shell.workspace() {
+            if let Err(error) = workspace.apply_root(root) {
+                messages.push(format!(
+                    "Could not restore the folder workspace {}: {error}",
+                    root.display()
+                ));
+                runtime.set_workspace_root(Some(workspace.panel().root()));
+            }
+        }
+    }
 
     if !loaded.legacy_drafts.is_empty() {
         if let Err(error) = import_legacy(&runtime.journal, &loaded.legacy_drafts) {
             messages.push(format!("Could not import legacy drafts: {error}"));
         }
     }
-    let recovery = match offer(&runtime.journal, &loaded.state) {
+    let mut recovery = match offer(&runtime.journal, &loaded.state) {
         Ok(offer) => offer,
         Err(error) => {
             messages.push(format!("Could not read the draft journal: {error}"));
             RecoveryOffer::default()
         }
     };
-    messages.extend(recovery.notices.clone());
-    *runtime.recovery.borrow_mut() = Some(recovery.clone());
-
     let plan = plan_restore(&loaded.state, &FsProbe, &|tab: &TabState| {
         recovery.has_recovery_for(tab)
     });
+    // A saved tab whose file was renamed while RustPad was closed follows the
+    // moved file in `plan_restore`. Re-join the journal with that moved path
+    // so a dirty draft is classified against the current file (as unsaved or
+    // externally changed) instead of being mistaken for a missing origin.
+    if plan
+        .tabs
+        .iter()
+        .any(|restored| matches!(&restored.status, TabStatus::Moved { .. }))
+    {
+        let mut moved_state = loaded.state.clone();
+        for restored in &plan.tabs {
+            if !matches!(&restored.status, TabStatus::Moved { .. }) {
+                continue;
+            }
+            let key = restored.tab.key;
+            let mut updated = false;
+            for saved in moved_state.tabs.iter_mut() {
+                if saved.key == key {
+                    saved.path = restored.tab.path.clone();
+                    saved.title = restored.tab.title.clone();
+                    saved.stamp = restored.tab.stamp;
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                if let Some(parked) = moved_state
+                    .parked
+                    .iter_mut()
+                    .find(|parked| parked.tab.key == key)
+                {
+                    parked.tab.path = restored.tab.path.clone();
+                    parked.tab.title = restored.tab.title.clone();
+                    parked.tab.stamp = restored.tab.stamp;
+                }
+            }
+        }
+        match offer(&runtime.journal, &moved_state) {
+            Ok(retargeted) => recovery = retargeted,
+            Err(error) => messages.push(format!(
+                "Could not re-read recovery content for moved files: {error}"
+            )),
+        }
+    }
+    messages.extend(recovery.notices.clone());
+    *runtime.recovery.borrow_mut() = Some(recovery.clone());
     messages.extend(plan.notices.clone());
     *runtime.parked.borrow_mut() = plan.parked.clone();
 
@@ -581,40 +893,70 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
                     .add_untitled_with_name(restored.tab.title.clone());
                 tab.set_key(restored.tab.key);
                 shell.tabs().reserve_key(restored.tab.key);
-                tab.apply_view_state(&restored.tab.primary, false);
-                tab.apply_manual_bookmarks(&restored.tab.bookmarks);
-                tab.apply_language_choice(&restored.tab.language, None);
-                opened.push((restored.tab.key, tab, restored.tab.clone()));
+                let mut saved = restored.tab.clone();
+                saved.clamp_to(&tab.engine().text());
+                tab.apply_view_state(&saved.primary, false);
+                tab.apply_manual_bookmarks(&saved.bookmarks);
+                tab.apply_language_choice(&saved.language, None);
+                opened.push((restored.tab.key, tab, saved));
             }
-            Some(path) => match FileState::open(shell.store().as_ref(), &path) {
-                Ok((state, text)) => {
-                    let tab = shell
-                        .tabs()
-                        .add_untitled_with_name(restored.tab.title.clone());
-                    tab.set_key(restored.tab.key);
-                    shell.tabs().reserve_key(restored.tab.key);
-                    tab.load_file(state, &text);
-                    apply_saved_tab_views(&tab, &restored.tab, shell);
-                    let _ = shell.with_conflicts(|manager| {
-                        manager.track_opened(tab.id(), shell.store().as_ref(), &path)
-                    });
-                    opened.push((restored.tab.key, tab, restored.tab.clone()));
-                }
-                Err(error) => {
-                    messages.push(format!(
-                        "Could not restore {}: {error}. The tab was kept as parked.",
-                        path.display()
-                    ));
-                    let mut parked = runtime.parked.borrow_mut();
-                    if !parked.iter().any(|item| item.tab.key == restored.tab.key) {
-                        parked.push(ParkedTab {
-                            tab: restored.tab.clone(),
-                            after: None,
-                            reason: error.to_string(),
+            Some(path) => {
+                let explicit = restored
+                    .tab
+                    .encoding
+                    .as_deref()
+                    .and_then(parse_encoding_label)
+                    .filter(|encoding| !is_auto_detected_encoding(*encoding));
+                match open_document(shell.store().as_ref(), &path, explicit) {
+                    Ok(OpenedDocument {
+                        state,
+                        text,
+                        encoding,
+                        bytes,
+                    }) => {
+                        let tab = shell
+                            .tabs()
+                            .add_untitled_with_name(restored.tab.title.clone());
+                        tab.set_key(restored.tab.key);
+                        shell.tabs().reserve_key(restored.tab.key);
+                        tab.load_file(state, &text);
+                        tab.set_document_encoding_with_origin(
+                            DocumentEncoding::new(encoding),
+                            !is_auto_detected_encoding(encoding),
+                        );
+                        if let Some(bytes) = bytes.as_deref() {
+                            tab.adopt_loaded_bytes(&path, bytes);
+                        }
+                        let mut saved = restored.tab.clone();
+                        saved.clamp_to(&text);
+                        apply_saved_tab_views(&tab, &saved, shell);
+                        let _ = shell.with_conflicts(|manager| {
+                            manager.track_loaded_with_encoding(
+                                tab.id(),
+                                shell.store().as_ref(),
+                                &path,
+                                bytes.as_deref(),
+                                Some(encoding),
+                            )
                         });
+                        opened.push((restored.tab.key, tab, saved));
+                    }
+                    Err(error) => {
+                        messages.push(format!(
+                            "Could not restore {}: {error}. The tab was kept as parked.",
+                            path.display()
+                        ));
+                        let mut parked = runtime.parked.borrow_mut();
+                        if !parked.iter().any(|item| item.tab.key == restored.tab.key) {
+                            parked.push(ParkedTab {
+                                tab: restored.tab.clone(),
+                                after: None,
+                                reason: error,
+                            });
+                        }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -653,10 +995,15 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
         }
     }
 
-    // Restore each tab's split orientation and both independent view states.
+    // Restore each tab's own split orientation, divider position and both
+    // independent view states. The layout record (the active tab's values)
+    // is only a fallback for snapshots written before per-tab layout.
     let active_split = orientation_to_editor(plan.layout.split);
     for (key, tab, saved) in &opened {
-        let split_orientation = if saved.secondary.is_some() {
+        let own_split = orientation_to_editor(saved.split);
+        let split_orientation = if own_split.is_some() {
+            own_split
+        } else if saved.secondary.is_some() {
             active_split.or(Some(rustpad_editor::split::SplitOrientation::Horizontal))
         } else if Some(*key) == active_key
             && active_split.is_some()
@@ -681,9 +1028,9 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
                 } else if Some(*key) == active_key && plan.layout.focus_secondary {
                     tab.focus_secondary();
                 }
-                if let Some(workspace) = tab.split_workspace() {
-                    restore_split_ratio(&workspace, plan.layout.ratio_permille);
-                }
+                tab.set_split_ratio_permille(
+                    saved.split_ratio.unwrap_or(plan.layout.ratio_permille),
+                );
             }
         }
     }
@@ -692,13 +1039,26 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
         .and_then(|key| opened.iter().find(|(tab_key, _, _)| *tab_key == key))
         .map(|(_, tab, _)| tab.clone())
         .or_else(|| opened.first().map(|(_, tab, _)| tab.clone()));
+    let active_folder = active
+        .as_ref()
+        .and_then(|tab| tab.path())
+        .and_then(|path| path.parent().map(Path::to_path_buf));
     if let Some(tab) = active {
         shell.show_tab(&tab);
     }
     if shell.tabs().is_empty() {
         shell.tabs().add_untitled();
     }
-    runtime.submit_state(&shell.tabs());
+    // With no saved workspace root, start the folder panel at the active
+    // file's folder rather than leaving it at the process working directory.
+    if loaded.state.workspace_root.is_none() {
+        if let (Some(parent), Some(workspace)) = (active_folder, shell.workspace()) {
+            if workspace.apply_root(&parent).is_ok() {
+                runtime.set_workspace_root(Some(workspace.panel().root()));
+            }
+        }
+    }
+    runtime.submit_state(shell.tabs());
     messages
 }
 
@@ -736,6 +1096,7 @@ mod tests {
     use super::*;
     use crate::ports::{gtk_thread, EditorEngine};
     use gtk::prelude::*;
+    use rustpad_session::journal::BaseFingerprint;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Scratch(PathBuf);
@@ -775,7 +1136,546 @@ mod tests {
         );
         assert!(first.path().is_file());
         drop(first);
+        assert!(
+            root.join("profile.lock").is_file(),
+            "the stable lock file is never unlinked on drop"
+        );
         assert!(acquire_lock(&root).unwrap().is_some(), "lease released");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t066_profile_lease_rejects_symlink_and_special_files() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("lease-special");
+        let target = scratch.path("target.txt");
+        fs::write(&target, b"untouched").unwrap();
+
+        let symlink_root = scratch.path("symlink-profile");
+        fs::create_dir_all(&symlink_root).unwrap();
+        symlink(&target, symlink_root.join("profile.lock")).unwrap();
+        assert!(
+            acquire_lock(&symlink_root).is_err(),
+            "a symlink at the lock path must be rejected"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+
+        let directory_root = scratch.path("directory-profile");
+        fs::create_dir_all(directory_root.join("profile.lock")).unwrap();
+        assert!(
+            acquire_lock(&directory_root).is_err(),
+            "a directory is not a regular lock file"
+        );
+
+        let root = scratch.path("profile");
+        let lease = acquire_lock(&root).unwrap().expect("regular lock");
+        let pid = fs::read_to_string(root.join("profile.lock")).unwrap();
+        assert_eq!(pid.trim(), std::process::id().to_string());
+        drop(lease);
+        assert!(root.join("profile.lock").is_file());
+        let again = acquire_lock(&root).unwrap().expect("lock released on drop");
+        drop(again);
+        assert!(root.join("profile.lock").is_file());
+    }
+
+    #[test]
+    fn t066_empty_recovered_draft_is_dirty_and_discard_removes_journal() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("empty-recovered");
+            let profile = scratch.path("profile");
+            let path = scratch.path("a.txt");
+            fs::write(&path, b"x").unwrap();
+
+            let state = WorkspaceState {
+                tabs: vec![TabState::file(TabKey(1), &path)],
+                active: Some(TabKey(1)),
+                ..WorkspaceState::default()
+            };
+            StateStore::open(&profile).unwrap().save(&state).unwrap();
+            let meta = DraftMeta {
+                origin: Some(path.clone()),
+                title: "a.txt".to_owned(),
+                encoding: Some("utf-8".to_owned()),
+                base: BaseFingerprint::of(&path).ok(),
+                disk_encoding: Some("utf-8".to_owned()),
+            };
+            {
+                let journal =
+                    Journal::open(profile.join("journal"), RetentionPolicy::default()).unwrap();
+                let outcome = journal
+                    .snapshot(rustpad_session::journal::SnapshotRequest {
+                        id: draft_id_for(TabKey(1)),
+                        source_revision: 1,
+                        meta: &meta,
+                        text: "",
+                    })
+                    .unwrap();
+                assert!(outcome.confirmed_revision().is_some());
+            }
+            // The original changes externally while the recovered buffer is
+            // empty, so the recovered copy opens as an untitled draft.
+            fs::write(&path, b"changed").unwrap();
+
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+            let recovered = shell
+                .tabs()
+                .tabs()
+                .into_iter()
+                .find(|tab| tab.is_recovered() && tab.engine().text().is_empty())
+                .expect("empty recovered draft restored");
+            assert!(recovered.is_dirty(), "empty recovery content stays dirty");
+            assert_eq!(recovered.path(), None);
+            assert!(!recovered.is_pristine());
+            assert!(recovered.display_title().starts_with('*'));
+
+            shell.show_tab(&recovered);
+            shell.close_current();
+            assert!(
+                shell.has_save_prompt(),
+                "closing an empty recovered draft must prompt before discarding"
+            );
+            let dialog = shell.prompt.borrow().clone().unwrap();
+            dialog.response(gtk::ResponseType::Reject);
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+            assert!(shell.tabs().tab(recovered.id()).is_none());
+            let runtime = shell.session().unwrap();
+            assert!(
+                runtime.journal().recover().unwrap().drafts.is_empty(),
+                "deliberate discard removes the empty draft record"
+            );
+            window.destroy();
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    /// Run the GTK main context until `done` holds or `limit` elapses.
+    fn pump_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let context = gtk::glib::MainContext::default();
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            while context.iteration(false) {}
+            if done() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Divider positions survive a pixel round trip only up to rounding.
+    fn near(actual: Option<u16>, expected: u16) -> bool {
+        actual.is_some_and(|ratio| ratio.abs_diff(expected) <= 10)
+    }
+
+    #[test]
+    fn t066_background_split_tab_keeps_own_direction_and_divider_after_restart() {
+        use rustpad_editor::split::SplitOrientation as EditorSplit;
+        gtk_thread::run(|| {
+            // Session 1: a.txt split vertically at ~20%, b.txt split
+            // horizontally and active. Capture must record both tabs' own
+            // layouts, not just the active tab's.
+            let window = gtk::Window::new();
+            window.set_default_size(900, 700);
+            let shell = Shell::new(&window);
+            crate::wiring::core::install_wiring(&shell);
+            shell.present();
+            let a = shell.current().unwrap();
+            a.engine().load("one\ntwo\nthree\n");
+            a.split(EditorSplit::Vertical).unwrap();
+            assert!(a.set_split_ratio_permille(200));
+            pump_until(Duration::from_secs(3), || {
+                a.split_workspace()
+                    .is_some_and(|w| w.paned().height() > 0 && w.paned().position() > 0)
+            });
+            let b = shell.tabs().add_untitled();
+            b.engine().load("alpha\nbeta\n");
+            shell.show_tab(&b);
+            b.split(EditorSplit::Horizontal).unwrap();
+            pump_until(Duration::from_millis(300), || false);
+
+            let captured = capture_workspace(shell.tabs());
+            let cap_a = captured.tab(a.key()).unwrap();
+            let cap_b = captured.tab(b.key()).unwrap();
+            assert_eq!(captured.active, Some(b.key()));
+            assert_eq!(captured.layout.split, StateSplit::Horizontal);
+            assert_eq!(cap_a.split, StateSplit::Vertical);
+            assert!(near(cap_a.split_ratio, 200), "{:?}", cap_a.split_ratio);
+            assert!(cap_a.secondary.is_some());
+            assert_eq!(cap_b.split, StateSplit::Horizontal);
+            assert!(cap_b.split_ratio.is_some());
+            window.destroy();
+            drop(shell);
+
+            // Session 2: restart from a saved profile in which the non-active
+            // tab has its own direction and divider.
+            let scratch = Scratch::new("per-tab-split");
+            let profile = scratch.path("profile");
+            let path_a = scratch.path("a.txt");
+            let path_b = scratch.path("b.txt");
+            fs::write(&path_a, b"one\ntwo\nthree\n").unwrap();
+            fs::write(&path_b, b"alpha\nbeta\n").unwrap();
+            let mut tab_a = TabState::file(TabKey(1), &path_a);
+            tab_a.secondary = cap_a.secondary.clone();
+            tab_a.split = cap_a.split;
+            tab_a.split_ratio = Some(200);
+            let mut tab_b = TabState::file(TabKey(2), &path_b);
+            tab_b.secondary = cap_b.secondary.clone();
+            tab_b.split = StateSplit::Horizontal;
+            tab_b.split_ratio = Some(650);
+            let state = WorkspaceState {
+                tabs: vec![tab_a, tab_b],
+                active: Some(TabKey(2)),
+                layout: ViewLayout {
+                    split: StateSplit::Horizontal,
+                    ratio_permille: 650,
+                    secondary: Some(TabKey(2)),
+                    ..ViewLayout::default()
+                },
+                ..WorkspaceState::default()
+            };
+            StateStore::open(&profile).unwrap().save(&state).unwrap();
+
+            let window = gtk::Window::new();
+            window.set_default_size(900, 700);
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            pump_until(Duration::from_millis(300), || false);
+            let (_, a) = tab_for_path(shell.tabs(), &path_a).expect("a.txt restored");
+            let (_, b) = tab_for_path(shell.tabs(), &path_b).expect("b.txt restored");
+            assert_eq!(shell.current().map(|t| t.id()), Some(b.id()));
+            assert_eq!(a.split_orientation(), Some(EditorSplit::Vertical));
+            assert_eq!(b.split_orientation(), Some(EditorSplit::Horizontal));
+            assert!(near(a.split_ratio_permille(), 200));
+            assert!(near(b.split_ratio_permille(), 650));
+
+            // Quitting again without visiting a.txt must keep its layout.
+            let again = capture_workspace(shell.tabs());
+            let again_a = again.tab(a.key()).unwrap();
+            assert_eq!(again_a.split, StateSplit::Vertical);
+            assert!(near(again_a.split_ratio, 200), "{:?}", again_a.split_ratio);
+            assert_eq!(again.tab(b.key()).unwrap().split, StateSplit::Horizontal);
+
+            // Showing a.txt applies its own divider position to the live paned.
+            shell.show_tab(&a);
+            let applied = pump_until(Duration::from_secs(3), || {
+                a.split_workspace().is_some_and(|w| {
+                    let paned = w.paned();
+                    let height = i64::from(paned.height());
+                    height > 0 && {
+                        let ratio = i64::from(paned.position().max(0)) * 1000 / height;
+                        near(Some(ratio as u16), 200)
+                    }
+                })
+            });
+            assert!(applied, "a.txt's divider was not restored near 20%");
+            assert!(near(a.split_ratio_permille(), 200));
+            window.destroy();
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn t066_undo_to_saved_text_discards_recovery_draft() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("undo-clean");
+            let profile = scratch.path("profile");
+            let path = scratch.path("a.txt");
+            fs::write(&path, b"base\n").unwrap();
+
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+            let tab = shell.open_path(&path).unwrap();
+            let version = tab.engine().version();
+            tab.engine()
+                .replace(
+                    version,
+                    &rustpad_contracts::Edit {
+                        range: 5..5,
+                        replacement: "X".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(tab.engine().text(), "base\nX");
+            assert!(tab.is_dirty());
+            let runtime = shell.session().unwrap();
+            runtime.submit_journal(&tab);
+            runtime.flush(shell.tabs()).unwrap();
+            assert_eq!(runtime.journal().recover().unwrap().drafts.len(), 1);
+
+            assert!(tab.engine().undo());
+            assert_eq!(tab.engine().text(), "base\n");
+            assert!(!tab.is_dirty());
+            runtime.submit_journal(&tab);
+            runtime.flush(shell.tabs()).unwrap();
+            assert!(
+                runtime.journal().recover().unwrap().drafts.is_empty(),
+                "undoing back to the saved text must remove the recovery draft"
+            );
+            window.destroy();
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn t066_format_conversion_after_save_is_journaled() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("conversion-journal");
+            let profile = scratch.path("profile");
+            let path = scratch.path("a.txt");
+            fs::write(&path, b"base\n").unwrap();
+
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+            let tab = shell.open_path(&path).unwrap();
+            shell.save_current();
+            window
+                .activate_action("win.convert-encoding", Some(&"windows-1254".to_variant()))
+                .unwrap();
+            for _ in 0..10 {
+                while context.iteration(false) {}
+            }
+            window
+                .activate_action("win.convert-encoding", Some(&"windows-1252".to_variant()))
+                .unwrap();
+            for _ in 0..10 {
+                while context.iteration(false) {}
+            }
+            let runtime = shell.session().unwrap();
+            runtime.flush(shell.tabs()).unwrap();
+            let recovery = runtime.journal().recover().unwrap();
+            let draft = recovery
+                .draft(draft_id_for(tab.key()))
+                .expect("conversion metadata journaled");
+            assert_eq!(draft.snapshot.text, "base\n");
+            assert_eq!(
+                draft.snapshot.meta.encoding.as_deref(),
+                Some("windows-1252")
+            );
+            assert_eq!(draft.snapshot.meta.disk_encoding.as_deref(), Some("utf-8"));
+            assert!(
+                runtime.unprotected_tabs(shell.tabs()).is_empty(),
+                "the latest conversion metadata is confirmed durable"
+            );
+            window.destroy();
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn t066_moved_dirty_file_is_restored_at_new_path() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("moved-restore");
+            let profile = scratch.path("profile");
+            let a = scratch.path("a.txt");
+            let b = scratch.path("b.txt");
+            fs::write(&a, b"base\n").unwrap();
+
+            let mut tab = TabState::file(TabKey(1), &a);
+            tab.stamp = FileStamp::of(&a).ok();
+            let state = WorkspaceState {
+                tabs: vec![tab],
+                active: Some(TabKey(1)),
+                ..WorkspaceState::default()
+            };
+            StateStore::open(&profile).unwrap().save(&state).unwrap();
+            let meta = DraftMeta {
+                origin: Some(a.clone()),
+                title: "a.txt".into(),
+                encoding: Some("utf-8".into()),
+                base: BaseFingerprint::of(&a).ok(),
+                disk_encoding: Some("utf-8".into()),
+            };
+            {
+                let journal =
+                    Journal::open(profile.join("journal"), RetentionPolicy::default()).unwrap();
+                journal
+                    .snapshot(rustpad_session::journal::SnapshotRequest {
+                        id: draft_id_for(TabKey(1)),
+                        source_revision: 1,
+                        meta: &meta,
+                        text: "base\nedited\n",
+                    })
+                    .unwrap();
+            }
+            fs::rename(&a, &b).unwrap();
+
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+            let tabs = shell.tabs().tabs();
+            let moved = tab_for_path(shell.tabs(), &b)
+                .map(|(_, tab)| tab)
+                .expect("the moved file is restored at its new path");
+            assert_eq!(moved.engine().text(), "base\nedited\n");
+            assert!(moved.is_dirty());
+            assert_eq!(moved.title(), "b.txt");
+            assert!(
+                tabs.iter()
+                    .all(|tab| tab.path().is_some() || tab.is_pristine()),
+                "no disconnected untitled recovered draft was opened"
+            );
+            window.destroy();
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn t066_unknown_base_draft_recovers_as_externally_changed() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("unknown-base");
+            let profile = scratch.path("profile");
+            let path = scratch.path("a.txt");
+            fs::write(&path, b"base\n").unwrap();
+
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+            let tab = shell.open_path(&path).unwrap();
+            assert!(tab.base_fingerprint().is_some());
+            let end = tab.engine().text().len();
+            tab.engine()
+                .replace(
+                    tab.engine().version(),
+                    &rustpad_contracts::Edit {
+                        range: end..end,
+                        replacement: "local\n".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(tab.engine().text(), "base\nlocal\n");
+            assert!(tab.is_dirty());
+
+            // Delete the file while dirty, then Keep Local. The missing-file
+            // baseline is deliberately unknown.
+            fs::remove_file(&path).unwrap();
+            let modes = shell.file_modes().unwrap();
+            modes.poll_watchers(&shell);
+            assert!(modes.has_prompt(tab.id()));
+            modes.resolve_conflict(tab.id(), crate::conflicts::ConflictChoice::KeepLocal);
+            assert!(!modes.has_prompt(tab.id()));
+            assert!(
+                tab.base_fingerprint().is_none(),
+                "Keep Local on a deleted file leaves the recovery base unknown"
+            );
+
+            // Recreate the file externally and make another local edit. The
+            // journal must keep the unknown base instead of fingerprinting the
+            // recreated disk file as if the buffer came from it.
+            fs::write(&path, b"external recreated\n").unwrap();
+            let end = tab.engine().text().len();
+            tab.engine()
+                .replace(
+                    tab.engine().version(),
+                    &rustpad_contracts::Edit {
+                        range: end..end,
+                        replacement: "after recreate\n".into(),
+                    },
+                )
+                .unwrap();
+            let expected = "base\nlocal\nafter recreate\n";
+            assert_eq!(tab.engine().text(), expected);
+            let runtime = shell.session().expect("session runtime");
+            runtime.submit_journal(&tab);
+            runtime.flush(shell.tabs()).unwrap();
+            let recovery = runtime.journal().recover().unwrap();
+            let draft = recovery
+                .draft(draft_id_for(tab.key()))
+                .expect("journal draft for the edited tab");
+            assert!(
+                draft.snapshot.meta.base.is_none(),
+                "an unknown base must stay unknown in the journal"
+            );
+            assert_eq!(draft.snapshot.text, expected);
+
+            drop(modes);
+            drop(runtime);
+            window.destroy();
+            drop(tab);
+            drop(shell);
+            drop(window);
+
+            // Restart from the same profile. The draft's base is unknown, so
+            // the recreated file is an external change: keep both versions.
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+            let tabs = shell.tabs().tabs();
+            let disk = tabs
+                .iter()
+                .find(|tab| tab.path().as_deref() == Some(path.as_path()))
+                .cloned()
+                .expect("current disk copy reopened separately");
+            assert_eq!(disk.engine().text(), "external recreated\n");
+            assert!(!disk.is_dirty());
+            let recovered = tabs
+                .iter()
+                .find(|tab| tab.path().is_none() && tab.engine().text() == expected)
+                .cloned()
+                .expect("recovered draft kept separate from the disk version");
+            assert!(recovered.is_dirty());
+            assert!(recovered.title().contains("recovered draft"));
+            let runtime = shell.session().expect("session runtime");
+            let offer = runtime.recovery_offer().expect("recovery offer retained");
+            let candidate = offer
+                .candidates
+                .iter()
+                .find(|candidate| candidate.snapshot.text == expected)
+                .expect("recovery candidate for the draft");
+            assert_eq!(
+                candidate.kind,
+                rustpad_session::recovery::RecoveryKind::ExternallyChanged
+            );
+
+            let external_bytes = fs::read(&path).unwrap();
+            let copy = scratch.path("recovered-copy.txt");
+            assert!(shell.save_tab(&recovered, Some(&copy)));
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                external_bytes,
+                "saving the recovered draft must not overwrite the external file"
+            );
+            assert_eq!(fs::read(&copy).unwrap(), expected.as_bytes());
+            window.destroy();
+            drop(runtime);
+            drop(shell);
+            drop(window);
+        });
     }
 
     #[test]
@@ -794,7 +1694,7 @@ mod tests {
             assert!(tab.secondary_pane().is_some());
             tab.apply_view_state(&rustpad_session::state::ViewState::at(12), false);
             tab.apply_view_state(&rustpad_session::state::ViewState::at(6), true);
-            let state = capture_workspace(&shell.tabs());
+            let state = capture_workspace(shell.tabs());
             assert_eq!(state.tabs.len(), 1);
             assert_eq!(state.layout.split, StateSplit::Horizontal);
             assert!(state.tabs[0].secondary.is_some());
