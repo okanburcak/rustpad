@@ -258,6 +258,65 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         };
         specs.push(spec(d.action, d.label, Tools, 0, Shell(d.accelerator), icon));
     }
+    // T078 developer tools. The v0.1 format/minify/validate actions above
+    // keep their names, labels, menu slots and accelerators. Every new shell
+    // shortcut is unique and deliberately avoids native text keys and the
+    // existing editing/search bindings.
+    for (action, label, group, accel) in [
+        ("sql-format", "Format _SQL", 1, "<Control><Alt>s"),
+        ("sql-minify", "Minify S_QL", 1, "<Control><Alt><Shift>s"),
+        ("sql-validate", "Validate SQ_L", 1, "<Control><Alt><Shift>v"),
+        ("base64-encode", "Base64 _Encode", 3, "<Control><Alt>e"),
+        ("base64-decode", "Base64 _Decode", 3, "<Control><Alt><Shift>e"),
+        ("url-encode-component", "URL Encode (URI Component)", 3, "<Control><Alt>u"),
+        ("url-encode-form", "URL Encode (Form)", 3, "<Control><Alt>y"),
+        ("url-decode-component", "URL Decode (URI Component)", 3, "<Control><Alt><Shift>u"),
+        ("url-decode-form", "URL Decode (Form)", 3, "<Control><Alt><Shift>y"),
+        ("timestamp-epoch-to-timestamp", "Epoch to _Timestamp", 4, "<Control><Alt>t"),
+        ("timestamp-timestamp-to-epoch", "Timestamp to _Epoch", 4, "<Control><Alt><Shift>t"),
+        ("uuid-insert", "Insert _UUID", 4, "<Control><Alt>g"),
+        ("uuid-copy", "_Copy UUID", 4, "<Control><Alt><Shift>g"),
+        ("checksum-editor-sha256", "SHA-256 of Editor _Text", 5, "<Control><Alt>k"),
+        ("checksum-editor-crc32", "CRC-32 of Editor Te_xt", 5, "<Control><Alt><Shift>k"),
+        ("checksum-file-sha256", "SHA-256 of Raw File _Bytes", 5, "<Control><Alt>j"),
+        ("checksum-file-crc32", "CRC-32 of Raw File B_ytes", 5, "<Control><Alt><Shift>j"),
+        ("jwt-inspect", "Inspect _JWT (Unverified)", 5, "<Control><Alt>i"),
+        ("json-tree", "JSON _Tree", 6, "<Control><Alt>p"),
+        ("diff-tabs", "Compare _Tabs", 6, "<Control><Alt>d"),
+        ("compare-external", "Compare with _External Change", 6, "<Control><Alt><Shift>d"),
+        ("filter-log", "_Filter Log…", 6, "<Control><Alt>l"),
+    ] {
+        specs.push(spec(action, label, Tools, group, Shell(accel), None));
+    }
+    // Visible timestamp controls for explicit units and fixed UTC offsets.
+    specs.push(spec(
+        "timestamp-options",
+        "_Timestamp Options…",
+        Tools,
+        4,
+        Binding::None,
+        None,
+    ));
+    for operation in rustpad_tools::lines::LineOperation::ALL {
+        let binding = match operation {
+            rustpad_tools::lines::LineOperation::SortAscending => {
+                Shell("<Control><Alt>a")
+            }
+            rustpad_tools::lines::LineOperation::SortDescending => {
+                Shell("<Control><Alt><Shift>a")
+            }
+            rustpad_tools::lines::LineOperation::RemoveDuplicates
+            | rustpad_tools::lines::LineOperation::RemoveBlank => Binding::None,
+        };
+        specs.push(spec(
+            operation.action_name(),
+            operation.label(),
+            Tools,
+            2,
+            binding,
+            None,
+        ));
+    }
     specs.push(spec("about", "_About RustPad", Help, 0, Binding::None, None));
     specs
 }
@@ -659,7 +718,39 @@ mod tests {
             .in_menu(MenuSlot::Tools)
             .map(|s| s.action)
             .collect();
-        assert_eq!(tools, ["pretty-print", "minify", "validate"]);
+        // The v0.1 formatter actions remain first in the Tools menu; T078 tools
+        // follow in their own sections.
+        assert_eq!(&tools[..3], ["pretty-print", "minify", "validate"]);
+        for action in [
+            "sql-format",
+            "sql-minify",
+            "sql-validate",
+            "sort-lines-ascending",
+            "sort-lines-descending",
+            "remove-duplicate-lines",
+            "remove-blank-lines",
+            "base64-encode",
+            "base64-decode",
+            "url-encode-component",
+            "url-encode-form",
+            "url-decode-component",
+            "url-decode-form",
+            "timestamp-epoch-to-timestamp",
+            "timestamp-timestamp-to-epoch",
+            "uuid-insert",
+            "uuid-copy",
+            "checksum-editor-sha256",
+            "checksum-editor-crc32",
+            "checksum-file-sha256",
+            "checksum-file-crc32",
+            "jwt-inspect",
+            "json-tree",
+            "diff-tabs",
+            "compare-external",
+            "filter-log",
+        ] {
+            assert!(tools.contains(&action), "missing Tools action {action}");
+        }
         for slot in MenuSlot::ALL {
             assert!(slot.label().starts_with('_'));
         }

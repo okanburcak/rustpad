@@ -31,6 +31,7 @@ use rustpad_editor::EditorEngine;
 use rustpad_storage::codec::{DecodedText, Encoding as CodecEncoding};
 use rustpad_storage::watch::{ChangeKind, FileWatcher, WatchEvent};
 use rustpad_storage::{FileFormat, FileStore, LineEnding, LoadedText, StorageError};
+use rustpad_tools::diff::{self, ChangeKind as DiffChangeKind, Diff, DiffOptions};
 
 pub mod dialog;
 
@@ -263,12 +264,14 @@ impl Conflict {
     /// Compare the retained local snapshot with the retained external version.
     pub fn comparison(&self) -> ConflictComparison {
         let external = self.disk.as_ref().map(|disk| disk.text.clone());
+        let diff = compare_diff(&self.local, external.as_deref());
         ConflictComparison {
             document: self.document,
             path: self.destination_path().to_path_buf(),
             local: self.local.clone(),
-            rows: compare_texts(&self.local, external.as_deref()),
+            rows: diff_lines(&diff),
             external,
+            diff,
         }
     }
 
@@ -277,12 +280,14 @@ impl Conflict {
     pub fn compare(&self, engine: &dyn EditorEngine) -> ConflictComparison {
         let local = engine.text();
         let external = self.disk.as_ref().map(|disk| disk.text.clone());
+        let diff = compare_diff(&local, external.as_deref());
         ConflictComparison {
             document: self.document,
             path: self.destination_path().to_path_buf(),
-            local: local.clone(),
-            rows: compare_texts(&local, external.as_deref()),
+            local,
+            rows: diff_lines(&diff),
             external,
+            diff,
         }
     }
 }
@@ -309,69 +314,44 @@ pub enum DiffLine {
     External(String),
 }
 
+/// Build the one immutable change model shared by conflict comparison and tab
+/// diff. Limits keep work bounded for large snapshots; a missing external
+/// version compares against an empty right side so every local line is a
+/// deletion.
+fn compare_diff(local: &str, external: Option<&str>) -> Diff {
+    let options = DiffOptions::new()
+        .with_max_lines(diff::DEFAULT_MAX_LINES)
+        .with_max_cells(diff::DEFAULT_MAX_CELLS);
+    diff::diff_with_options(local, external.unwrap_or(""), &options)
+}
+
+/// Map the shared immutable diff model to the conflict dialog's display rows.
+fn diff_lines(diff: &Diff) -> Vec<DiffLine> {
+    let mut rows = Vec::new();
+    for row in &diff.rows {
+        match (&row.left, &row.right, row.kind) {
+            (Some(left), Some(right), DiffChangeKind::Equal) => {
+                rows.push(DiffLine::Both(left.text.clone()));
+                // Keep the compiler aware that the right text was inspected:
+                // equal rows must carry identical text.
+                debug_assert_eq!(left.text, right.text);
+            }
+            (Some(left), Some(right), _) => {
+                rows.push(DiffLine::Local(left.text.clone()));
+                rows.push(DiffLine::External(right.text.clone()));
+            }
+            (Some(left), None, _) => rows.push(DiffLine::Local(left.text.clone())),
+            (None, Some(right), _) => rows.push(DiffLine::External(right.text.clone())),
+            (None, None, _) => {}
+        }
+    }
+    rows
+}
+
 /// Side-by-side line comparison of local and external text. When the external
 /// version is absent (deleted/unreadable), every local line is shown as local.
 pub fn compare_texts(local: &str, external: Option<&str>) -> Vec<DiffLine> {
-    let local_lines: Vec<&str> = local.lines().collect();
-    let Some(external) = external else {
-        return local_lines
-            .into_iter()
-            .map(|line| DiffLine::Local(line.to_owned()))
-            .collect();
-    };
-    let external_lines: Vec<&str> = external.lines().collect();
-    if local_lines.is_empty() && external_lines.is_empty() {
-        return Vec::new();
-    }
-    if local_lines.len().saturating_mul(external_lines.len()) > 4_000_000 {
-        return local_lines
-            .into_iter()
-            .map(|line| DiffLine::Local(line.to_owned()))
-            .chain(
-                external_lines
-                    .into_iter()
-                    .map(|line| DiffLine::External(line.to_owned())),
-            )
-            .collect();
-    }
-
-    let n = local_lines.len();
-    let m = external_lines.len();
-    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            lcs[i][j] = if local_lines[i] == external_lines[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
-    }
-
-    let mut rows = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if local_lines[i] == external_lines[j] {
-            rows.push(DiffLine::Both(local_lines[i].to_owned()));
-            i += 1;
-            j += 1;
-        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
-            rows.push(DiffLine::Local(local_lines[i].to_owned()));
-            i += 1;
-        } else {
-            rows.push(DiffLine::External(external_lines[j].to_owned()));
-            j += 1;
-        }
-    }
-    while i < n {
-        rows.push(DiffLine::Local(local_lines[i].to_owned()));
-        i += 1;
-    }
-    while j < m {
-        rows.push(DiffLine::External(external_lines[j].to_owned()));
-        j += 1;
-    }
-    rows
+    diff_lines(&compare_diff(local, external))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,6 +361,8 @@ pub struct ConflictComparison {
     pub local: String,
     pub external: Option<String>,
     pub rows: Vec<DiffLine>,
+    /// The immutable line change model shared with tab diff.
+    pub diff: Diff,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

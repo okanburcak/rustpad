@@ -25,6 +25,7 @@ pub struct ConflictDialog {
     compare_area: gtk::Box,
     local_view: gtk::TextView,
     external_view: gtk::TextView,
+    diff_label: gtk::Label,
     conflict: RefCell<Option<Conflict>>,
     on_choice: RefCell<Option<ChoiceCallback>>,
 }
@@ -92,8 +93,14 @@ impl ConflictDialog {
         columns.append(&local_column);
         columns.append(&external_column);
 
+        let diff_label = gtk::Label::new(None);
+        diff_label.set_xalign(0.0);
+        diff_label.set_wrap(true);
+        diff_label.add_css_class("rustpad-conflict-diff");
+
         let compare_area = gtk::Box::new(gtk::Orientation::Vertical, 4);
         compare_area.append(&columns);
+        compare_area.append(&diff_label);
         compare_area.set_visible(false);
 
         root.append(&title);
@@ -112,6 +119,7 @@ impl ConflictDialog {
             compare_area,
             local_view,
             external_view,
+            diff_label,
             conflict: RefCell::new(None),
             on_choice: RefCell::new(None),
         });
@@ -258,7 +266,21 @@ impl ConflictDialog {
         self.external_view
             .buffer()
             .set_text(comparison.external.as_deref().unwrap_or(""));
+        self.diff_label.set_text(&format!(
+            "{} · {}",
+            comparison.diff.status_message(),
+            if comparison.diff.limited {
+                "approximate comparison"
+            } else {
+                "line comparison"
+            }
+        ));
         self.compare_area.set_visible(true);
+    }
+
+    /// Summary text shown under a comparison (from the shared diff model).
+    pub fn diff_summary(&self) -> String {
+        self.diff_label.text().to_string()
     }
 
     pub fn hide_comparison(&self) {

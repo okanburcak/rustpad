@@ -426,18 +426,6 @@ impl<'a> ChangeCursor<'a> {
         self.current().map(Change::first_row)
     }
 
-    /// Jump to the first change, or the change after the current one. At the
-    /// end the cursor stays on the last change and returns `None`.
-    pub fn next(&mut self) -> Option<&'a Change> {
-        match self.diff.next_change_index(self.current) {
-            Some(index) => {
-                self.current = Some(index);
-                self.current()
-            }
-            None => None,
-        }
-    }
-
     /// Jump to the last change, or the change before the current one. At the
     /// start the cursor stays on the first change and returns `None`.
     pub fn previous(&mut self) -> Option<&'a Change> {
@@ -490,6 +478,22 @@ impl<'a> ChangeCursor<'a> {
     }
 }
 
+impl<'a> Iterator for ChangeCursor<'a> {
+    type Item = &'a Change;
+
+    /// Advance to the first change, or the change after the current one. At
+    /// the end the cursor stays on the last change and returns `None`.
+    fn next(&mut self) -> Option<&'a Change> {
+        match self.diff.next_change_index(self.current) {
+            Some(index) => {
+                self.current = Some(index);
+                self.current()
+            }
+            None => None,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
@@ -508,9 +512,9 @@ fn split_lines(
     let bytes = text.as_bytes();
     let mut lines = Vec::new();
     let mut start = 0;
-    let mut line_number = 0;
+    let mut line_number: usize = 0;
     while start < bytes.len() {
-        if line_number % 4096 == 0 {
+        if line_number.is_multiple_of(4096) {
             check(cancellation)?;
         }
         let mut index = start;
@@ -569,7 +573,7 @@ fn compute(
     let mut prefix = 0;
     while prefix < min_len && left_lines[prefix].text == right_lines[prefix].text {
         prefix += 1;
-        if prefix % 4096 == 0 {
+        if prefix.is_multiple_of(4096) {
             check(cancellation)?;
         }
     }
@@ -578,7 +582,7 @@ fn compute(
         && left_lines[n - 1 - suffix].text == right_lines[m - 1 - suffix].text
     {
         suffix += 1;
-        if suffix % 4096 == 0 {
+        if suffix.is_multiple_of(4096) {
             check(cancellation)?;
         }
     }
@@ -694,7 +698,7 @@ fn build_diff(
     let mut op_index = 0usize;
 
     while op_index < ops.len() {
-        if op_index % 4096 == 0 {
+        if op_index.is_multiple_of(4096) {
             check(cancellation)?;
         }
         match ops[op_index] {
@@ -1140,5 +1144,34 @@ mod tests {
                 .unwrap_err(),
             DiffError::Cancelled
         );
+    }
+
+    #[test]
+    fn t078_large_line_splitting_preserves_source_line_numbers() {
+        let mut left = String::new();
+        let mut right = String::new();
+        for index in 0..4100 {
+            left.push_str(&format!("line {index}\n"));
+            if index == 4096 {
+                right.push_str("changed\n");
+            } else {
+                right.push_str(&format!("line {index}\n"));
+            }
+        }
+        let diff = super::diff(&left, &right);
+        assert!(!diff.limited);
+        assert_eq!(diff.left_lines.len(), 4100);
+        assert_eq!(diff.right_lines.len(), 4100);
+        assert_eq!(diff.left_lines[4096].line, 4096);
+        assert_eq!(diff.right_lines[4096].line, 4096);
+        assert_eq!(diff.right_lines[4096].number(), 4097);
+        assert_eq!(&right[diff.right_lines[4096].range.clone()], "changed");
+        assert_eq!(
+            &right[diff.right_lines[4096].full_range.clone()],
+            "changed\n"
+        );
+        assert_eq!(diff.change_count(), 1);
+        assert_eq!(diff.changes[0].left_lines, 4096..4097);
+        assert_eq!(diff.changes[0].right_lines, 4096..4097);
     }
 }

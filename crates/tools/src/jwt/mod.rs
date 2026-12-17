@@ -964,7 +964,6 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use rustpad_contracts::{DocumentId, Revision, Version};
 
     fn b64(bytes: &[u8]) -> String {
@@ -1069,7 +1068,7 @@ mod tests {
         let view = inspect_at(&expired_token, 999).unwrap();
         assert!(!view.is_expired());
         assert!(view.is_temporally_valid());
-        assert_eq!(inspect_at(&expired_token, 1001).unwrap().time.expired, true);
+        assert!(inspect_at(&expired_token, 1001).unwrap().time.expired);
 
         let future_token = token(header, r#"{"sub":"future","nbf":2000}"#, b"link");
         let view = inspect_at(&future_token, 1999).unwrap();

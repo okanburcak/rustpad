@@ -33,3 +33,9 @@ extern crate self as rustpad_app;
 
 #[cfg(test)]
 include!("../../../tests/releases/v04/mod.rs");
+
+#[cfg(test)]
+mod release_v05 {
+    use crate as rustpad_app;
+    include!("../../../tests/releases/v05/mod.rs");
+}

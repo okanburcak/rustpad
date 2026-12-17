@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# RustPad v0.4 — repeatable build and virtual-display GUI test runner.
+# RustPad v0.5 — repeatable build and virtual-display GUI test runner.
 #
 # Usage:
 #   bash scripts/ci/check.sh          # Full CI pipeline

@@ -847,9 +847,9 @@ impl Layout<'_> {
         let switch = self.plain_select_switch(i);
         let frame = self.frame_mut();
         let first = frame.first;
-        if first && frame.kind == FrameKind::Plain && QUERY_STARTERS.contains(&upper.as_str()) {
-            frame.kind = FrameKind::Query;
-        } else if switch {
+        if switch
+            || (first && frame.kind == FrameKind::Plain && QUERY_STARTERS.contains(&upper.as_str()))
+        {
             frame.kind = FrameKind::Query;
         }
         if frame.kind == FrameKind::Query && frame.case_depth == 0 && (first || clause_break) {

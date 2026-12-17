@@ -4,8 +4,8 @@
 
 <h1 align="center">RustPad</h1>
 
-<p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views and built-in JSON/XML tools.</strong></p>
-<p align="center">v0.4.0 · Rust · GTK 4 · GtkSourceView 5</p>
+<p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views and built-in developer tools.</strong></p>
+<p align="center">v0.5.0 · Rust · GTK 4 · GtkSourceView 5</p>
 <p align="center">
   <a href="#what-you-can-do">Features</a> ·
   <a href="#build-and-install-on-ubuntu">Build and install</a> ·
@@ -81,6 +81,32 @@
   in the selection or the whole tab, including untitled tabs. One Undo reverses
   a formatting edit. Invalid input stays intact and RustPad reports its line
   and column. JSON literal tokens and XML mixed content are preserved.
+- **Use the developer tools.** The **Tools** menu adds SQL format/minify/validate
+  (preserving comments, quotes and placeholders), sort/clean lines with their
+  original line endings, Base64 and URL component/form encoding and strict
+  decoding, Unix timestamp conversion, UUID v4 generation and copy-only batches,
+  a read-only JSON tree with duplicate-key occurrence navigation and per-node
+  expand/collapse controls, a read-only tab diff and external-change comparison
+  driven by one immutable change model with Previous/Next change navigation and
+  revision-checked source links, a temporary numbered log-filter preview with
+  match tags reachable from **Tools > Follow Log**, local unverified JWT
+  inspection, and asynchronous streaming SHA-256 / CRC-32 checksums with
+  explicit **Editor text (UTF-8 bytes)** versus **Raw file bytes** labels.
+  Every tool works from the selection when present (otherwise the document),
+  preserves untouched bytes and line endings, reports validation errors without
+  editing, and applies a reversible edit as one native Undo step. Read-only
+  tools stay available on protected documents; mutating tools refuse them.
+  Parameterized choices (URL mode, checksum algorithm/input mode, timestamp
+  direction/unit/fixed offset, UUID batch) are available from **Tools > Tool
+  Options** and the visible **Tools > Timestamp Options…** window. Raw-file
+  hashing streams on a worker thread and discards a result if its requested
+  document was closed or rebound to another path. Generic read-only output
+  previews clear their buffer on close, so a later reopening starts fresh.
+- **Inspect tokens and digests locally.** JWT inspection is entirely local and
+  read-only: it labels every decoded view **Unverified**, never verifies or
+  trusts signatures, and keeps the token and decoded contents out of logs,
+  telemetry, document edits, navigation history, session state and files.
+  Checksum results use published test vectors and never write files.
 - **Save with confidence.** RustPad preserves supported byte-order marks and
   line endings, uses atomic file replacement, and offers Save, Discard or
   Cancel when closing with unsaved changes. Save All reports failed files and
@@ -175,7 +201,7 @@ not installed yet.
 3. Clone and build the release binary:
 
    ```bash
-   git clone https://github.com/okanburcak/rustpad.git
+   git clone --branch v0.5.0 https://github.com/okanburcak/rustpad.git
    cd rustpad
    cargo build --locked --release --bin rustpad
    ```
@@ -272,6 +298,60 @@ returns focus to the editor.
 | Toggle syntax highlighting | `Ctrl+Alt+H` |
 | Zoom in / out / reset | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
 
+### Developer tools
+
+The original v0.1 formatter actions remain in the first Tools section with
+their existing shortcuts. Additional tools are grouped below them.
+
+| Action (`win.<action>`) | Shortcut | Behavior |
+| --- | --- | --- |
+| Format JSON/XML (`pretty-print`) | `Ctrl+Alt+F` | Format JSON or XML in the selection or whole document |
+| Minify JSON/XML (`minify`) | `Ctrl+Alt+M` | Minify JSON or XML |
+| Validate JSON/XML (`validate`) | `Ctrl+Alt+V` | Validate without editing |
+| Format SQL (`sql-format`) | `Ctrl+Alt+S` | Pretty-print SQL tokens; preserves comments, quotes, placeholders and BOM |
+| Minify SQL (`sql-minify`) | `Ctrl+Alt+Shift+S` | Compact SQL while keeping comments safe |
+| Validate SQL (`sql-validate`) | `Ctrl+Alt+Shift+V` | Tokenize and balance-check SQL without editing |
+| Sort Lines Ascending / Descending (`sort-lines-ascending`, `sort-lines-descending`) | `Ctrl+Alt+A` / `Ctrl+Alt+Shift+A` | Stable content sort; line endings keep their positions |
+| Remove Duplicate Lines (`remove-duplicate-lines`) | Tools menu | Keep the first occurrence of each line |
+| Remove Empty Lines (`remove-blank-lines`) | Tools menu | Remove empty and whitespace-only lines |
+| Encode / Decode Base64 (`base64-encode`, `base64-decode`) | `Ctrl+Alt+E` / `Ctrl+Alt+Shift+E` | Canonical padded Base64; rejects invalid syntax, binary and non-UTF-8 output |
+| URL Encode / Decode (`url-encode-component`, `url-encode-form`, `url-decode-component`, `url-decode-form`) | `Ctrl+Alt+U` / `Ctrl+Alt+Y` and `Ctrl+Alt+Shift+U` / `Ctrl+Alt+Shift+Y` | Strict RFC 3986 component and form modes; literal plus/space stay distinct |
+| Epoch to Timestamp / Timestamp to Epoch (`timestamp-epoch-to-timestamp`, `timestamp-timestamp-to-epoch`) | `Ctrl+Alt+T` / `Ctrl+Alt+Shift+T` | UTC conversion; ambiguity reports both units and opens the visible timestamp options, never guessing |
+| Timestamp Options (`timestamp-options`) | Tools menu | Visible direction, explicit seconds/milliseconds unit, UTC or fixed `±HH:MM` offset controls; invalid offsets and `AmbiguousUnit` never edit |
+| Insert UUID / Copy UUID (`uuid-insert`, `uuid-copy`) | `Ctrl+Alt+G` / `Ctrl+Alt+Shift+G` | Crate system-random UUID v4; insert is one Undo, copy never edits |
+| Checksum Editor SHA-256 / CRC-32 (`checksum-editor-sha256`, `checksum-editor-crc32`) | `Ctrl+Alt+K` / `Ctrl+Alt+Shift+K` | Hash exact UTF-8 bytes of the selection or document; label says **Editor text (UTF-8 bytes)** |
+| Checksum Raw File SHA-256 / CRC-32 (`checksum-file-sha256`, `checksum-file-crc32`) | `Ctrl+Alt+J` / `Ctrl+Alt+Shift+J` | Stream the current file's bytes read-only off the GTK thread; label says **Raw file bytes**; stale document/path completions are discarded |
+| Inspect JWT (`jwt-inspect`) | `Ctrl+Alt+I` | Local, read-only, explicitly **Unverified** header/payload inspection; signature not checked; closing the preview clears its buffer |
+| JSON Tree (`json-tree`) | `Ctrl+Alt+P` | Read-only tree preview; duplicate keys are numbered, expandable nested nodes have real toggle controls, and clicking a row selects that exact source occurrence |
+| Compare Tabs (`diff-tabs`) | `Ctrl+Alt+D` | Read-only side-by-side line comparison of the current tab and the next open tab with Previous/Next change controls and source line links |
+| Compare with External Change (`compare-external`) | `Ctrl+Alt+Shift+D` | Read-only line diff against the retained external version of a pending conflict; only live document sources are linked and stale revisions are rejected |
+| Filter Log (`filter-log`) | `Ctrl+Alt+L` | Temporary numbered preview with include/exclude literal or PCRE2 patterns and highlighted match tags; also under **Tools > Follow Log** while following |
+
+The **Tools > Tool Options** submenu exposes parameterized commands for URL
+encoding/decoding modes (`win.url-encode::component`, `::form`, etc.), checksum
+input/algorithm choices (`win.checksum::text-sha256`, `::file-crc32`, etc.),
+explicit timestamp conversions (`win.timestamp-convert::epoch-seconds-utc`,
+timestamps in milliseconds, fixed-offset forms such as
+`epoch:seconds:+03:00` and `timestamp:auto:-05:30`), and UUID batches
+(`win.uuid-batch::insert-5`, `::copy-5`, or a direct target such as
+`insert:4:simple:comma-space`). The separate **Tools > Timestamp Options…**
+window exposes the same explicit unit and fixed-offset choices as visible
+controls.
+
+Examples:
+
+```text
+JSON tree:        {"tag":"a","tag":"b"}          -> rows "tag" (1 of 2), "tag" (2 of 2)
+URL component:    a b+c & d                      -> a%20b%2Bc%20%26%20d
+URL form:         a b+c & d                      -> a+b%2Bc+%26+d
+Base64:           "abc"                          -> "YWJj"
+Timestamp:        1700000000.500 (seconds UTC)   -> 2023-11-14T22:13:20.500Z
+Timestamp fixed:  1700000000 (seconds +03:00)    -> 2023-11-15T01:13:20+03:00
+SHA-256("abc"):   ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+CRC-32("abc"):    352441c2
+UUID batch:       4 simple UUIDs comma+space     -> one Undo restores the original text
+```
+
 ### Session, encodings, views and files
 
 These commands are available from the menu bar using the same `win.*` actions
@@ -294,13 +374,64 @@ These commands are available from the menu bar using the same `win.*` actions
 | **File > Read-Only Mode** | `win.toggle-read-only` | Toggle the read-only guard for all views of the document |
 | **View > Split >** **Split Horizontally** / **Split Vertically** | `win.split-horizontal` / `win.split-vertical` | Open two independent views of the current document |
 | **View > Split >** **Close Split** / **Close Pane** | `win.close-split` / `win.close-pane` | Close the split or focused pane |
-| **Tools > Follow Log >** **Follow Log** / **Pause Following** / **Resume Following** / **Stop Following** | `win.follow-log` / `win.follow-pause` / `win.follow-resume` / `win.follow-stop` | Follow the current log file read-only, then pause, resume or stop and release the follower; stopping on a partial or changed view leaves an untitled snapshot that needs Save As |
+| **Tools > Follow Log >** **Follow Log** / **Pause Following** / **Resume Following** / **Stop Following** / **Filter Log…** | `win.follow-log` / `win.follow-pause` / `win.follow-resume` / `win.follow-stop` / `win.filter-log` | Follow the current log file read-only, pause/resume/stop, or open the temporary read-only Filter Log preview from the followed snapshot; stopping on a partial or changed view leaves an untitled snapshot that needs Save As |
 
 ## Verification
 
-RustPad v0.4.0 keeps the v0.1, v0.2 and v0.3 release suites and adds the T066
-live release tests in [tests/releases/v04/mod.rs](tests/releases/v04/mod.rs),
+RustPad v0.5.0 keeps the v0.1–v0.4 release suites and adds the T078 live
+developer-tools tests in [tests/releases/v05/mod.rs](tests/releases/v05/mod.rs),
+run through `crates/app/tests/release_v05.rs` and the library test target:
+
+- `t078_live_source_previews` — opens the real JSON tree with duplicate keys
+  and navigates to the exact occurrence through the revision-checked model,
+  checks stale/invalid-document safety, compares two tabs read-only, drives the
+  external-change comparison action and conflict dialog with the shared
+  immutable diff model, and filters a followed log from the Follow Log menu
+  entry while preserving the source and rejecting invalid regex without loss.
+- `t078_live_reversible_text_tools` — exercises SQL format/minify/validate,
+  line sorting/deduplication/blank removal, Base64 and URL component/form
+  encode/decode, timestamp conversion (including ambiguity diagnostics), and
+  UUID insertion/copy; verifies selection scope, untouched context and line
+  endings, invalid/binary/non-UTF-8 rejection, focus, and one Undo per edit.
+- `t078_live_local_token_and_checksum_tools` — inspects a synthetic JWT
+  locally as unverified without changing text, selection, undo state or disk,
+  checks that token/decoded contents stay out of the private profile, and
+  verifies published SHA-256/CRC-32 vectors, selection scope and explicit
+  editor-text versus raw-file-bytes labels.
+- `t078_live_tools_menu_and_permissions` — reaches every tool and parameterized
+  option from the real Tools/Follow Log menus, verifies unique shortcut
+  triggers and unchanged v0.1/native bindings, confirms default highlighting
+  and JSON formatting are unchanged, keeps read-only tools available on
+  protected documents while mutating tools refuse without edits, and checks
+  that no unexpected document files are written.
+- `t078_live_json_tree_expands_nested_nodes` — expands nested tree rows through
+  the real toggle buttons, checks expandable scalar rows have no toggle, and
+  clicks an expanded nested item to select its exact source range without
+  editing or changing the document revision.
+- `t078_live_diff_navigation_links_source` — drives the real Previous/Next
+  change controls over the immutable diff model, follows left/right source
+  links to the exact source line ranges, and verifies stale revisions and
+  closed tabs reject source jumps without changing selection, text or revision.
+- `t078_live_log_filter_highlights_matches` — applies a filter with multibyte
+  and CRLF log lines, checks the actual GTK match tags against
+  `FilteredLog::numbered_highlights`, confirms invalid regex preserves the
+  previous text/tags, clearing removes tags, and the source stays unchanged.
+- `t078_live_timestamp_offset_and_units` — checks that an ambiguous epoch
+  reports both units and opens the visible controls, selects seconds or
+  milliseconds and a fixed UTC offset, rejects an invalid offset, converts a
+  naive timestamp with the selected offset, and verifies one-step Undo.
+- `t078_live_diff_keeps_large_previews_bounded` — pages through a 420-line diff
+  and follows a source link after jumping to a distant change.
+- `t078_live_output_preview_clears_on_close` — inspects a synthetic JWT, closes
+  the generic read-only preview, verifies its buffer is empty and no output is
+  retained, then reopens the same viewer with a UUID copy and checks only fresh
+  content appears.
+
+The v0.4 release suite remains in [tests/releases/v04/mod.rs](tests/releases/v04/mod.rs)
+and [tests/releases/v04/follow_save.rs](tests/releases/v04/follow_save.rs),
 run through `crates/app/tests/release_v04.rs`:
+
+T066
 
 - `t066_live_crash_recovery_and_conflicts` — starts a real child window on a
   fresh private profile, edits two dirty tabs through live buffers, waits for
@@ -377,7 +508,8 @@ open-tab model unit tests remain in the workspace. The full pipeline is
 [.github/workflows/ci.yml](.github/workflows/ci.yml)): formatting, Clippy with
 warnings denied, workspace tests under Xvfb, release build, the `--self-test`
 probe and the GTK prototype probe. Release details and the recorded journal
-interval are in [docs/release-notes-v0.4.md](docs/release-notes-v0.4.md).
+interval are in [docs/release-notes-v0.5.md](docs/release-notes-v0.5.md) and
+[docs/release-notes-v0.4.md](docs/release-notes-v0.4.md).
 
 ```bash
 sudo apt install xvfb xauth dbus-x11
@@ -422,6 +554,29 @@ dedicated GTK thread. They are not a physical desktop session.
   Follow Log** menus; apart from **File > Reopen Closed File** (`Ctrl+Shift+T`)
   they do not have default keyboard shortcuts yet. Folder search and replace
   still starts from the dialog's folder scope rather than a separate command.
+- Developer tools work on immutable UTF-8 snapshots and bounded work limits.
+  SQL formatting is deliberately token-safe and conservative rather than a
+  full dialect parser; it rejects ambiguous dialect constructs (MySQL `#`
+  comments, `DELIMITER`, psql meta-commands, braces) with a diagnostic.
+  Timestamp conversion menu actions default to UTC and auto unit detection;
+  an ambiguous integer reports both renderings and opens the visible
+  **Timestamp Options** controls instead of guessing, and the controls accept
+  explicit seconds/milliseconds plus a fixed `±HH:MM` offset parsed by
+  `UtcOffset::parse`. Timestamps without an offset are interpreted as UTC by
+  the timestamp-to-epoch menu action (or use the selected fixed offset in the
+  controls), while the pure tools API still reports missing-offset ambiguity.
+  JWT inspection is local decoding only — signatures are never verified and
+  the view is always labelled **Unverified**; closing the preview clears its
+  buffer. Checksum file actions stream raw bytes read-only on a worker thread
+  and do not hash unsaved editor text as if it were disk bytes; a completion
+  for a closed or path-changed document is discarded. **Compare Tabs**
+  compares the current tab with the next open tab and provides change
+  navigation plus revision-checked source links. Very large diffs are marked
+  approximate by the existing cell/line bounds. The JSON tree preview expands
+  and collapses individual container rows but has no separate expand-all
+  control; **Filter Log** is a temporary preview whose match tags never edit
+  the followed view. Read-only tools remain available on protected documents,
+  while every mutating tool refuses a read-only or followed document.
 - Auto-detection deliberately does not guess single-byte codecs: a clean
   Windows-1254 (or other BOM-less) file is opened explicitly with **File >
   Encoding > Open with Encoding > Windows-1254** (or
@@ -433,7 +588,8 @@ dedicated GTK thread. They are not a physical desktop session.
 - The session profile is single-writer. Launching a second instance shows a
   notice and continues without session recording for that window.
 
-See [docs/ubuntu.md](docs/ubuntu.md), [docs/release-notes-v0.4.md](docs/release-notes-v0.4.md),
+See [docs/ubuntu.md](docs/ubuntu.md), [docs/release-notes-v0.5.md](docs/release-notes-v0.5.md),
+[docs/release-notes-v0.4.md](docs/release-notes-v0.4.md),
 [docs/selection.md](docs/selection.md),
 [fixtures/search/README.md](fixtures/search/README.md) and
 [docs/engine.md](docs/engine.md) for implementation and verification details.

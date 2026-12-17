@@ -31,3 +31,10 @@ path = "src/main.rs"
 [[test]]
 name = "release_v04"
 path = "tests/release_v04.rs"
+
+# T078 live v0.5 release suite. It is also included in the library test target
+# so both workspace and library-only test runs execute the exact
+# `t078_live_*` test names.
+[[test]]
+name = "release_v05"
+path = "tests/release_v05.rs"

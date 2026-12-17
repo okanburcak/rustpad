@@ -735,7 +735,7 @@ mod tests {
         assert_eq!(options.format, UuidFormat::Simple);
         assert_eq!(options.separator, UuidSeparator::Comma);
         assert!(options.copy_only && options.read_only);
-        assert!(UuidFormat::Simple.has_hyphens() == false);
+        assert!(!UuidFormat::Simple.has_hyphens());
         assert!(UuidFormat::Hyphenated.has_hyphens());
         assert!(UuidFormat::BracedUpper.is_uppercase());
         assert!(!UuidFormat::Urn.is_uppercase());

@@ -395,7 +395,12 @@ mod tests {
             assert_eq!(edit.replacement, encode(text));
         }
 
-        for selection in [1..2, 0..text.len() + 1, 4..2] {
+        let reversed = || {
+            let start = 4usize;
+            let end = 2usize;
+            start..end
+        };
+        for selection in [1..2, 0..text.len() + 1, reversed()] {
             assert_eq!(
                 encode_snapshot(&snapshot(v, text, Some(selection))),
                 Err(Base64Error::InvalidSelection)

@@ -24,6 +24,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use rustpad_contracts::{CommandError, Snapshot};
+use rustpad_search::walk::open_candidate_file;
 use sha2::{Digest, Sha256};
 
 /// Streaming read size used by the file/reader helpers.
@@ -520,20 +521,31 @@ pub fn report_raw_reader<R: Read>(mut reader: R) -> io::Result<ChecksumReport> {
     })
 }
 
+fn open_regular_file(path: &Path) -> io::Result<File> {
+    let file = open_candidate_file(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Compute one checksum for a file's raw bytes without loading the whole file
 /// into memory.
 pub fn checksum_file(
     path: impl AsRef<Path>,
     algorithm: ChecksumAlgorithm,
 ) -> io::Result<ChecksumDigest> {
-    let file = File::open(path)?;
+    let file = open_regular_file(path.as_ref())?;
     compute_reader(file, algorithm, ChecksumInputMode::RawFileBytes)
 }
 
 /// Compute SHA-256 and CRC-32 for a file's raw bytes without loading the whole
 /// file into memory.
 pub fn report_file(path: impl AsRef<Path>) -> io::Result<ChecksumReport> {
-    let file = File::open(path)?;
+    let file = open_regular_file(path.as_ref())?;
     report_raw_reader(file)
 }
 
@@ -722,7 +734,12 @@ mod tests {
             assert_eq!(report.crc32(), Some(expected_crc.as_str()));
         }
 
-        for selection in [1..2, 0..text.len() + 1, 4..2] {
+        let reversed = || {
+            let start = 4usize;
+            let end = 2usize;
+            start..end
+        };
+        for selection in [1..2, 0..text.len() + 1, reversed()] {
             assert_eq!(
                 report_snapshot(&snapshot(v, text, Some(selection.clone()))),
                 Err(ChecksumError::InvalidSelection)
@@ -819,6 +836,36 @@ mod tests {
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
         assert_eq!(empty.crc32(), Some("00000000"));
+    }
+
+    #[test]
+    fn t075_file_entry_points_require_regular_file() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rustpad-t075-checksum-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+
+        let bytes = b"Ba\xff\x00\r\n";
+        let path = dir.join("sample.bin");
+        fs::write(&path, bytes).unwrap();
+
+        let sha = checksum_file(&path, ChecksumAlgorithm::Sha256).unwrap();
+        assert_eq!(sha, compute_raw_bytes(bytes, ChecksumAlgorithm::Sha256));
+        let crc = checksum_file(&path, ChecksumAlgorithm::Crc32).unwrap();
+        assert_eq!(crc, compute_raw_bytes(bytes, ChecksumAlgorithm::Crc32));
+        let report = report_file(&path).unwrap();
+        assert_eq!(report, compute_all_raw_bytes(bytes));
+
+        assert!(checksum_file(&dir, ChecksumAlgorithm::Sha256).is_err());
+        assert!(report_file(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

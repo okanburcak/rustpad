@@ -58,6 +58,10 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     // T065: encodings, split views, read-only guards, log following and
     // shared per-document watchers/conflicts.
     crate::wiring::session::install_file_modes(shell);
+    // T078: all developer tools in the Tools menu, their shortcut actions and
+    // the conflict/log-follow entry points. Installed after file modes so the
+    // Follow Log submenu exists when Filter Log… is attached to it.
+    crate::wiring::tools::install_tools(shell);
 }
 
 fn guard_editing_actions(shell: &Rc<Shell>) {

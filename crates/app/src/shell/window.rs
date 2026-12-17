@@ -65,6 +65,8 @@ pub struct Shell {
     /// path may recreate the file instead of blocking on the stale baseline.
     /// A failed Save As to another target must not arm this bypass.
     retry_after_failed_save: RefCell<HashMap<DocumentId, PathBuf>>,
+    /// T078 developer tools state, output previews and log/JWT local views.
+    tools: RefCell<Option<Rc<crate::wiring::tools::ToolsWiring>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +200,7 @@ impl Shell {
             file_modes: RefCell::default(),
             session_controller: RefCell::default(),
             retry_after_failed_save: RefCell::default(),
+            tools: RefCell::default(),
         });
         shell.connect_signals();
         shell.install_default_handlers();
@@ -379,6 +382,15 @@ impl Shell {
         controller: Rc<crate::wiring::session::SessionController>,
     ) {
         *self.session_controller.borrow_mut() = Some(controller);
+    }
+
+    /// The installed developer-tools wiring, if any (see `wiring::tools`).
+    pub fn tools(&self) -> Option<Rc<crate::wiring::tools::ToolsWiring>> {
+        self.tools.borrow().clone()
+    }
+
+    pub(crate) fn attach_tools(&self, tools: Rc<crate::wiring::tools::ToolsWiring>) {
+        *self.tools.borrow_mut() = Some(tools);
     }
 
     pub fn conflict_manager(&self) -> std::cell::Ref<'_, ConflictManager> {
@@ -1538,7 +1550,7 @@ impl Shell {
         let about = gtk::AboutDialog::builder()
             .program_name(APP_NAME)
             .version(env!("CARGO_PKG_VERSION"))
-            .comments("A GTK text editor with JSON and XML tools")
+            .comments("A GTK text editor with JSON/XML formatting and developer tools")
             .transient_for(&self.window)
             .build();
         about.present();

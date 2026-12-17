@@ -188,3 +188,40 @@ profiles:
 README.md documents the v0.4.0 features, Ubuntu build/install steps, action
 controls and current limitations. The full checks are run by the coordinator
 through `scripts/ci/check.sh`; no physical desktop coverage is claimed.
+
+### T078 verification record
+
+The workspace release version is `0.5.0`. The v0.5 live suite in
+`tests/releases/v05/mod.rs` drives the real GTK window and Tools menu entries
+with synthetic offline data:
+
+- `t078_live_source_previews` exercises the JSON tree with duplicate keys and
+  click navigation, stale/invalid safety, tab diff, the external-change
+  comparison action and conflict dialog (shared immutable diff model), and log
+  filtering from Follow Log.
+- `t078_live_reversible_text_tools` exercises SQL, lines, Base64, URL,
+  timestamp and UUID tools including selection scope, strict error handling,
+  focus and one Undo per edit.
+- `t078_live_local_token_and_checksum_tools` verifies local unverified JWT
+  inspection with no text/profile/disk leakage, published SHA-256 and CRC-32
+  vectors, selection scope and raw-file-bytes versus editor-text labels.
+- `t078_live_tools_menu_and_permissions` verifies real menu reachability
+  (including parameterized options), unique shortcuts with v0.1/native bindings
+  intact, unchanged default highlighting/formatting, read-only availability
+  versus mutating refusals, focus and no unexpected document writes.
+- `t078_live_json_tree_expands_nested_nodes` drives nested expand/collapse
+  toggles and exact source selection through the revision-checked tree model.
+- `t078_live_diff_navigation_links_source` drives Previous/Next change
+  controls and left/right source links, rejecting stale revisions and closed
+  tabs without changing the source.
+- `t078_live_log_filter_highlights_matches` checks real GTK match tags mapped
+  from numbered highlights, invalid-regex preservation, clearing and unchanged
+  source.
+- `t078_live_timestamp_offset_and_units` uses the visible unit and fixed UTC
+  offset controls, rejects invalid offsets and ambiguity without guessing, and
+  verifies one-step Undo.
+- `t078_live_output_preview_clears_on_close` verifies the generic read-only
+  preview clears its buffer on close and reopens with fresh content.
+
+See [release-notes-v0.5.md](release-notes-v0.5.md). Compilation and test
+execution remain with the coordinator; no physical desktop is attached.
