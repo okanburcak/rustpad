@@ -199,8 +199,7 @@ fn process_elapsed_ms() -> Option<f64> {
 }
 
 fn profile_requested() -> bool {
-    std::env::var_os(STARTUP_PROFILE_ENV)
-        .is_some_and(|value| !value.is_empty() && value != std::ffi::OsString::from("0"))
+    std::env::var_os(STARTUP_PROFILE_ENV).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 fn emit_profile(profile: &StartupProfile) {

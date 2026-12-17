@@ -535,7 +535,6 @@ impl JobEntry {
         };
         record.phase = phase;
         record.outcome = Some(outcome.clone());
-        record.finished = true;
         let cancel_accounted = record.cancel_accounted;
         let snapshot = self.snapshot_from(&record);
         drop(record);
@@ -810,20 +809,16 @@ impl Shared {
                 self.cv.notify_all();
                 true
             }
-            JobPhase::Running => {
-                if entry.request_running_cancel(JobPhase::Cancelling) {
-                    cancelled.take_resources(&entry);
-                    state.running_cancelling += 1;
-                    state.counters.cancelled += 1;
-                    remove_active_key(&mut state, &entry);
-                    state.mark_dirty(id);
-                    drop(state);
-                    drop(cancelled);
-                    self.cv.notify_all();
-                    true
-                } else {
-                    false
-                }
+            JobPhase::Running if entry.request_running_cancel(JobPhase::Cancelling) => {
+                cancelled.take_resources(&entry);
+                state.running_cancelling += 1;
+                state.counters.cancelled += 1;
+                remove_active_key(&mut state, &entry);
+                state.mark_dirty(id);
+                drop(state);
+                drop(cancelled);
+                self.cv.notify_all();
+                true
             }
             _ => false,
         }
@@ -1031,9 +1026,7 @@ impl Shared {
             if state.running_background >= self.budget.background_workers() {
                 return None;
             }
-            let Some(entry) = state.pending_background.pop_front() else {
-                return None;
-            };
+            let entry = state.pending_background.pop_front()?;
             if entry.mark_running() {
                 Self::start_running(state, entry.clone(), true);
                 return Some(entry);
@@ -1116,6 +1109,8 @@ impl Shared {
         state.remember_progress(finished.snapshot, self.budget.recent_progress_limit);
         state.mark_dirty(entry.id);
         drop(state);
+        // Waiters may read the final registry and progress immediately.
+        lock_record(&entry).finished = true;
         entry.done_cv.notify_all();
         self.cv.notify_all();
     }

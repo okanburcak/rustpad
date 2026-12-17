@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 rustpad-search.workspace = true
 rustpad-contracts.workspace = true
+rustpad-storage.workspace = true
 gtk.workspace = true
 # GtkSourceView 5.6 is the documented API floor (gutter renderer CSS
 # classes and related gutter APIs).

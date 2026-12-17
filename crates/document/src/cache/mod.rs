@@ -1576,7 +1576,7 @@ mod tests {
         // A revision token from another document is rejected.
         let (other_doc, _) = revision(0);
         assert_eq!(
-            cache.snapshot(other_doc, rev_b, || String::new()),
+            cache.snapshot(other_doc, rev_b, String::new),
             Err(CacheError::RevisionDocumentMismatch {
                 document: other_doc,
                 revision: rev_b,

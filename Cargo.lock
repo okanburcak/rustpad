@@ -659,6 +659,7 @@ dependencies = [
  "gtk4",
  "rustpad-contracts",
  "rustpad-search",
+ "rustpad-storage",
  "rustpad-tools",
  "sourceview5",
 ]

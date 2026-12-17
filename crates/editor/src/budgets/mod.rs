@@ -1219,11 +1219,12 @@ mod tests {
     fn t081_thresholds_are_configurable_and_checked_per_feature() {
         // Text: 7 bytes total, lines of 4 and 2 bytes.
         let text = "aaaa\nbb";
-        let mut limits = RenderLimits::default();
-        limits.syntax = FeatureLimits::new(7, 4); // exactly at both limits -> allowed
-        limits.folding = FeatureLimits::new(6, 100); // size exceeded
-        limits.wrapping = FeatureLimits::new(100, 3); // long line exceeded
-        limits.match_overlays = FeatureLimits::new(6, 3); // both exceeded
+        let limits = RenderLimits {
+            syntax: FeatureLimits::new(7, 4), // exactly at both limits -> allowed
+            folding: FeatureLimits::new(6, 100), // size exceeded
+            wrapping: FeatureLimits::new(100, 3), // long line exceeded
+            match_overlays: FeatureLimits::new(6, 3), // both exceeded
+        };
 
         let evaluation = limits.evaluate(text);
         assert_eq!(evaluation.metrics.total_bytes, 7);

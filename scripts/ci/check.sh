@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 #
-# RustPad v0.5 — repeatable build and virtual-display GUI test runner.
+# RustPad build and virtual-display GUI test runner.
 #
 # Usage:
 #   bash scripts/ci/check.sh          # Full CI pipeline
 #   bash scripts/ci/check.sh --test-failure-fixture  # Only the failing test
 #
 # Designed to run identically locally and in CI. Requires:
-#   - xvfb-run (or a real display)
+#   - xvfb-run and dbus-run-session (or a real desktop session)
+#   - libxtst6 for keyboard input in the performance tests
 #   - build-essential pkg-config libgtk-4-dev libgtksourceview-5-dev
 #   - Rust stable + rustfmt + clippy
 #
@@ -34,7 +35,7 @@ EXIT_CODE=0
 # otherwise the existing DISPLAY (fails clearly if there is none).
 with_display() {
     if command -v xvfb-run &>/dev/null; then
-        xvfb-run -a -s "-noreset -screen 0 1280x800x24" "$@"
+        xvfb-run -a -s "-noreset -screen 0 1280x800x24" dbus-run-session -- "$@"
     elif [[ -n "${DISPLAY:-}" ]]; then
         "$@"
     else

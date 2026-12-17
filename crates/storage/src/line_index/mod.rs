@@ -557,7 +557,7 @@ impl LineIndex {
         self.scan_line = 0;
         self.scan_line_start = 0;
         self.pending_cr_offset = None;
-        self.complete = self.windowed.len() == 0;
+        self.complete = self.windowed.is_empty();
         self.effective_line_stride = self.config.line_stride;
         self.effective_byte_stride = self.config.byte_stride;
         self.next_line_anchor = self.config.line_stride;
@@ -1434,9 +1434,9 @@ mod tests {
         for index in 0..140usize {
             text.push_str(seeds[index % seeds.len()]);
             match index % 5 {
-                0 => text.push_str("\n"),
+                0 => text.push('\n'),
                 1 => text.push_str("\r\n"),
-                2 => text.push_str("\r"),
+                2 => text.push('\r'),
                 3 => text.push_str(" \n\r\n"),
                 _ => {}
             }

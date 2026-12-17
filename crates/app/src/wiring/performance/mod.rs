@@ -770,7 +770,7 @@ mod tests {
                 shell
                     .tabs()
                     .tab(large_id)
-                    .map_or(true, |tab| tab.engine().text().is_empty())
+                    .is_none_or(|tab| tab.engine().text().is_empty())
             });
             assert!(shell.current().unwrap().engine().text().is_empty());
 

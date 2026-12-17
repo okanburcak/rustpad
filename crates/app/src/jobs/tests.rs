@@ -292,7 +292,7 @@ fn t083_superseded_search_releases_stale_results_and_never_updates_newer_request
                             break;
                         }
                         progress.set_units(n, Some(1000));
-                        if n % 4 == 0 {
+                        if n.is_multiple_of(4) {
                             let _ = out.try_flush();
                         }
                         thread::sleep(Duration::from_millis(1));
@@ -545,10 +545,10 @@ fn t083_common_progress_interface_coalesces_updates_and_reports_terminal_phases(
         scheduler
             .submit(JobSpec::interactive("open-document"), move |ctx| {
                 let reporter = ctx.progress();
-                let _ = reporter_tx.send(reporter.clone());
                 reporter.set_units(1, Some(10));
                 reporter.set_bytes(100, Some(1000));
                 reporter.set_message("reading");
+                let _ = reporter_tx.send(reporter);
                 while !release.load(Ordering::SeqCst) && !ctx.is_cancelled() {
                     thread::sleep(Duration::from_millis(1));
                 }
@@ -807,7 +807,7 @@ fn t083_repeated_searches_while_opening_documents_measure_peak_queue_and_cancell
                         {
                             break;
                         }
-                        if n % 4 == 0 {
+                        if n.is_multiple_of(4) {
                             let _ = out.try_flush();
                         }
                         if out.is_cancelled() {

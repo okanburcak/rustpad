@@ -1008,14 +1008,7 @@ mod tests {
         };
         let service = AsyncOpenService::new(limits);
 
-        let cases: Vec<(
-            &str,
-            Vec<u8>,
-            Option<CodecEncoding>,
-            CodecEncoding,
-            &str,
-            codec::LineEnding,
-        )> = vec![
+        let cases = [
             (
                 "utf8_bom_crlf.txt",
                 CodecEncoding::Utf8Bom
@@ -1330,7 +1323,8 @@ mod tests {
         let bad_utf16 = scratch.path("bad_utf16.txt");
         fs::write(&bad_utf16, [0xFF, 0xFE, 0x41]).unwrap();
 
-        let checks: Vec<(PathBuf, Option<CodecEncoding>, fn(&OpenFailure) -> bool)> = vec![
+        type RejectedOpen = (PathBuf, Option<CodecEncoding>, fn(&OpenFailure) -> bool);
+        let checks: [RejectedOpen; 5] = [
             (invalid.clone(), None, |failure| {
                 matches!(
                     failure,

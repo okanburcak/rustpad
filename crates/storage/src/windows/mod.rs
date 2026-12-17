@@ -1402,7 +1402,7 @@ mod tests {
         for size in [0usize, MAX_WINDOW_BYTES + 1] {
             assert!(matches!(
                 WindowedFile::open_with(
-                    &scratch.path("unused"),
+                    scratch.path("unused"),
                     WindowConfig::live().with_window_bytes(size)
                 ),
                 Err(WindowError::InvalidWindowSize { .. })

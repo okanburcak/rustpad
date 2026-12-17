@@ -1,4 +1,4 @@
-# RustPad v0.5 — Ubuntu CI
+# RustPad Ubuntu CI
 #
 # Builds the workspace, runs lint checks, executes all tests under Xvfb
 # (including the T066 v0.4 and T078 v0.5 live release suites), builds the
@@ -9,7 +9,7 @@
 name: RustPad CI
 on:
   push:
-    branches: ["main", "v0.4.*", "v0.5.*"]
+    branches: ["main", "v0.4.*", "v0.5.*", "v0.6.*"]
   pull_request:
     branches: ["main"]
 
@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             build-essential pkg-config libgtk-4-dev libgtksourceview-5-dev \
-            xvfb xauth dbus-x11 python3
+            xvfb xauth dbus-x11 libxtst6 python3
 
       - name: Install stable toolchain
         run: rustup show
@@ -35,15 +35,8 @@ jobs:
       - name: CI checks
         run: bash scripts/ci/check.sh
 
-      - name: T078 release gate — output summary
+      - name: Release summary
         if: always()
         run: |
-          echo "=== T078 Release Gate ==="
-          echo "Workspace version: 0.5.1"
-          echo "Search fixtures: $(test -f fixtures/search/index.json && echo present || echo missing)"
-          echo "Search reference corpus: $(test -f fixtures/search/reference.json && echo present || echo missing)"
-          echo "T051 live search/replace coverage: tests/releases/v03/mod.rs"
-          echo "T066 live session/encoding/split/watcher coverage: tests/releases/v04/mod.rs"
-          echo "T078 live developer-tools coverage: tests/releases/v05/mod.rs (10 live GTK developer-tools cases)"
-          echo "Release notes: docs/release-notes-v0.5.md, docs/release-notes-v0.4.md"
-          echo "Live journal interval is measured by t066_live_crash_recovery_and_conflicts (120 ms debounce, measured 195 ms on Ubuntu 24.04.5 LTS/Xvfb, <= 2000 ms gate)"
+          python3 -c 'import tomllib; print("Workspace version", tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
+          echo "GTK coverage includes search, session recovery, developer tools, and large-file performance."
