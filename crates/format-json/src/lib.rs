@@ -1,4 +1,5 @@
 pub mod minify;
+pub mod tree;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {

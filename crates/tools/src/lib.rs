@@ -197,14 +197,14 @@ mod tests {
         assert_eq!((adapted.line, adapted.column), (2, 4));
     }
 }
-pub mod json_tree;
-pub mod sql;
 pub mod base64;
-pub mod jwt;
-pub mod diff;
-pub mod log_filter;
-pub mod lines;
-pub mod timestamp;
 pub mod checksum;
-pub mod uuid;
+pub mod diff;
+pub mod json_tree;
+pub mod jwt;
+pub mod lines;
+pub mod log_filter;
+pub mod sql;
+pub mod timestamp;
 pub mod url;
+pub mod uuid;
