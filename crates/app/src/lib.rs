@@ -47,7 +47,7 @@ mod release_v06 {
 }
 pub mod jobs;
 pub mod jobs_ui;
-pub mod startup;
 pub mod keymap;
-pub mod theme_editor;
 pub mod preferences;
+pub mod startup;
+pub mod theme_editor;

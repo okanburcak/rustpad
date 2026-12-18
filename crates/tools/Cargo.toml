@@ -14,3 +14,6 @@ uuid = { version = "1", features = ["v4"] }
 rustpad-contracts.workspace = true
 rustpad-format-json.workspace = true
 rustpad-format-xml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

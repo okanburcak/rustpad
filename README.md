@@ -11,6 +11,7 @@
   <a href="#build-and-install-on-ubuntu">Build and install</a> ·
   <a href="#keyboard-shortcuts">Keyboard shortcuts</a> ·
   <a href="#verification">Verification</a> ·
+  <a href="docs/performance/roadmap.md">Performance roadmap</a> ·
   <a href="#current-limitations">Limitations</a>
 </p>
 
