@@ -6,6 +6,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+rustpad-settings = { path = "../settings" }
+rustpad-extensions = { path = "../extensions" }
 rustpad-session.workspace = true
 rustpad-search.workspace = true
 rustpad-contracts.workspace = true

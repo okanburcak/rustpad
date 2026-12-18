@@ -571,3 +571,4 @@ pub mod markers;
 pub mod multicaret;
 pub mod search_marks;
 pub mod split;
+pub mod macros;

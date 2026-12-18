@@ -208,3 +208,4 @@ pub mod sql;
 pub mod timestamp;
 pub mod url;
 pub mod uuid;
+pub mod user_commands;
