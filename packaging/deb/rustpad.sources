@@ -1,0 +1,5 @@
+Types: deb
+URIs: https://okanburcak.github.io/rustpad/
+Suites: ./
+Components:
+Signed-By: /etc/apt/keyrings/rustpad-archive-keyring.gpg

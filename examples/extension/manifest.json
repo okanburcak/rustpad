@@ -1,0 +1,26 @@
+{
+  "id": "example.count",
+  "name": "RustPad Example Extension",
+  "version": "1.0.0",
+  "protocol": {"major": 1, "minor": 0},
+  "description": "A harmless opt-in example that answers a ping and counts words in the active document without editing it.",
+  "capabilities": ["document.read"],
+  "commands": [
+    {
+      "name": "example.ping",
+      "version": 1,
+      "title": "Example Ping",
+      "description": "Reply with a harmless greeting. Requires no capabilities.",
+      "requires": [],
+      "mutates_document": false
+    },
+    {
+      "name": "example.word-count",
+      "version": 1,
+      "title": "Count Words (Example)",
+      "description": "Report the number of whitespace-separated words in the active document without modifying it.",
+      "requires": ["document.read"],
+      "mutates_document": false
+    }
+  ]
+}

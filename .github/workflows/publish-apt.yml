@@ -1,0 +1,243 @@
+# RustPad signed APT publishing
+#
+# Triggered after a GitHub Release is published.  Public publishing remains
+# disabled unless the repository opts in with the repository variable
+# RUSTPAD_APT_PUBLISH_ENABLED=true.  The staged package/signing checks always
+# run, including validation that an untrusted key is rejected.
+#
+# Repository setup required before opting in:
+#   - variable RUSTPAD_APT_PUBLISH_ENABLED = true
+#   - variable RUSTPAD_APT_KEY_FINGERPRINT = authorized primary key fingerprint
+#   - secret   RUSTPAD_APT_SIGNING_KEY = ASCII-armored private signing key
+#   - optional secret RUSTPAD_APT_PASSPHRASE = key passphrase
+#   - optional variable RUSTPAD_APT_BASE_URI = public repository base URI
+#   - Settings > Pages > Build and deployment > Source: GitHub Actions
+#   - environment "apt-pages" (optionally protected) for deployment approval
+#
+# Only published, non-prerelease GitHub Release assets named exactly
+# rustpad_<release-version>_amd64.deb are staged.  The private key is imported
+# into RUNNER_TEMP, never the workspace, is used only to sign the static
+# repository, and is deleted before the Pages artifact is uploaded.
+
+name: Publish signed APT repository
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing published release tag to publish (defaults to latest)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustpad-apt-pages
+  cancel-in-progress: false
+
+jobs:
+  staged-checks:
+    name: Staged package and signing checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging and signing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils gnupg
+
+      - name: Run staged build, signing and untrusted-key rejection checks
+        run: bash scripts/package-deb/staged-check.sh
+
+  publish:
+    name: Publish signed APT repository
+    needs: staged-checks
+    if: vars.RUSTPAD_APT_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment:
+      name: apt-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging and signing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils gnupg jq
+
+      - name: Stage only approved GitHub Release .deb assets
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          staging="$RUNNER_TEMP/rustpad-approved-debs"
+          work="$RUNNER_TEMP/rustpad-release-download"
+          rm -rf -- "$staging" "$work"
+          mkdir -p -- "$staging" "$work"
+
+          tag="${RELEASE_TAG:-${DISPATCH_TAG:-}}"
+          if [[ -z "$tag" ]]; then
+            tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          fi
+          [[ -n "$tag" ]] || { echo "no published release tag found" >&2; exit 1; }
+
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$work/releases.json"
+          jq -r '
+            .[]
+            | select(.draft == false and .prerelease == false)
+            | .tag_name as $tag
+            | .assets[]
+            | select(.name | test("^rustpad_[0-9][A-Za-z0-9.+:~-]*_amd64[.]deb$"))
+            | [$tag, .name]
+            | @tsv
+          ' "$work/releases.json" > "$work/assets.tsv"
+
+          if [[ -n "${RELEASE_TAG:-${DISPATCH_TAG:-}}" ]] \
+              && ! awk -F '\t' -v t="$tag" '$1 == t { found = 1 } END { exit found ? 0 : 1 }' "$work/assets.tsv"; then
+            echo "no approved rustpad_<version>_amd64.deb asset found for release tag $tag" >&2
+            exit 1
+          fi
+
+          published=0
+          while IFS=$'\t' read -r asset_tag asset_name; do
+            [[ -n "$asset_tag" && -n "$asset_name" ]] || continue
+            version="${asset_tag#v}"
+            expected="rustpad_${version}_amd64.deb"
+            if [[ "$asset_name" != "$expected" ]]; then
+              echo "Skipping unapproved asset $asset_name from $asset_tag" >&2
+              continue
+            fi
+            if [[ -e "$staging/$asset_name" ]]; then
+              continue
+            fi
+
+            rm -rf -- "$work/download"
+            mkdir -p -- "$work/download"
+            gh release download "$asset_tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset_name" --dir "$work/download"
+            downloaded="$work/download/$asset_name"
+            [[ -f "$downloaded" ]] || { echo "download missing $asset_name" >&2; exit 1; }
+
+            pkg="$(dpkg-deb -f "$downloaded" Package)"
+            ver="$(dpkg-deb -f "$downloaded" Version)"
+            arch="$(dpkg-deb -f "$downloaded" Architecture)"
+            [[ "$pkg" == "rustpad" && "$ver" == "$version" && "$arch" == "amd64" ]] \
+              || { echo "unexpected Debian metadata in $asset_name: $pkg $ver $arch" >&2; exit 1; }
+
+            rm -rf -- "$work/checksums"
+            mkdir -p -- "$work/checksums"
+            gh release download "$asset_tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern 'SHA256SUMS' --dir "$work/checksums"
+            expected_hash="$(awk -v n="$asset_name" '{ name = $2; sub(/^\*/, "", name); sub(/^\.\//, "", name); if (name == n) { print $1; exit } }' "$work/checksums/SHA256SUMS")"
+            [[ "$expected_hash" =~ ^[0-9a-fA-F]{64}$ ]] \
+              || { echo "Missing SHA256 checksum for $asset_name" >&2; exit 1; }
+            actual_hash="$(sha256sum "$downloaded" | awk '{print $1}')"
+            [[ "$actual_hash" == "${expected_hash,,}" ]] \
+              || { echo "SHA256 mismatch for $asset_name" >&2; exit 1; }
+
+            cp -- "$downloaded" "$staging/$asset_name"
+            published=$((published + 1))
+          done < "$work/assets.tsv"
+
+          if ((published == 0)); then
+            echo "no approved RustPad .deb assets found in published releases" >&2
+            exit 1
+          fi
+          find "$staging" -maxdepth 1 -name '*.deb' -printf 'Approved asset: %f\n' | sort
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build signed APT repository with authorized signing key
+        env:
+          RUSTPAD_APT_SIGNING_KEY: ${{ secrets.RUSTPAD_APT_SIGNING_KEY }}
+          RUSTPAD_APT_PASSPHRASE: ${{ secrets.RUSTPAD_APT_PASSPHRASE }}
+          RUSTPAD_APT_KEY_FINGERPRINT: ${{ vars.RUSTPAD_APT_KEY_FINGERPRINT }}
+          RUSTPAD_APT_BASE_URI: ${{ vars.RUSTPAD_APT_BASE_URI }}
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          set -euo pipefail
+          [[ -n "${RUSTPAD_APT_SIGNING_KEY:-}" ]] || { echo "RUSTPAD_APT_SIGNING_KEY repository secret is required" >&2; exit 1; }
+          [[ -n "${RUSTPAD_APT_KEY_FINGERPRINT:-}" ]] || { echo "RUSTPAD_APT_KEY_FINGERPRINT repository variable is required" >&2; exit 1; }
+
+          gnupg_home="$(mktemp -d "$RUNNER_TEMP/rustpad-gnupg.XXXXXX")"
+          cleanup() { rm -rf -- "$gnupg_home"; }
+          trap cleanup EXIT
+          chmod 0700 "$gnupg_home"
+
+          umask 077
+          printf '%s\n' "$RUSTPAD_APT_SIGNING_KEY" > "$gnupg_home/import.asc"
+          chmod 0600 "$gnupg_home/import.asc"
+          GNUPGHOME="$gnupg_home" gpg --batch --yes --no-tty --import "$gnupg_home/import.asc" >/dev/null
+          rm -f -- "$gnupg_home/import.asc"
+
+          base_uri="${RUSTPAD_APT_BASE_URI:-${PAGES_BASE_URL:-https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}}}"
+          [[ "$base_uri" == */ ]] || base_uri="${base_uri}/"
+          site="$GITHUB_WORKSPACE/_site"
+          packages="$RUNNER_TEMP/rustpad-approved-debs"
+          rm -rf -- "$site"
+
+          GNUPGHOME="$gnupg_home" RUSTPAD_APT_PASSPHRASE="${RUSTPAD_APT_PASSPHRASE:-}" \
+            bash scripts/package-deb/publish-apt.sh \
+              --packages-dir "$packages" \
+              --output-dir "$site" \
+              --key-fingerprint "$RUSTPAD_APT_KEY_FINGERPRINT" \
+              --base-uri "$base_uri"
+
+          if grep -RIl -- '^[[:space:]]*-----BEGIN PGP PRIVATE KEY' "$site" >/dev/null 2>&1; then
+            echo "private key material detected in Pages artifact" >&2
+            exit 1
+          fi
+          if grep -RIl --exclude-dir=.git -- '^[[:space:]]*-----BEGIN PGP PRIVATE KEY' "$GITHUB_WORKSPACE" >/dev/null 2>&1; then
+            echo "private key material detected in source tree" >&2
+            exit 1
+          fi
+
+          rm -rf -- "$gnupg_home"
+          trap - EXIT
+          echo "Prepared signed repository at $site for $base_uri"
+
+      - name: Verify Pages artifact without private key material
+        run: |
+          set -euo pipefail
+          test -s _site/InRelease
+          test -s _site/Packages
+          test -s _site/Packages.gz
+          test -s _site/rustpad.sources
+          test -s _site/rustpad-archive-keyring.gpg
+          gpgv --keyring _site/rustpad-archive-keyring.gpg _site/InRelease
+          if grep -RIl -- '^[[:space:]]*-----BEGIN PGP PRIVATE KEY' _site; then
+            echo "private key material found in upload artifact" >&2
+            exit 1
+          fi
+          cat _site/repository.meta
+          {
+            echo "### RustPad signed APT repository"
+            echo '```'
+            cat _site/repository.meta
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

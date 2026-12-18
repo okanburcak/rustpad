@@ -1,0 +1,15 @@
+Package: rustpad
+Version: @VERSION@
+Architecture: amd64
+Maintainer: RustPad Maintainers <maintainers@rustpad.invalid>
+Installed-Size: @INSTALLED_SIZE@
+Depends: libc6, libgtk-4-1 (>= 4.8), libgtksourceview-5-0 (>= 5.6)
+Section: editors
+Priority: optional
+Homepage: https://github.com/okanburcak/rustpad
+X-RustPad-Target: ubuntu-24.04-amd64
+X-RustPad-Binary-SHA256: @BINARY_SHA256@
+Description: native GTK text editor for Ubuntu
+ RustPad is a native GTK 4 and GtkSourceView 5 text editor with JSON and XML
+ tools, search and replace, session recovery, encodings, split views and
+ developer tools.

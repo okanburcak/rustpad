@@ -93,10 +93,7 @@ fn toolbar_tooltip(shell: &Shell, action: &str) -> Option<String> {
     while let Some(widget) = child {
         child = widget.next_sibling();
         if let Some(button) = widget.downcast_ref::<gtk::Button>() {
-            if button
-                .action_name()
-                .is_some_and(|name| name.to_string() == wanted)
-            {
+            if button.action_name().is_some_and(|name| name == wanted) {
                 return button.tooltip_text().map(|text| text.to_string());
             }
         }

@@ -1,0 +1,4 @@
+{
+  "program": "python3",
+  "args": ["-u", "extension.py"]
+}

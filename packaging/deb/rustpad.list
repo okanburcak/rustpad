@@ -1,0 +1,1 @@
+deb [signed-by=/etc/apt/keyrings/rustpad-archive-keyring.gpg] https://okanburcak.github.io/rustpad/ ./
