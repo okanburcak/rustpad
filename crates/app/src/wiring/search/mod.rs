@@ -72,6 +72,8 @@ use rustpad_search::replace_document::ReplaceScope;
 use rustpad_search::walk::{self, WalkOptions};
 use rustpad_search::{Cancellation, SearchError, SearchHit, SearchQuery, SearchScope};
 use rustpad_storage::codec::Encoding as CodecEncoding;
+use rustpad_storage::files::{is_read_only, regular_file_stamp};
+use rustpad_storage::watch::FileVersion;
 
 use crate::find_dialog::{
     Field, FindAction, FindContext, FindDialog, FindOutcome, FindRequest, ScopeKind, SearchService,
@@ -159,7 +161,11 @@ impl Drop for ScopeMarks {
 
 const QUEUED_SEARCH_MESSAGES: usize = 8;
 
-fn deliver_search_message<T>(sender: &mpsc::SyncSender<T>, cancel: &Cancellation, mut message: T) {
+pub(super) fn deliver_search_message<T>(
+    sender: &mpsc::SyncSender<T>,
+    cancel: &Cancellation,
+    mut message: T,
+) {
     while !cancel.is_cancelled() {
         match sender.try_send(message) {
             Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => return,
@@ -615,35 +621,131 @@ fn hunk_text(file: &PreviewFile) -> String {
 struct ShellActivator {
     shell: Weak<Shell>,
     last: Rc<RefCell<Option<LastMatch>>>,
+    generation: Rc<Cell<u64>>,
 }
 
-impl ResultActivator for ShellActivator {
-    fn document(&self, id: DocumentId) -> Option<LiveTarget> {
-        let tab = self.shell.upgrade()?.tabs().tab(id)?;
-        Some(LiveTarget {
-            version: tab.engine().version(),
-            text: tab.engine().text(),
-        })
-    }
-
-    fn open_file(&self, path: &Path) -> Result<LiveTarget, String> {
+impl ShellActivator {
+    fn result_tab(&self, path: &Path) -> Result<(Rc<Shell>, Rc<Tab>), String> {
         let shell = self
             .shell
             .upgrade()
             .ok_or_else(|| "the window was closed".to_owned())?;
-        let tab = match tab_for_path(&shell, path) {
+        let identity = canonical(path);
+        let tab = shell.tabs().tabs().into_iter().find(|tab| {
+            shell
+                .open_or_pending_path(tab)
+                .is_some_and(|open| canonical(&open) == identity)
+        });
+        let tab = match tab {
             Some(tab) => tab,
             None => {
                 let encoding = shell
                     .recents()
                     .and_then(|recents| recents.encoding_for(path));
-                shell.open_path_with_encoding(path, encoding)?
+                shell.open_path_routed(path, encoding)?
             }
         };
-        Ok(LiveTarget {
+        Ok((shell, tab))
+    }
+}
+
+fn result_target(tab: &Tab) -> LiveTarget {
+    LiveTarget {
+        version: tab.engine().version(),
+        text: tab.engine().text(),
+    }
+}
+
+fn reveal_result(shell: &Shell, tab: &Tab, range: Range<usize>, last: &RefCell<Option<LastMatch>>) {
+    shell.show_tab(tab);
+    if tab.engine().select(range.clone()).is_ok() {
+        scroll_to_cursor(tab);
+        *last.borrow_mut() = Some(LastMatch {
+            document: tab.id(),
             version: tab.engine().version(),
-            text: tab.engine().text(),
-        })
+            range,
+        });
+    }
+    shell.focus_editor();
+}
+
+impl ResultActivator for ShellActivator {
+    fn document(&self, id: DocumentId) -> Option<LiveTarget> {
+        let tab = self.shell.upgrade()?.tabs().tab(id)?;
+        Some(result_target(&tab))
+    }
+
+    fn begin_activation(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+    }
+
+    fn open_file(&self, path: &Path) -> Result<LiveTarget, String> {
+        let (shell, tab) = self.result_tab(path)?;
+        if shell.is_open_pending(&tab) {
+            return Err("the result file is still opening".to_owned());
+        }
+        Ok(result_target(&tab))
+    }
+
+    fn open_file_for_hit(
+        &self,
+        path: &Path,
+        row: results::RowId,
+        hit: &SearchHit,
+    ) -> Result<Option<LiveTarget>, String> {
+        let (shell, tab) = self.result_tab(path)?;
+        if tab.is_large_view() {
+            return Err("the file opened in the read-only viewer; use its search".to_owned());
+        }
+        if !shell.is_open_pending(&tab) {
+            return Ok(Some(result_target(&tab)));
+        }
+        shell.show_tab(&tab);
+        let hit = hit.clone();
+        let last = self.last.clone();
+        let generation = self.generation.clone();
+        let requested = generation.get();
+        let performance = shell
+            .performance()
+            .ok_or_else(|| "the open was cancelled".to_owned())?;
+        let registered = performance.when_opened(tab.id(), move |shell, tab| {
+            if generation.get() != requested
+                || !shell
+                    .current()
+                    .is_some_and(|active| active.id() == tab.id())
+            {
+                return;
+            }
+            let Some(search) = shell.search() else {
+                return;
+            };
+            let panel = search.panel();
+            if !panel.with_model(|model| model.row(row).is_some()) {
+                return;
+            }
+            let result = if tab.is_large_view() {
+                Err(results::StaleReason::Unavailable(
+                    "the file opened in the read-only viewer; use its search".to_owned(),
+                ))
+            } else {
+                let live = result_target(tab);
+                results::verify(&hit, &live).map(|()| {
+                    let range = hit.range.clone();
+                    reveal_result(shell, tab, range.clone(), &last);
+                    results::Activated {
+                        row,
+                        version: live.version,
+                        range,
+                    }
+                })
+            }
+            .map_err(|reason| results::ActivationError::Stale { row, reason });
+            panel.finish_activation(row, &result);
+        });
+        if !registered {
+            return Err("the open was cancelled".to_owned());
+        }
+        Ok(None)
     }
 
     fn reveal(&self, version: Version, range: Range<usize>) {
@@ -653,19 +755,9 @@ impl ResultActivator for ShellActivator {
         let Some(tab) = shell.tabs().tab(version.document) else {
             return;
         };
-        if tab.engine().version() != version {
-            return;
+        if tab.engine().version() == version {
+            reveal_result(&shell, &tab, range, &self.last);
         }
-        shell.show_tab(&tab);
-        if tab.engine().select(range.clone()).is_ok() {
-            scroll_to_cursor(&tab);
-            *self.last.borrow_mut() = Some(LastMatch {
-                document: version.document,
-                version,
-                range,
-            });
-        }
-        shell.focus_editor();
     }
 }
 
@@ -704,11 +796,6 @@ pub(super) fn tabs_for_path(shell: &Shell, path: &Path) -> Vec<Rc<Tab>> {
         .into_iter()
         .filter(|tab| tab.path().is_some_and(|own| canonical(&own) == key))
         .collect()
-}
-
-/// The first open tab showing `path`, compared by canonical path.
-pub(super) fn tab_for_path(shell: &Shell, path: &Path) -> Option<Rc<Tab>> {
-    tabs_for_path(shell, path).into_iter().next()
 }
 
 fn scroll_to_cursor(tab: &Tab) {
@@ -808,6 +895,7 @@ fn install_search_impl(
     let panel = ResultsPanel::new(Rc::new(ShellActivator {
         shell: Rc::downgrade(shell),
         last: last_match.clone(),
+        generation: Rc::new(Cell::new(0)),
     }));
     let namer = Rc::downgrade(shell);
     panel.set_document_namer(move |id| Some(namer.upgrade()?.tabs().tab(id)?.title()));
@@ -1194,7 +1282,9 @@ impl SearchWiring {
                 action,
                 Rc::new(move || {
                     if let Some(wiring) = weak.upgrade() {
-                        run(&wiring);
+                        if !wiring.route_large_view_command(action) {
+                            run(&wiring);
+                        }
                     }
                 }),
             );
@@ -1219,11 +1309,43 @@ impl SearchWiring {
             .is_some_and(|marks| marks.document == document)
     }
 
+    /// Route a search command to the active large-file viewer when the
+    /// current tab is a large read-only viewer. Returns true when handled.
+    fn route_large_view_command(&self, action: &str) -> bool {
+        if ![FIND, FIND_NEXT, FIND_PREVIOUS, REPLACE].contains(&action) {
+            return false;
+        }
+        let Some(shell) = self.shell.upgrade() else {
+            return false;
+        };
+        let Some(tab) = shell.current() else {
+            return false;
+        };
+        let Some(view) = tab.large_view() else {
+            return false;
+        };
+        crate::wiring::performance::large::run_viewer_command(&shell, &view, action);
+        true
+    }
+
     /// Show the dialog for the current tab.
     pub fn open(self: &Rc<Self>, mode: OpenMode) {
         let Some(shell) = self.shell.upgrade() else {
             return;
         };
+        if let Some(view) = shell.current().and_then(|tab| tab.large_view()) {
+            match mode {
+                OpenMode::Find => {
+                    crate::wiring::performance::large::run_viewer_command(&shell, &view, FIND);
+                    return;
+                }
+                OpenMode::Replace => {
+                    crate::wiring::performance::large::run_viewer_command(&shell, &view, REPLACE);
+                    return;
+                }
+                OpenMode::Files => {}
+            }
+        }
         let mut context = FindContext::default();
         let mut has_scope = false;
         if let Some(tab) = shell.current() {
@@ -1292,6 +1414,17 @@ impl SearchWiring {
 
     /// F3 / Shift+F3: repeat the last query in the current document.
     pub fn find_from_editor(self: &Rc<Self>, action: FindAction) {
+        if let Some(shell) = self.shell.upgrade() {
+            if let Some(view) = shell.current().and_then(|tab| tab.large_view()) {
+                let name = if action == FindAction::FindPrevious {
+                    FIND_PREVIOUS
+                } else {
+                    FIND_NEXT
+                };
+                crate::wiring::performance::large::run_viewer_command(&shell, &view, name);
+                return;
+            }
+        }
         let empty = self.dialog.model().query_text().is_empty()
             && self.dialog.query_entry().text().is_empty();
         if empty {
@@ -1381,7 +1514,12 @@ impl SearchWiring {
         }
     }
 
-    fn replace_scope(&self, tab: &Tab, scope: &SearchScope) -> Result<ReplaceScope, SearchError> {
+    fn replace_scope(
+        &self,
+        tab: &Tab,
+        text: &str,
+        scope: &SearchScope,
+    ) -> Result<ReplaceScope, SearchError> {
         match scope {
             SearchScope::Selection => {
                 let marks = self.scope_marks.borrow();
@@ -1389,9 +1527,7 @@ impl SearchWiring {
                     .as_ref()
                     .filter(|marks| marks.document == tab.id())
                     .ok_or(SearchError::InvalidScope)?;
-                let range = marks
-                    .range(&tab.engine().text())
-                    .ok_or(SearchError::InvalidScope)?;
+                let range = marks.range(text).ok_or(SearchError::InvalidScope)?;
                 Ok(ReplaceScope::Selection(range))
             }
             _ => Ok(ReplaceScope::Document),
@@ -1404,22 +1540,46 @@ impl SearchWiring {
         request: &FindRequest,
     ) -> Result<FindOutcome, SearchError> {
         let tab = shell.current().ok_or(SearchError::InvalidScope)?;
+        if tab.large_view().is_some() {
+            if request.action.replaces() {
+                return Err(SearchError::InvalidQuery(
+                    "Replace is not available: the large-file viewer is read-only".to_owned(),
+                ));
+            }
+            return Err(SearchError::InvalidQuery(
+                "The large-file viewer has its own bounded search bar; press Ctrl+F to focus it"
+                    .to_owned(),
+            ));
+        }
         if request.action.replaces() && tab.is_read_only() {
             return Err(SearchError::InvalidQuery(
                 "The document is read-only; nothing was replaced".to_owned(),
             ));
         }
-        let scope = self.replace_scope(&tab, &request.scope)?;
+        // Materialize the buffer text at most once for this operation through
+        // the revision-checked shared cache; repeated operations at the same
+        // revision reuse the allocation.
+        let (version, snapshot) = tab.text_snapshot_with_version();
+        let text = snapshot.as_str();
+        let scope = self.replace_scope(&tab, text, &request.scope)?;
         let engine: &dyn EditorEngine = tab.engine();
         let query = &request.query;
         let replacement = request.replacement.as_deref().unwrap_or("");
         let step = match request.action {
-            FindAction::FindNext => find_step(engine, query, &scope, Direction::Forward)?,
-            FindAction::FindPrevious => find_step(engine, query, &scope, Direction::Backward)?,
-            FindAction::Replace => replace_one_step(engine, query, replacement, &scope)?,
-            FindAction::ReplaceAll => replace_all_step(engine, query, replacement, &scope)?,
+            FindAction::FindNext => {
+                service::find_step_in(engine, text, version, query, &scope, Direction::Forward)?
+            }
+            FindAction::FindPrevious => {
+                service::find_step_in(engine, text, version, query, &scope, Direction::Backward)?
+            }
+            FindAction::Replace => {
+                service::replace_one_step_in(engine, text, version, query, replacement, &scope)?
+            }
+            FindAction::ReplaceAll => {
+                service::replace_all_step_in(engine, text, version, query, replacement, &scope)?
+            }
             FindAction::FindAll => {
-                let hits = find_all_hits(engine, query, &scope)?;
+                let hits = service::find_all_hits_in(version, text, query, &scope)?;
                 let matches = hits.len();
                 self.publish_hits(hits);
                 self.sync_marks_for_query(&tab, query, &request.scope);
@@ -2062,7 +2222,12 @@ fn recheck_open_codecs(
 }
 
 /// Reload every clean tab whose file was rewritten so they show the new text.
-fn reload_written(shell: &Shell, reports: &[FileWriteReport]) {
+/// Uses the same size policy and bounded single-read path as ordinary open:
+/// a rewrite that crosses the viewer threshold switches the tab to the
+/// read-only large-file viewer without loading the file into an editable
+/// buffer, and ordinary rewrites read their bytes once (no second metadata
+/// read) and reuse those bytes as watcher/save/conflict baselines.
+fn reload_written(shell: &Rc<Shell>, reports: &[FileWriteReport]) {
     let store = shell.store();
     for report in reports.iter().filter(|r| r.written().is_some()) {
         for tab in tabs_for_path(shell, &report.path) {
@@ -2077,31 +2242,88 @@ fn reload_written(shell: &Shell, reports: &[FileWriteReport]) {
             let watch_encoding = tab.watch_encoding();
             let language = tab.language_choice();
             let bookmarks = tab.manual_bookmark_lines();
-            if let Ok(opened) =
-                crate::encoding::open_document(store.as_ref(), &path, watch_encoding)
-            {
-                tab.load_file(opened.state, &opened.text);
-                tab.set_document_encoding_with_origin(
-                    crate::encoding::DocumentEncoding::new(opened.encoding),
-                    explicit,
-                );
-                let detected = shell.detect_language(&path, &opened.text);
-                tab.apply_language_choice(&language, detected);
-                tab.apply_manual_bookmarks(&bookmarks);
-                if let Some(bytes) = opened.bytes.as_deref() {
-                    tab.adopt_loaded_bytes(&path, bytes);
+            if shell.uses_direct_disk() && shell.large_view_applicable(&path).is_some() {
+                match shell.install_large_view_into(&tab, &path, watch_encoding) {
+                    Ok(()) => {
+                        shell.with_conflicts(|manager| {
+                            manager.forget_document(tab.id());
+                        });
+                        shell.finish_large_view_open(&tab, &path);
+                    }
+                    Err(error) => {
+                        shell.show_status(
+                            StatusKind::Error,
+                            format!("Could not reload {}: {error}", path.display()),
+                        );
+                    }
                 }
-                let track_encoding = explicit.then_some(opened.encoding);
-                let _ = shell.with_conflicts(|manager| {
-                    manager.track_loaded_with_encoding(
-                        tab.id(),
-                        store.as_ref(),
-                        &path,
-                        opened.bytes.as_deref(),
-                        track_encoding,
-                    )
-                });
+                continue;
             }
+            let crate::encoding::OpenedDocument {
+                state,
+                text,
+                encoding,
+                bytes,
+            } = match shell.read_editable_document(&path, watch_encoding) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    if shell.uses_direct_disk() && shell.large_view_applicable(&path).is_some() {
+                        match shell.install_large_view_into(&tab, &path, watch_encoding) {
+                            Ok(()) => {
+                                shell.with_conflicts(|manager| {
+                                    manager.forget_document(tab.id());
+                                });
+                                shell.finish_large_view_open(&tab, &path);
+                            }
+                            Err(view_error) => {
+                                shell.show_status(
+                                    StatusKind::Error,
+                                    format!("Could not reload {}: {view_error}", path.display()),
+                                );
+                            }
+                        }
+                    } else {
+                        shell.show_status(
+                            StatusKind::Error,
+                            format!("Could not reload {}: {error}", path.display()),
+                        );
+                    }
+                    continue;
+                }
+            };
+            let detected = shell.detect_language(&path, &text);
+            let track_encoding = explicit.then_some(encoding);
+            let _ = shell.with_conflicts(|manager| {
+                manager.track_loaded_with_encoding(
+                    tab.id(),
+                    store.as_ref(),
+                    &path,
+                    bytes.as_deref(),
+                    track_encoding,
+                )
+            });
+            if let Some(bytes) = bytes {
+                // Install the already-read bytes as the watcher/save baseline
+                // without reading the file a second time on the GTK thread.
+                let stamp = regular_file_stamp(&path)
+                    .ok()
+                    .filter(|stamp| stamp.len == bytes.len() as u64);
+                let (modified, identity) = match stamp {
+                    Some(stamp) => (stamp.modified, stamp.identity),
+                    None => (None, None),
+                };
+                let version = FileVersion::of_loaded_bytes(&bytes, modified, identity);
+                let read_only = is_read_only(&path);
+                tab.load_file_from_worker(state, &text, bytes, version, read_only);
+            } else {
+                tab.load_file(state, &text);
+            }
+            tab.set_document_encoding_with_origin(
+                crate::encoding::DocumentEncoding::new(encoding),
+                explicit,
+            );
+            tab.apply_language_choice(&language, detected);
+            tab.apply_manual_bookmarks(&bookmarks);
         }
     }
     shell.tabs().changed();

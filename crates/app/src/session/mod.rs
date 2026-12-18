@@ -36,8 +36,7 @@ use rustpad_session::state::{
 };
 
 use crate::encoding::{
-    is_auto_detected_encoding, open_document, parse_encoding_label, DocumentEncoding, Encoding,
-    OpenedDocument,
+    is_auto_detected_encoding, parse_encoding_label, DocumentEncoding, Encoding, OpenedDocument,
 };
 use crate::ports::{DocumentId, EditorEngine};
 use crate::shell::{Shell, Tab, TabHost};
@@ -618,13 +617,54 @@ fn apply_saved_tab_views(tab: &Tab, saved: &TabState, shell: &Shell) {
     tab.apply_view_state(&clamped.primary, false);
 }
 
+/// Keep a saved tab that could not be reopened as parked and report it.
+///
+/// Every restore path that tells the user "the tab was kept as parked" must
+/// go through this helper so the promise holds: the parked record is what
+/// `submit_state` writes back, so a tab missing from it would silently drop
+/// out of the saved workspace on the next save.
+fn park_unrestorable_tab(
+    runtime: &SessionRuntime,
+    saved: &TabState,
+    path: &Path,
+    error: String,
+    messages: &mut Vec<String>,
+) {
+    messages.push(format!(
+        "Could not restore {}: {error}. The tab was kept as parked.",
+        path.display()
+    ));
+    let mut parked = runtime.parked.borrow_mut();
+    if !parked.iter().any(|item| item.tab.key == saved.key) {
+        parked.push(ParkedTab {
+            tab: saved.clone(),
+            after: None,
+            reason: error,
+        });
+    }
+}
+
 fn open_recovered_tab(
     shell: &Rc<Shell>,
+    runtime: &SessionRuntime,
     recovered: RecoveredTab,
     messages: &mut Vec<String>,
 ) -> Option<(TabKey, Rc<Tab>, TabState)> {
     let mut saved = recovered.tab.clone();
     let recovered_content = matches!(&recovered.content, TabContent::Recovered(_));
+    if matches!(
+        &recovered.content,
+        TabContent::Recovered(text) if text.contains('\0')
+    ) {
+        // Fail closed: an editable GtkTextBuffer cannot hold U+0000. Do not
+        // open a truncated/empty tab and do not delete the journal record,
+        // so the unsaved text remains available for explicit recovery.
+        messages.push(format!(
+            "Could not restore recovered content for {}: decoded text contains a NUL character (U+0000), which cannot be shown in the editable editor; the journal record was kept.",
+            saved.title
+        ));
+        return None;
+    }
     let text_for_detect = match &recovered.content {
         TabContent::Recovered(text) => text.clone(),
         TabContent::LoadFromDisk => String::new(),
@@ -653,40 +693,60 @@ fn open_recovered_tab(
     let tab = shell.tabs().add_untitled_with_name(title);
     tab.set_key(saved.key);
     shell.tabs().reserve_key(saved.key);
+    // Clean large files restored from the workspace use the bounded viewer
+    // instead of reading the complete file into the editor buffer.
+    let large_restore_path = if matches!(&recovered.content, TabContent::LoadFromDisk) {
+        path.as_deref()
+            .filter(|path| shell.large_view_applicable(path).is_some())
+    } else {
+        None
+    };
+    if let Some(path) = large_restore_path {
+        if let Err(error) = shell.install_large_view_into(&tab, path, preferred_encoding) {
+            shell.tabs().close(tab.id());
+            park_unrestorable_tab(runtime, &saved, path, error, messages);
+            return None;
+        }
+        tab.set_draft_id(recovered.draft);
+        saved.clamp_to(&tab.engine().text());
+        let detected = shell.detect_language(path, "");
+        tab.apply_language_choice(&saved.language, detected);
+        tab.apply_manual_bookmarks(&saved.bookmarks);
+        tab.apply_view_state(&saved.primary, false);
+        return Some((saved.key, tab, saved));
+    }
     // The exact bytes the tab's saved text was decoded from.
     let mut loaded_bytes: Option<Vec<u8>> = None;
     match recovered.content {
         TabContent::Recovered(text) => match (&path, recovered.draft) {
-            (Some(path), Some(_)) => {
-                match open_document(shell.store().as_ref(), path, preferred_encoding) {
-                    Ok(OpenedDocument {
-                        state,
-                        encoding,
-                        bytes,
-                        ..
-                    }) => {
-                        tab.set_file_state_and_text(state, &text);
+            (Some(path), Some(_)) => match shell.read_editable_document(path, preferred_encoding) {
+                Ok(OpenedDocument {
+                    state,
+                    encoding,
+                    bytes,
+                    ..
+                }) => {
+                    tab.set_file_state_with_bytes(state, &text, bytes.as_deref());
+                    tab.set_document_encoding_with_origin(
+                        draft_encoding(encoding),
+                        !is_auto_detected_encoding(encoding),
+                    );
+                    loaded_bytes = bytes;
+                }
+                Err(error) => {
+                    messages.push(format!(
+                        "Could not read {} while restoring recovery content: {error}",
+                        path.display()
+                    ));
+                    tab.set_file_state_and_text(FileState::untitled(), &text);
+                    if let Some(encoding) = recorded_encoding {
                         tab.set_document_encoding_with_origin(
-                            draft_encoding(encoding),
+                            DocumentEncoding::new(encoding),
                             !is_auto_detected_encoding(encoding),
                         );
-                        loaded_bytes = bytes;
-                    }
-                    Err(error) => {
-                        messages.push(format!(
-                            "Could not read {} while restoring recovery content: {error}",
-                            path.display()
-                        ));
-                        tab.set_file_state_and_text(FileState::untitled(), &text);
-                        if let Some(encoding) = recorded_encoding {
-                            tab.set_document_encoding_with_origin(
-                                DocumentEncoding::new(encoding),
-                                !is_auto_detected_encoding(encoding),
-                            );
-                        }
                     }
                 }
-            }
+            },
             _ => {
                 tab.set_file_state_and_text(FileState::untitled(), &text);
                 if let Some(encoding) = recorded_encoding {
@@ -699,15 +759,18 @@ fn open_recovered_tab(
             }
         },
         TabContent::LoadFromDisk => {
-            let path = path.as_ref()?;
-            match open_document(shell.store().as_ref(), path, preferred_encoding) {
+            let Some(path) = path.as_ref() else {
+                shell.tabs().close(tab.id());
+                return None;
+            };
+            match shell.read_editable_document(path, preferred_encoding) {
                 Ok(OpenedDocument {
                     state,
                     text,
                     encoding,
                     bytes,
                 }) => {
-                    tab.load_file(state, &text);
+                    tab.load_file_with_bytes(state, &text, bytes.as_deref());
                     // A clean disk copy has no pending conversion: it is
                     // saved in the codec it was decoded with.
                     tab.set_document_encoding_with_origin(
@@ -717,10 +780,8 @@ fn open_recovered_tab(
                     loaded_bytes = bytes;
                 }
                 Err(error) => {
-                    messages.push(format!(
-                        "Could not restore {} from disk: {error}",
-                        path.display()
-                    ));
+                    shell.tabs().close(tab.id());
+                    park_unrestorable_tab(runtime, &saved, path, error, messages);
                     return None;
                 }
             }
@@ -734,12 +795,11 @@ fn open_recovered_tab(
         // prompt nor remove the journal record.
         tab.set_recovered(true);
     }
-    if let (Some(path), Some(bytes)) = (path.as_deref(), loaded_bytes.as_deref()) {
-        // `adopt_loaded_bytes` records the recovered base only when the disk
-        // still holds the version loaded into the buffer.
-        tab.adopt_loaded_bytes(path, bytes);
-    } else if let Some(base) = recovered.base {
-        tab.set_base_fingerprint(Some(base));
+    let restored_path = tab.path();
+    if let Some(base) = recovered.base {
+        if restored_path.is_some() && loaded_bytes.is_none() {
+            tab.set_base_fingerprint(Some(base));
+        }
     }
     saved.clamp_to(&tab.engine().text());
     let detected = match &path {
@@ -749,7 +809,7 @@ fn open_recovered_tab(
     tab.apply_language_choice(&saved.language, detected);
     tab.apply_manual_bookmarks(&saved.bookmarks);
     tab.apply_view_state(&saved.primary, false);
-    if let Some(path) = path.as_deref() {
+    if let Some(path) = restored_path.as_deref() {
         let tab_encoding = tab.document_encoding().decoded_as();
         let _ = shell.with_conflicts(|manager| {
             manager.track_loaded_with_encoding(
@@ -852,7 +912,7 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
     *runtime.parked.borrow_mut() = plan.parked.clone();
 
     let placeholder = match shell.tabs().tabs().as_slice() {
-        [tab] if tab.is_pristine() => Some(tab.id()),
+        [tab] if tab.is_pristine() && !shell.is_open_pending(tab) => Some(tab.id()),
         _ => None,
     };
     let active_key = plan.active.map(|index| plan.tabs[index].tab.key);
@@ -873,7 +933,9 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
             ) {
                 Ok(ChoiceOutcome::Restored(tabs)) => {
                     for recovered in tabs {
-                        if let Some(entry) = open_recovered_tab(shell, recovered, &mut messages) {
+                        if let Some(entry) =
+                            open_recovered_tab(shell, runtime, recovered, &mut messages)
+                        {
                             opened.push(entry);
                         }
                     }
@@ -907,7 +969,33 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
                     .as_deref()
                     .and_then(parse_encoding_label)
                     .filter(|encoding| !is_auto_detected_encoding(*encoding));
-                match open_document(shell.store().as_ref(), &path, explicit) {
+                if shell.large_view_applicable(&path).is_some() {
+                    let tab = shell
+                        .tabs()
+                        .add_untitled_with_name(restored.tab.title.clone());
+                    tab.set_key(restored.tab.key);
+                    shell.tabs().reserve_key(restored.tab.key);
+                    match shell.install_large_view_into(&tab, &path, explicit) {
+                        Ok(()) => {
+                            let mut saved = restored.tab.clone();
+                            saved.clamp_to(&tab.engine().text());
+                            apply_saved_tab_views(&tab, &saved, shell);
+                            opened.push((restored.tab.key, tab, saved));
+                        }
+                        Err(error) => {
+                            shell.tabs().close(tab.id());
+                            park_unrestorable_tab(
+                                runtime,
+                                &restored.tab,
+                                &path,
+                                error,
+                                &mut messages,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                match shell.read_editable_document(&path, explicit) {
                     Ok(OpenedDocument {
                         state,
                         text,
@@ -919,14 +1007,11 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
                             .add_untitled_with_name(restored.tab.title.clone());
                         tab.set_key(restored.tab.key);
                         shell.tabs().reserve_key(restored.tab.key);
-                        tab.load_file(state, &text);
+                        tab.load_file_with_bytes(state, &text, bytes.as_deref());
                         tab.set_document_encoding_with_origin(
                             DocumentEncoding::new(encoding),
                             !is_auto_detected_encoding(encoding),
                         );
-                        if let Some(bytes) = bytes.as_deref() {
-                            tab.adopt_loaded_bytes(&path, bytes);
-                        }
                         let mut saved = restored.tab.clone();
                         saved.clamp_to(&text);
                         apply_saved_tab_views(&tab, &saved, shell);
@@ -942,18 +1027,7 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
                         opened.push((restored.tab.key, tab, saved));
                     }
                     Err(error) => {
-                        messages.push(format!(
-                            "Could not restore {}: {error}. The tab was kept as parked.",
-                            path.display()
-                        ));
-                        let mut parked = runtime.parked.borrow_mut();
-                        if !parked.iter().any(|item| item.tab.key == restored.tab.key) {
-                            parked.push(ParkedTab {
-                                tab: restored.tab.clone(),
-                                after: None,
-                                reason: error,
-                            });
-                        }
+                        park_unrestorable_tab(runtime, &restored.tab, &path, error, &mut messages);
                     }
                 }
             }
@@ -975,7 +1049,9 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
         ) {
             Ok(ChoiceOutcome::Restored(tabs)) => {
                 for recovered in tabs {
-                    if let Some(entry) = open_recovered_tab(shell, recovered, &mut messages) {
+                    if let Some(entry) =
+                        open_recovered_tab(shell, runtime, recovered, &mut messages)
+                    {
                         opened.push(entry);
                     }
                 }
@@ -1672,6 +1748,213 @@ mod tests {
             );
             assert_eq!(fs::read(&copy).unwrap(), expected.as_bytes());
             window.destroy();
+            drop(runtime);
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    /// A recovered draft whose disk copy grew past the large-file threshold
+    /// and was decoded with a non-UTF-8 codec cannot open in the viewer. The
+    /// disk copy must really be parked (not just reported as parked), so it
+    /// survives the next workspace save and is retried on the next launch.
+    #[test]
+    fn t091_large_recovered_disk_copy_failure_is_parked_and_saved() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("large-recovered-parked");
+            let profile = scratch.path("profile");
+            let path = scratch.path("a.txt");
+            // "ğ" in Windows-1254.
+            fs::write(&path, b"base \xF0\n").unwrap();
+
+            let mut saved_tab = TabState::file(TabKey(1), &path);
+            saved_tab.encoding = Some("windows-1254".to_owned());
+            let state = WorkspaceState {
+                tabs: vec![saved_tab],
+                active: Some(TabKey(1)),
+                ..WorkspaceState::default()
+            };
+            StateStore::open(&profile).unwrap().save(&state).unwrap();
+            let meta = DraftMeta {
+                origin: Some(path.clone()),
+                title: "a.txt".to_owned(),
+                encoding: Some("windows-1254".to_owned()),
+                base: BaseFingerprint::of(&path).ok(),
+                disk_encoding: Some("windows-1254".to_owned()),
+            };
+            let draft_text = "base ğ\nlocal edit\n";
+            {
+                let journal =
+                    Journal::open(profile.join("journal"), RetentionPolicy::default()).unwrap();
+                let outcome = journal
+                    .snapshot(rustpad_session::journal::SnapshotRequest {
+                        id: draft_id_for(TabKey(1)),
+                        source_revision: 1,
+                        meta: &meta,
+                        text: draft_text,
+                    })
+                    .unwrap();
+                assert!(outcome.confirmed_revision().is_some());
+            }
+            // Replace the file with one above the large-file threshold while
+            // RustPad is closed: recovery classifies the draft as externally
+            // changed and loads the disk copy with the recorded codec.
+            let large_len =
+                crate::wiring::performance::DEFAULT_LARGE_FILE_BYTES as usize + 1024 * 1024;
+            let mut large = Vec::with_capacity(large_len);
+            while large.len() < large_len {
+                large.extend_from_slice(b"external large line\n");
+            }
+            large.truncate(large_len);
+            fs::write(&path, &large).unwrap();
+
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+
+            let runtime = shell.session().expect("session runtime");
+            let offer = runtime.recovery_offer().expect("recovery offer retained");
+            let externally_changed = rustpad_session::recovery::RecoveryKind::ExternallyChanged;
+            assert!(
+                offer
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.kind == externally_changed),
+                "the replaced file makes the draft an external change"
+            );
+            let tabs = shell.tabs().tabs();
+            let recovered = tabs
+                .iter()
+                .find(|tab| tab.path().is_none() && tab.engine().text() == draft_text)
+                .cloned()
+                .expect("recovered draft still restored");
+            assert!(recovered.is_dirty());
+            let disk_tab_open = tabs
+                .iter()
+                .any(|tab| tab.path().as_deref() == Some(path.as_path()));
+            assert!(
+                !disk_tab_open,
+                "the non-UTF-8 large disk copy cannot open in the viewer"
+            );
+            let parked = runtime.parked_tabs();
+            let entry = parked
+                .iter()
+                .find(|item| item.tab.path.as_deref() == Some(path.as_path()))
+                .expect("the failed large disk copy is kept as parked");
+            assert!(
+                entry.reason.contains("UTF-8"),
+                "the parked reason explains the failure: {}",
+                entry.reason
+            );
+
+            // The next workspace save keeps the parked file.
+            runtime.flush_state(shell.tabs()).unwrap();
+            let reloaded = StateStore::open(&profile).unwrap().load();
+            assert!(
+                reloaded
+                    .state
+                    .parked
+                    .iter()
+                    .any(|item| item.tab.path.as_deref() == Some(path.as_path())),
+                "the saved workspace still remembers the parked large file"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap().len(),
+                large_len,
+                "restore never rewrites the disk copy"
+            );
+
+            window.destroy();
+            drop(recovered);
+            drop(runtime);
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    /// Regression (T091 fix-21): if the disk copy read during recovery now
+    /// decodes to text containing U+0000, fail closed: never load it into the
+    /// editable buffer, keep the recovered unsaved text as an untitled dirty
+    /// draft and leave both the draft journal and the disk bytes intact.
+    #[test]
+    fn t091_nul_disk_copy_recovery_read_fails_closed_and_keeps_draft_text() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("nul-recovered");
+            let profile = scratch.path("profile");
+            let path = scratch.path("a.txt");
+            fs::write(&path, b"base\n").unwrap();
+
+            let mut saved_tab = TabState::file(TabKey(1), &path);
+            saved_tab.encoding = Some("utf-8".to_owned());
+            let state = WorkspaceState {
+                tabs: vec![saved_tab],
+                active: Some(TabKey(1)),
+                ..WorkspaceState::default()
+            };
+            StateStore::open(&profile).unwrap().save(&state).unwrap();
+            let meta = DraftMeta {
+                origin: Some(path.clone()),
+                title: "a.txt".to_owned(),
+                encoding: Some("utf-8".to_owned()),
+                base: BaseFingerprint::of(&path).ok(),
+                disk_encoding: Some("utf-8".to_owned()),
+            };
+            let draft_text = "base\nunsaved draft\n";
+            {
+                let journal =
+                    Journal::open(profile.join("journal"), RetentionPolicy::default()).unwrap();
+                let outcome = journal
+                    .snapshot(rustpad_session::journal::SnapshotRequest {
+                        id: draft_id_for(TabKey(1)),
+                        source_revision: 1,
+                        meta: &meta,
+                        text: draft_text,
+                    })
+                    .unwrap();
+                assert!(outcome.confirmed_revision().is_some());
+            }
+            let disk_bytes = b"head\0tail\n";
+            fs::write(&path, disk_bytes).unwrap();
+
+            let window = gtk::Window::new();
+            let shell = crate::launch::main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..20 {
+                while context.iteration(false) {}
+            }
+
+            let recovered = shell
+                .tabs()
+                .tabs()
+                .into_iter()
+                .find(|tab| tab.is_recovered() && tab.engine().text() == draft_text)
+                .expect("recovered draft keeps its unsaved text");
+            assert_eq!(
+                recovered.path(),
+                None,
+                "invalid disk read falls back to an untitled recovered draft"
+            );
+            assert!(recovered.is_dirty());
+            assert!(!recovered.is_pristine());
+            let runtime = shell.session().expect("session runtime");
+            assert!(
+                runtime
+                    .journal()
+                    .recover()
+                    .unwrap()
+                    .draft(draft_id_for(TabKey(1)))
+                    .is_some(),
+                "the recovery journal record was kept"
+            );
+            assert_eq!(fs::read(&path).unwrap(), disk_bytes);
+
+            window.destroy();
+            drop(recovered);
             drop(runtime);
             drop(shell);
             drop(window);

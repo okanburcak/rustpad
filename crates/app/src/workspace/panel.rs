@@ -3,10 +3,13 @@
 //! The panel shows one collapsible sidebar with a header (title, collapse,
 //! refresh and hidden-files controls) and a flattened list of visible tree
 //! rows. Directory expansion is lazy: clicking the disclosure arrow or a
-//! directory row starts a named background worker and only the GTK main thread
-//! applies the result, so expanding a very large directory never blocks the
-//! window. A generation counter discards stale results after a refresh or a
-//! hidden-files toggle.
+//! directory row submits a background job to the shared bounded
+//! [`JobScheduler`] and only the GTK main thread applies the result, so
+//! expanding a very large directory never blocks the window or creates one
+//! thread per directory. A generation counter discards stale results after a
+//! refresh, root change or hidden-files toggle, while collapse, shared Cancel,
+//! cancellation and rejected/evicted jobs clear pending loading UI state
+//! without applying old results.
 //!
 //! Public methods are safe to call from tests and wiring on the GTK thread:
 //! `expand_path`, `toggle_path`, `collapse_path`, `refresh`,
@@ -16,6 +19,7 @@
 //! open callback.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -25,12 +29,38 @@ use std::time::Duration;
 use gtk::glib;
 use gtk::prelude::*;
 
+use crate::jobs::{JobError, JobHandle, JobId, JobOutcome, JobScheduler, JobSpec};
+use crate::jobs_ui::JobsUi;
+
 use super::model::{
-    check_openable, list_directory, EnumerationOptions, FolderModel, VisibleRow, WorkspaceError,
+    check_openable, list_directory_cancellable, normalize_absolute, DirectoryListing,
+    EnumerationOptions, FolderModel, VisibleRow, WorkspaceError,
 };
 
 /// Callback used to open a validated file in an editor tab.
 pub type OpenCallback = Rc<dyn Fn(&Path) -> Result<(), String>>;
+
+struct PendingLoad {
+    path: PathBuf,
+    generation: u64,
+    handle: JobHandle,
+    receiver: mpsc::Receiver<Result<DirectoryListing, WorkspaceError>>,
+    activity: Option<u64>,
+    /// Whether the directory was already expanded before this load began.
+    /// Cancelling a newly requested expansion restores the collapsed state;
+    /// cancelling a refresh keeps existing expansion state.
+    was_expanded: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PendingCleanup {
+    /// Leave the model untouched (used when the model was already reset).
+    LeaveModel,
+    /// Clear only the loading flag for the pending paths.
+    ClearLoading,
+    /// Clear loading and collapse expansions that were only pending.
+    RestoreExpanded,
+}
 
 struct Inner {
     root_widget: gtk::Box,
@@ -49,6 +79,10 @@ struct Inner {
     rows: RefCell<Vec<(PathBuf, gtk::ListBoxRow)>>,
     generation: Cell<u64>,
     updating_selection: Cell<bool>,
+    scheduler: JobScheduler,
+    jobs_ui: Option<JobsUi>,
+    pending: RefCell<HashMap<JobId, PendingLoad>>,
+    poll_running: Cell<bool>,
 }
 
 /// Cheap to clone; clones share the same widgets and model.
@@ -58,13 +92,39 @@ pub struct WorkspacePanel {
 }
 
 impl WorkspacePanel {
-    /// Create a folder panel rooted at `root` with default enumeration bounds.
-    /// The initial directory load is scheduled asynchronously.
+    /// Create a folder panel rooted at `root` with default enumeration bounds
+    /// and its own bounded job scheduler. The initial directory load is
+    /// scheduled asynchronously.
     pub fn new(root: impl AsRef<Path>) -> Self {
         Self::with_options(root, EnumerationOptions::default())
     }
 
+    /// Standalone constructor with explicit enumeration bounds. The panel owns
+    /// a default bounded [`JobScheduler`] so callers that do not install the
+    /// performance wiring still get bounded background work.
     pub fn with_options(root: impl AsRef<Path>, options: EnumerationOptions) -> Self {
+        let scheduler = JobScheduler::with_defaults();
+        Self::with_scheduler_and_jobs(root, options, scheduler, None)
+    }
+
+    /// Construct a panel sharing an existing bounded scheduler (without a
+    /// shared JobsUi activity sink).
+    pub fn with_scheduler(
+        root: impl AsRef<Path>,
+        options: EnumerationOptions,
+        scheduler: JobScheduler,
+    ) -> Self {
+        Self::with_scheduler_and_jobs(root, options, scheduler, None)
+    }
+
+    /// Construct a panel backed by `scheduler`, optionally routing its loading
+    /// activities through the shared [`JobsUi`].
+    pub fn with_scheduler_and_jobs(
+        root: impl AsRef<Path>,
+        options: EnumerationOptions,
+        scheduler: JobScheduler,
+        jobs_ui: Option<JobsUi>,
+    ) -> Self {
         let root_path = root.as_ref().to_path_buf();
         let model = FolderModel::with_options(&root_path, options);
         let display_root = model.root().to_path_buf();
@@ -151,6 +211,10 @@ impl WorkspacePanel {
             rows: RefCell::new(Vec::new()),
             generation: Cell::new(0),
             updating_selection: Cell::new(false),
+            scheduler,
+            jobs_ui,
+            pending: RefCell::new(HashMap::new()),
+            poll_running: Cell::new(false),
         });
         let panel = Self { inner };
 
@@ -245,6 +309,21 @@ impl WorkspacePanel {
         self.inner.status.text().to_string()
     }
 
+    /// The bounded scheduler used for directory listing jobs.
+    pub fn scheduler(&self) -> &JobScheduler {
+        &self.inner.scheduler
+    }
+
+    /// The shared activity sink, when installed by the performance wiring.
+    pub fn jobs_ui(&self) -> Option<&JobsUi> {
+        self.inner.jobs_ui.as_ref()
+    }
+
+    /// Number of directory loads currently tracked as pending.
+    pub fn pending_count(&self) -> usize {
+        self.inner.pending.borrow().len()
+    }
+
     /// Read access to the GTK-independent model, mirroring the results panel's
     /// `with_model` helper used by tests.
     pub fn with_model<R>(&self, read: impl FnOnce(&FolderModel) -> R) -> R {
@@ -262,6 +341,9 @@ impl WorkspacePanel {
             let mut model = self.inner.model.borrow_mut();
             model.set_root(root)?;
         }
+        // The old model was already discarded; cancel old jobs and release
+        // their activities without touching the new model.
+        let _ = self.cancel_pending_where(|_| true, PendingCleanup::LeaveModel);
         self.inner
             .generation
             .set(self.inner.generation.get().wrapping_add(1));
@@ -282,7 +364,7 @@ impl WorkspacePanel {
         };
         self.render();
         if let Some(path) = started {
-            self.spawn_load(path, generation);
+            self.spawn_load(path, generation, true);
         }
         Ok(())
     }
@@ -313,6 +395,10 @@ impl WorkspacePanel {
         self.inner.model.borrow().is_loading(path)
     }
 
+    pub fn is_expanded(&self, path: &Path) -> bool {
+        self.inner.model.borrow().is_expanded(path)
+    }
+
     pub fn include_hidden(&self) -> bool {
         self.inner.model.borrow().include_hidden()
     }
@@ -322,6 +408,11 @@ impl WorkspacePanel {
     }
 
     pub fn set_collapsed(&self, collapsed: bool) {
+        if collapsed {
+            // Hiding the panel cancels pending listings so late results cannot
+            // silently rebuild the hidden tree or leave tracked work active.
+            let _ = self.cancel_all();
+        }
         self.inner.collapsed.set(collapsed);
         self.inner.body_box.set_visible(!collapsed);
         self.inner
@@ -478,19 +569,20 @@ impl WorkspacePanel {
     }
 
     /// Asynchronously load and expand one directory. Returns as soon as the
-    /// background worker has been started; the result is applied on the GTK
+    /// bounded scheduler has accepted the job; the result is applied on the GTK
     /// thread by a short timeout poll.
     pub fn expand_path(&self, path: &Path) -> Result<(), WorkspaceError> {
         if self.inner.model.borrow().is_loading(path) {
             return Ok(());
         }
+        let was_expanded = self.inner.model.borrow().is_expanded(path);
         let normalized = {
             let mut model = self.inner.model.borrow_mut();
             model.begin_load(path)?
         };
         self.render();
         let generation = self.inner.generation.get();
-        self.spawn_load(normalized, generation);
+        self.spawn_load(normalized, generation, was_expanded);
         Ok(())
     }
 
@@ -501,7 +593,7 @@ impl WorkspacePanel {
             let model = self.inner.model.borrow();
             (model.is_expanded(path), model.root().to_path_buf())
         };
-        let normalized = super::model::normalize_absolute(path);
+        let normalized = normalize_absolute(path);
         if expanded && normalized != root {
             self.collapse_path(&normalized);
             Ok(())
@@ -511,70 +603,341 @@ impl WorkspacePanel {
     }
 
     pub fn collapse_path(&self, path: &Path) {
-        self.inner.model.borrow_mut().collapse(path);
+        let normalized = normalize_absolute(path);
+        let _ = self.cancel_pending_where(
+            |pending| pending.path == normalized || pending.path.starts_with(&normalized),
+            PendingCleanup::RestoreExpanded,
+        );
+        self.inner.model.borrow_mut().collapse(&normalized);
         self.render();
     }
 
-    fn spawn_load(&self, path: PathBuf, generation: u64) {
+    fn begin_activity(&self, path: &Path) -> Option<u64> {
+        let ui = self.inner.jobs_ui.as_ref()?;
+        let id = ui.allocate_id();
+        let name = path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        ui.begin_secondary_activity(id, format!("Loading folder {name}"));
+        Some(id)
+    }
+
+    fn finish_activity(&self, id: Option<u64>) {
+        if let (Some(id), Some(ui)) = (id, self.inner.jobs_ui.as_ref()) {
+            ui.finish_activity(id);
+        }
+    }
+
+    fn take_pending(&self, mut select: impl FnMut(&PendingLoad) -> bool) -> Vec<PendingLoad> {
+        let ids: Vec<JobId> = self
+            .inner
+            .pending
+            .borrow()
+            .iter()
+            .filter(|(_, pending)| select(pending))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut removed = Vec::new();
+        for id in ids {
+            let pending = self.inner.pending.borrow_mut().remove(&id);
+            if let Some(pending) = pending {
+                let _ = self.inner.scheduler.cancel(id);
+                removed.push(pending);
+            }
+        }
+        removed
+    }
+
+    fn cleanup_pending(&self, removed: Vec<PendingLoad>, cleanup: PendingCleanup) -> bool {
+        if removed.is_empty() {
+            return false;
+        }
+        for pending in &removed {
+            self.finish_activity(pending.activity);
+        }
+        if matches!(cleanup, PendingCleanup::LeaveModel) {
+            return true;
+        }
+        let still_pending: Vec<PathBuf> = self
+            .inner
+            .pending
+            .borrow()
+            .values()
+            .map(|pending| pending.path.clone())
+            .collect();
+        let mut model = self.inner.model.borrow_mut();
+        for pending in &removed {
+            if still_pending.iter().any(|path| path == &pending.path) {
+                continue;
+            }
+            if model.is_loading(&pending.path) {
+                model.clear_loading(&pending.path);
+            }
+            if matches!(cleanup, PendingCleanup::RestoreExpanded) && !pending.was_expanded {
+                model.collapse(&pending.path);
+            }
+        }
+        true
+    }
+
+    fn cancel_pending_where(
+        &self,
+        select: impl FnMut(&PendingLoad) -> bool,
+        cleanup: PendingCleanup,
+    ) -> bool {
+        let removed = self.take_pending(select);
+        self.cleanup_pending(removed, cleanup)
+    }
+
+    /// Cancel every pending folder listing, clear loading UI state and finish
+    /// the matching shared JobsUi activities. Late results are discarded.
+    pub fn cancel_all(&self) -> bool {
+        let had_pending = self.cancel_pending_where(|_| true, PendingCleanup::RestoreExpanded);
+        if had_pending {
+            self.render();
+        }
+        had_pending
+    }
+
+    fn spawn_load(&self, path: PathBuf, generation: u64, was_expanded: bool) {
         let options = self.inner.model.borrow().options().clone();
-        let (sender, receiver) =
-            mpsc::channel::<Result<super::model::DirectoryListing, WorkspaceError>>();
+        let (sender, receiver) = mpsc::channel::<Result<DirectoryListing, WorkspaceError>>();
         let worker_path = path.clone();
-        let spawned = std::thread::Builder::new()
-            .name("rustpad-workspace-list".into())
-            .spawn(move || {
-                let result = list_directory(&worker_path, &options);
-                let _ = sender.send(result);
-            });
-        if let Err(error) = spawned {
-            let failure = Err(WorkspaceError::Io {
-                path: path.clone(),
-                message: error.to_string(),
-            });
-            self.finish_load(path, generation, failure);
+        let name = path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let submitted = self.inner.scheduler.submit(
+            JobSpec::background(format!("List folder {name}")),
+            move |ctx| {
+                if ctx.is_cancelled() {
+                    return Err(JobError::Cancelled);
+                }
+                let result = list_directory_cancellable(&worker_path, &options, ctx.cancellation());
+                match result {
+                    Ok(listing) => {
+                        let _ = sender.send(Ok(listing));
+                        Ok(())
+                    }
+                    Err(WorkspaceError::Cancelled) => Err(JobError::Cancelled),
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        Ok(())
+                    }
+                }
+            },
+        );
+        match submitted {
+            Ok(handle) => {
+                let activity = self.begin_activity(&path);
+                self.inner.pending.borrow_mut().insert(
+                    handle.id(),
+                    PendingLoad {
+                        path,
+                        generation,
+                        handle,
+                        receiver,
+                        activity,
+                        was_expanded,
+                    },
+                );
+                self.ensure_poll();
+            }
+            Err(error) => {
+                let failure = WorkspaceError::Io {
+                    path: path.clone(),
+                    message: error.to_string(),
+                };
+                self.finish_load(path, generation, Err(failure));
+            }
+        }
+    }
+
+    fn ensure_poll(&self) {
+        if self.inner.poll_running.replace(true) {
             return;
         }
-
         let weak = Rc::downgrade(&self.inner);
-        let poll_path = path.clone();
         let _ = glib::timeout_add_local(Duration::from_millis(10), move || {
             let Some(inner) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if inner.generation.get() != generation {
-                return glib::ControlFlow::Break;
-            }
-            match receiver.try_recv() {
-                Ok(result) => {
-                    WorkspacePanel { inner }.finish_load(poll_path.clone(), generation, result);
-                    glib::ControlFlow::Break
-                }
-                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let failure = Err(WorkspaceError::Io {
-                        path: poll_path.clone(),
-                        message: "folder listing worker stopped unexpectedly".into(),
-                    });
-                    WorkspacePanel { inner }.finish_load(poll_path.clone(), generation, failure);
-                    glib::ControlFlow::Break
-                }
+            let panel = WorkspacePanel { inner };
+            panel.drain_pending();
+            if panel.inner.pending.borrow().is_empty() {
+                panel.inner.poll_running.set(false);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
             }
         });
+    }
+
+    fn drain_pending(&self) {
+        let ready: Vec<JobId> = self
+            .inner
+            .pending
+            .borrow()
+            .iter()
+            .filter_map(|(id, pending)| {
+                (pending.handle.is_finished() || pending.handle.is_cancelled()).then_some(*id)
+            })
+            .collect();
+        for id in ready {
+            let pending = self.inner.pending.borrow_mut().remove(&id);
+            if let Some(pending) = pending {
+                self.handle_finished(pending);
+            }
+        }
+    }
+
+    fn handle_finished(&self, pending: PendingLoad) {
+        let outcome = pending.handle.outcome();
+        self.finish_activity(pending.activity);
+        match outcome {
+            Some(JobOutcome::Completed) => {
+                if pending.handle.is_cancelled() {
+                    self.settle_pending_cancel(&pending);
+                    return;
+                }
+                match pending.receiver.try_recv() {
+                    Ok(Ok(listing)) => self.apply_loaded(&pending, Ok(listing)),
+                    Ok(Err(WorkspaceError::Cancelled)) => self.settle_pending_cancel(&pending),
+                    Ok(Err(error)) => self.apply_loaded(&pending, Err(error)),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let message = "folder listing worker stopped unexpectedly".to_owned();
+                        self.apply_loaded(
+                            &pending,
+                            Err(WorkspaceError::Io {
+                                path: pending.path.clone(),
+                                message,
+                            }),
+                        );
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        let message = "folder listing finished without a result".to_owned();
+                        self.apply_loaded(
+                            &pending,
+                            Err(WorkspaceError::Io {
+                                path: pending.path.clone(),
+                                message,
+                            }),
+                        );
+                    }
+                }
+            }
+            Some(JobOutcome::Cancelled) | Some(JobOutcome::Superseded) => {
+                self.settle_pending_cancel(&pending);
+            }
+            Some(JobOutcome::Rejected(reason)) => {
+                self.settle_pending_error(&pending, reason);
+            }
+            Some(JobOutcome::Failed(reason)) => {
+                self.settle_pending_error(&pending, reason);
+            }
+            None => {
+                if pending.handle.is_cancelled() {
+                    self.settle_pending_cancel(&pending);
+                } else {
+                    self.settle_pending_error(
+                        &pending,
+                        "folder listing worker stopped unexpectedly".to_owned(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn settle_pending_cancel(&self, pending: &PendingLoad) {
+        if pending.generation != self.inner.generation.get() {
+            return;
+        }
+        let newer = self
+            .inner
+            .pending
+            .borrow()
+            .values()
+            .any(|other| other.path == pending.path);
+        if newer {
+            return;
+        }
+        {
+            let mut model = self.inner.model.borrow_mut();
+            if model.is_loading(&pending.path) {
+                model.clear_loading(&pending.path);
+            }
+            if !pending.was_expanded {
+                model.collapse(&pending.path);
+            }
+        }
+        self.render();
+    }
+
+    fn settle_pending_error(&self, pending: &PendingLoad, message: String) {
+        if pending.generation != self.inner.generation.get() {
+            return;
+        }
+        let newer = self
+            .inner
+            .pending
+            .borrow()
+            .values()
+            .any(|other| other.path == pending.path);
+        if newer {
+            return;
+        }
+        if !self.inner.model.borrow().is_loading(&pending.path) {
+            return;
+        }
+        self.finish_load(
+            pending.path.clone(),
+            pending.generation,
+            Err(WorkspaceError::Io {
+                path: pending.path.clone(),
+                message,
+            }),
+        );
+    }
+
+    fn apply_loaded(
+        &self,
+        pending: &PendingLoad,
+        result: Result<DirectoryListing, WorkspaceError>,
+    ) {
+        if pending.generation != self.inner.generation.get() {
+            return;
+        }
+        self.finish_load(pending.path.clone(), pending.generation, result);
     }
 
     fn finish_load(
         &self,
         path: PathBuf,
         generation: u64,
-        result: Result<super::model::DirectoryListing, WorkspaceError>,
+        result: Result<DirectoryListing, WorkspaceError>,
     ) {
         if self.inner.generation.get() != generation {
             return;
         }
-        let error_text = result.as_ref().err().map(ToString::to_string);
+        let cancelled = matches!(result, Err(WorkspaceError::Cancelled));
+        let error_text = if cancelled {
+            None
+        } else {
+            result.as_ref().err().map(ToString::to_string)
+        };
         {
             let mut model = self.inner.model.borrow_mut();
-            let _ = model.apply_load(&path, result);
+            if !model.is_loading(&path) {
+                return;
+            }
+            if cancelled {
+                model.clear_loading(&path);
+            } else {
+                let _ = model.apply_load(&path, result);
+            }
         }
         self.render();
         if let Some(error) = error_text {
@@ -584,25 +947,22 @@ impl WorkspacePanel {
 
     /// Reload the root and every currently expanded directory from disk.
     pub fn refresh(&self) {
+        let dirs = self.inner.model.borrow().expanded_directories();
         self.inner
             .generation
             .set(self.inner.generation.get().wrapping_add(1));
         let generation = self.inner.generation.get();
-        let dirs = {
-            let mut model = self.inner.model.borrow_mut();
-            let dirs = model.expanded_directories();
-            model.invalidate();
-            dirs
-        };
+        let _ = self.cancel_pending_where(|_| true, PendingCleanup::ClearLoading);
         let started = {
             let mut model = self.inner.model.borrow_mut();
+            model.invalidate();
             dirs.into_iter()
                 .filter_map(|directory| model.begin_load(&directory).ok())
                 .collect::<Vec<_>>()
         };
         self.render();
         for path in started {
-            self.spawn_load(path, generation);
+            self.spawn_load(path, generation, true);
         }
     }
 
@@ -625,6 +985,7 @@ impl WorkspacePanel {
                 .generation
                 .set(self.inner.generation.get().wrapping_add(1));
             let generation = self.inner.generation.get();
+            let _ = self.cancel_pending_where(|_| true, PendingCleanup::LeaveModel);
             let started = {
                 let mut model = self.inner.model.borrow_mut();
                 dirs.into_iter()
@@ -633,7 +994,7 @@ impl WorkspacePanel {
             };
             self.render();
             for path in started {
-                self.spawn_load(path, generation);
+                self.spawn_load(path, generation, true);
             }
         } else {
             self.render();

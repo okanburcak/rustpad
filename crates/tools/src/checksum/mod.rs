@@ -549,6 +549,72 @@ pub fn report_file(path: impl AsRef<Path>) -> io::Result<ChecksumReport> {
     report_raw_reader(file)
 }
 
+/// Stream both raw-file digests in bounded chunks while observing
+/// cancellation and reporting byte progress. Returns `Ok(None)` when
+/// `cancelled` becomes true; the caller can then finish without a result.
+pub fn report_file_cancellable<F, C>(
+    path: impl AsRef<Path>,
+    mut on_progress: F,
+    cancelled: C,
+) -> io::Result<Option<ChecksumReport>>
+where
+    F: FnMut(u64, Option<u64>),
+    C: Fn() -> bool,
+{
+    if cancelled() {
+        return Ok(None);
+    }
+    let mut file = open_regular_file(path.as_ref())?;
+    let total = file.metadata().ok().map(|meta| meta.len());
+    let mut buffer = [0u8; READ_BUFFER_BYTES];
+    let mut sha256 = Sha256::new();
+    let mut crc32 = crc32fast::Hasher::new();
+    let mut byte_len = 0usize;
+    let mut last_reported = 0u64;
+    on_progress(0, total);
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        byte_len += read;
+        sha256.update(&buffer[..read]);
+        crc32.update(&buffer[..read]);
+        let done = byte_len as u64;
+        if done.saturating_sub(last_reported) >= 1024 * 1024 {
+            last_reported = done;
+            on_progress(done, total);
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    let done = byte_len as u64;
+    on_progress(done, total);
+    let sha_hex = hex_bytes(&sha256.finalize());
+    let crc_hex = format!("{:08x}", crc32.finalize());
+    let make = |algorithm, hex: String| ChecksumDigest {
+        algorithm,
+        input_mode: ChecksumInputMode::RawFileBytes,
+        byte_len,
+        hex,
+    };
+    Ok(Some(ChecksumReport {
+        input_mode: ChecksumInputMode::RawFileBytes,
+        scope: ChecksumScope::RawBytes,
+        byte_len,
+        digests: vec![
+            make(ChecksumAlgorithm::Sha256, sha_hex),
+            make(ChecksumAlgorithm::Crc32, crc_hex),
+        ],
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

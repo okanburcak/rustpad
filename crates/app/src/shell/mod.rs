@@ -21,7 +21,8 @@ pub use registry::{
     Handler, MenuSlot, RegistryError,
 };
 pub use tab_host::{Tab, TabHost};
-pub use window::Shell;
+pub(crate) use window::LargeViewInstallError;
+pub use window::{Shell, SYNC_OPEN_MAX_BYTES};
 
 #[cfg(test)]
 mod tests {
@@ -303,6 +304,52 @@ mod tests {
             self.saves.set(self.saves.get() + 1);
             Ok(())
         }
+    }
+
+    #[test]
+    fn t086_closed_tab_releases_document_buffer_with_and_without_split() {
+        gtk_thread::run(|| {
+            let path = PathBuf::from("/memory/repeated-close.txt");
+            let original = "A retained editor needs to release this text.\n".repeat(24_000);
+            let store = Rc::new(MemoryStore::default());
+            store
+                .files
+                .borrow_mut()
+                .insert(path.clone(), original.as_bytes().to_vec());
+            let window = gtk::Window::new();
+            let shell = Shell::with_registry(&window, CommandRegistry::with_builtin(), store);
+            shell.present();
+
+            for split in [false, true] {
+                let tab = shell.open_path(&path).unwrap();
+                pump();
+                let buffer = tab.engine().buffer().clone();
+                let original_buffer = buffer.downgrade();
+                buffer.insert(&mut buffer.start_iter(), "x");
+                buffer.undo();
+                assert_eq!(tab.engine().text(), original);
+                if split {
+                    tab.split(rustpad_editor::split::SplitOrientation::Horizontal)
+                        .unwrap();
+                    pump();
+                    assert!(tab.focus_secondary());
+                    assert!(tab.close_focused_pane());
+                    assert_eq!(tab.engine().text(), original);
+                }
+                shell.close_current();
+                assert_eq!(buffer.char_count(), 0, "closed buffer kept its text");
+                assert!(!buffer.can_undo(), "closed buffer kept its undo history");
+                drop(buffer);
+                drop(tab);
+                pump();
+                assert!(
+                    original_buffer.upgrade().is_none(),
+                    "closed tab kept its document buffer"
+                );
+                assert_eq!(shell.tabs().len(), 1);
+            }
+            window.destroy();
+        });
     }
 
     #[test]

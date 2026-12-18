@@ -24,6 +24,17 @@ struct Activity {
     label: String,
     detail: String,
     fraction: Option<f64>,
+    preferred_in_summary: bool,
+}
+
+impl Activity {
+    fn status_text(&self) -> String {
+        if self.detail.is_empty() {
+            self.label.clone()
+        } else {
+            format!("{} — {}", self.label, self.detail)
+        }
+    }
 }
 
 struct Inner {
@@ -138,12 +149,23 @@ impl JobsUi {
     }
 
     pub fn begin_activity(&self, id: u64, label: impl Into<String>) {
+        self.add_activity(id, label.into(), true);
+    }
+
+    /// Include incidental background work in the count, tooltip and Cancel,
+    /// giving document work precedence in the one-line summary.
+    pub(crate) fn begin_secondary_activity(&self, id: u64, label: impl Into<String>) {
+        self.add_activity(id, label.into(), false);
+    }
+
+    fn add_activity(&self, id: u64, label: String, preferred_in_summary: bool) {
         self.inner.activities.borrow_mut().insert(
             id,
             Activity {
-                label: label.into(),
+                label,
                 detail: String::new(),
                 fraction: None,
+                preferred_in_summary,
             },
         );
         self.refresh();
@@ -185,6 +207,10 @@ impl JobsUi {
         }
     }
 
+    pub(crate) fn contains_activity(&self, id: u64) -> bool {
+        self.inner.activities.borrow().contains_key(&id)
+    }
+
     pub fn is_active(&self) -> bool {
         !self.inner.activities.borrow().is_empty()
     }
@@ -219,31 +245,20 @@ impl JobsUi {
             return;
         }
         let count = activities.len();
-        let latest = activities.iter().next_back();
-        let (label, detail) = latest
-            .map(|(_, activity)| (activity.label.clone(), activity.detail.clone()))
+        let label = activities
+            .values()
+            .max_by_key(|activity| activity.preferred_in_summary)
+            .map(Activity::status_text)
             .unwrap_or_default();
         let summary = if count == 1 {
-            if detail.is_empty() {
-                label
-            } else {
-                format!("{label} — {detail}")
-            }
-        } else if detail.is_empty() {
-            format!("{count} background tasks: {label}")
+            label
         } else {
-            format!("{count} background tasks: {label} — {detail}")
+            format!("{count} background tasks: {label}")
         };
         self.inner.status.set_text(&summary);
         let tooltip = activities
             .values()
-            .map(|activity| {
-                if activity.detail.is_empty() {
-                    activity.label.clone()
-                } else {
-                    format!("{} — {}", activity.label, activity.detail)
-                }
-            })
+            .map(Activity::status_text)
             .collect::<Vec<_>>()
             .join("\n");
         self.inner.status.set_tooltip_text(Some(&tooltip));
@@ -316,6 +331,27 @@ mod tests {
             ui.update_activity(1, Some(1.0), Some("late".into()));
             assert!(!ui.is_active());
             assert!(!ui.progress_bar().is_visible());
+        });
+    }
+
+    #[test]
+    fn t088_jobs_ui_shows_document_progress_during_folder_loading() {
+        gtk_thread::run(|| {
+            let ui = JobsUi::new();
+            let index = ui.allocate_id();
+            let folder = ui.allocate_id();
+            ui.begin_activity(index, "Indexing big.log");
+            ui.begin_secondary_activity(folder, "Loading folder logs");
+            assert_eq!(ui.status_text(), "2 background tasks: Indexing big.log");
+            assert!(ui
+                .inner
+                .status
+                .tooltip_text()
+                .is_some_and(|text| text.contains("Loading folder logs")));
+
+            ui.finish_activity(index);
+            assert_eq!(ui.status_text(), "Loading folder logs");
+            assert!(ui.cancel_button().is_sensitive());
         });
     }
 }

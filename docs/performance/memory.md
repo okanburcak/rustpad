@@ -1,10 +1,11 @@
 # RustPad v0.6 memory budget and trade-offs (T086)
 
-This document records the T086 memory work: what is cached, what is released,
-the proposed 80 MiB idle-RSS acceptance target, and the measured/accounted
-trade-offs for 100 MiB inputs. The implementation is in
-[`crates/document/src/cache/mod.rs`](../../crates/document/src/cache/mod.rs)
-(`rustpad_document::cache`).
+This document records the T086 memory work and its integration with the real
+editor paths: what is shared, what is cached, what is released, and the
+trade-offs for 100 MiB inputs. The implementation lives in
+[`crates/document/src/cache/mod.rs`](../../crates/document/src/cache/mod.rs).
+The application depends on `rustpad-document` and uses its cache from the tab
+host, conflict manager and search service.
 
 ## Goals and invariants
 
@@ -19,18 +20,25 @@ recovery behaviour:
 - Cached snapshots are derived resources. Evicting or trimming one releases
   the cache's ownership; a caller that still holds a cloned snapshot keeps a
   valid immutable handle and the source buffer is unchanged.
-- A closed tab retains only bounded, text-free metadata for Reopen Closed File.
-  Stale completions for a closed document are rejected before any loader runs.
+- On tab close, RustPad clears the closed GTK buffer and its undo history
+  after the session close hook and GTK unmapping. It then detaches the buffer
+  from the closed view. Closing one split pane releases that pane's buffer
+  reference while the remaining pane retains the full document and undo history.
+- The 80 MiB (81,920 KiB) idle RSS acceptance target remains measured on the
+  final release build after all repairs. The conductor records the final
+  host measurement; this document describes the implemented accounting and
+  does not substitute cache accounting for a real RSS sample.
 
 ## Budgets exposed by the implementation
 
 | Resource | Default | Constant / field |
 | --- | ---: | --- |
-| Proposed idle RSS target | 80 MiB (81,920 KiB) | `DEFAULT_IDLE_RSS_TARGET_BYTES` / `MemoryBudgets::idle_rss_target_bytes` |
+| Idle RSS acceptance target | 80 MiB (81,920 KiB) | `DEFAULT_IDLE_RSS_TARGET_BYTES` / `MemoryBudgets::idle_rss_target_bytes` |
 | Total cached derived text snapshots | 24 MiB | `DEFAULT_CACHE_BYTES` / `cache_bytes` |
 | Largest single retained snapshot | 8 MiB | `DEFAULT_MAX_SNAPSHOT_BYTES` / `max_snapshot_bytes` |
 | Closed-tab metadata entries | 32 | `DEFAULT_CLOSED_TAB_CAPACITY` / `closed_tab_capacity` |
 | Closed-tab metadata bytes | 64 KiB | `DEFAULT_CLOSED_TAB_BYTES` / `closed_tab_bytes` |
+| Minimum idle time before trimming | 5 s | `MEMORY_IDLE_TRIM_SECONDS` in `tab_host` |
 
 `MemoryStats`, `SnapshotStats`, `ClosedTabStats` and `DocumentCache::report()`
 make current usage, peak usage, evictions, copies loaded, copies avoided,
@@ -44,9 +52,11 @@ spells out `MISSES target` when measured RSS exceeds it.
    `SharedText` wraps an owned `String` in an `Arc` without copying the string
    bytes, and `SharedBytes` does the same for raw `Vec<u8>` baselines. Cloning a
    handle only increments a reference count. `TextSnapshot` stores its text as
-   `SharedText`, so a snapshot created from a freshly loaded buffer owns that
-   single allocation; repeated consumers clone the handle instead of allocating
-   another full document copy.
+   `SharedText`, so a snapshot created from a freshly materialized buffer owns
+   that single allocation; repeated consumers clone the handle instead of
+   allocating another full document copy. The shared types also implement the
+   comparison/deref traits needed by existing baseline checks, so adopting them
+   does not change save or conflict semantics.
 
 2. **One current snapshot per open document.**
    `SnapshotCache`/`DocumentCache::snapshot` keys by `DocumentId` and checks the
@@ -65,14 +75,15 @@ spells out `MISSES target` when measured RSS exceeds it.
    Lazy recency entries are compacted so repeated hits cannot grow metadata
    without bound.
 
-4. **Closed tabs keep metadata only.**
+4. **Closed tabs keep metadata only in the cache module.**
    `ClosedTab` carries path, title, encoding, cursor/anchor and scroll line, and
    exposes `weight()`; it has no text or undo payload. `ClosedTabStack` dedups
-   repeated paths, bounds entries and metadata bytes, and pops newest first for
-   Reopen Closed File. `DocumentCache::close` drops the cached snapshot, marks
-   the id closed, records release counters and optionally pushes the small
-   metadata record. Closing an already-closed id is idempotent and never
-   duplicates metadata.
+   repeated paths, bounds entries and metadata bytes, and pops newest first.
+   `DocumentCache::close` drops the cached snapshot, marks the id closed,
+   records release counters and optionally pushes the small metadata record.
+   Closing an already-closed id is idempotent and never duplicates metadata.
+   The live application passes `None` here and keeps its existing Reopen Closed
+   File bookkeeping unchanged; closing a tab releases all cached snapshot text.
 
 5. **Idle and pressure release.**
    `DocumentCache::trim_idle()` clears all derived snapshot allocations while
@@ -82,9 +93,62 @@ spells out `MISSES target` when measured RSS exceeds it.
    trims the editor buffer, undo stack or journal.
 
 6. **Visible RSS check.**
-   `parse_proc_status`, `current_process_memory` and `MemoryStats::
-   compare_idle_rss` (also `MemoryStats::compare_idle`) read `VmRSS`/`VmHWM`
-   from `/proc/self/status` and compare `VmRSS` with the configured target.
+   `parse_proc_status`, `current_process_memory` and
+   `MemoryStats::compare_idle_rss` (also `MemoryStats::compare_idle`) read
+   `VmRSS`/`VmHWM` from `/proc/self/status` and compare `VmRSS` with the
+   configured target.
+
+## Integration with the live editor paths
+
+- **Per-window shared cache.** `TabHost` owns one `EditorMemory`, shared
+  with every tab in the window through an `Rc`. A tab
+  registers its document with `DocumentCache::open` when it is created. The
+  cache is not populated at open time and does not mirror the buffer on idle
+  tabs; a snapshot is materialized only when a real consumer asks for it.
+- **Revision-checked shared text.** `Tab::text_snapshot_with_version()` and
+  `Tab::text_snapshot()` ask the cache for the current buffer text at the
+  engine's revision. The first request at that revision materializes the text
+  once; later requests share the `Arc` allocation. A stale/mismatched revision
+  is rejected by the cache, with a direct snapshot fallback only if the
+  document is already closed.
+- **Search and replace use the shared snapshot.** `SearchWiring::handle_document`
+  obtains one revision-checked snapshot per document operation and passes it to
+  the new `service::*_in` helpers. Selection-scope mapping, planning and live
+  validation reuse that text while the revision is unchanged instead of calling
+  `EditorEngine::text()` multiple times; only a real edit re-materializes the
+  new revision. Find Next/Find All and Replace/Replace All keep their existing
+  selection, undo (one Replace All step), stale-revision and error behaviour.
+- **Immediate release on edit/load.** Every tab buffer's `changed` signal
+  invalidates the cached snapshot for that document, so edits, undo/redo,
+  formatting/replacement, large-view installs and reloads release the previous
+  derived allocation immediately. Native undo history is untouched.
+- **Release on close.** `TabHost::close` calls `DocumentCache::close` for the
+  document (releasing its cached snapshot and rejecting stale work), and
+  `Tab::drop` repeats the idempotent close as a safety net.
+- **Idle and explicit trim.** A weak GLib timer checks every five seconds
+  whether five seconds have elapsed since the last snapshot request.
+  `TabHost::trim_memory_cache()` and
+  `trim_memory_cache_to(max_bytes)` provide explicit trim hooks, and
+  `TabHost::memory_cache_stats()` exposes the live counters. Trimming releases
+  only derived snapshot ownership; open tabs, buffers, undo and recovery stay
+  intact.
+- **Shared conflict baselines.** `DiskBaseline::text` is a `SharedText`.
+  Tracking an opened/loaded/decoded disk version, returning the baseline and
+  cloning it into a save expectation all share one allocation rather than
+  duplicating the file text. The existing shell page-removed hook calls
+  `ConflictManager::forget_document`, which drops the baseline entry on close.
+  Pending conflicts still retain both versions until the user resolves them.
+- **Shared raw baseline bytes.** `Tab::raw_baseline` stores and returns
+  `SharedBytes`, so repeated save/recheck reads get a reference-counted handle
+  instead of copying the raw file bytes. The baseline still only changes on a
+  successful save or acknowledged disk version, preserving dirty-state and
+  conflict/save recheck behaviour.
+- **Preserved small-file behaviour.** Ordinary open/edit/save/undo, split
+  views, encoding/conflict flows, active-tab focus, and the virtualized
+  read-only large-file viewer are unchanged. Files above the 8 MiB single
+  snapshot cap still use the large-file path or bypass retention; snapshots are
+  only created for ordinary editable documents when search/tools materialize
+  them.
 
 ## 100 MiB input trade-offs
 
@@ -93,8 +157,8 @@ UTF-8 document (104,857,600 bytes), computed from the constants and ownership
 rules above. It is deterministic and its cache/accounting side is exercised by
 the `t086_*` tests without requiring a GTK display. Full application RSS also
 includes GTK, GtkSourceView, fonts, profiling/allocator overhead and the active
-editor buffer; that host measurement is recorded separately below and must not
-be conflated with these cache numbers.
+editor buffer; the conductor's final release measurement must not be conflated
+with these cache numbers.
 
 | Item | Without sharing/bounding | T086 cache accounting at defaults | Why |
 | --- | ---: | ---: | --- |
@@ -104,97 +168,40 @@ be conflated with these cache numbers.
 | Repeated snapshot request at same revision, defaults | another 100 MiB copy each time | one caller-owned 100 MiB copy per request; cache hit count stays 0 for oversized text | Refresh/trim default keeps idle/peak bounded for huge files; large-file path avoids full buffers |
 | Same request with raised budget (`max_snapshot_bytes` and `cache_bytes` >= 100 MiB) | another 100 MiB copy each time | first load retains one ~100 MiB shared snapshot; each subsequent hit **0 extra bytes** | Shared handle reuse; `trim_idle` later releases it to 0 |
 | Cache holding many 1 MiB snapshots | unbounded (N MiB) | at most **24 MiB** total, at most 8 MiB each | LRU byte budget; ~24 entries of 1 MiB |
-| 1,000 undo/redo revisions of a 100 MiB file | 100 MiB per cached revision (100 GiB if cached) | at most **one** current snapshot per open document, and **0 bytes** retained at default 8 MiB cap | New revision replaces old cached snapshot; native undo history is untouched and stays in GtkSourceView |
-| Closing a 100 MiB tab | up to 100 MiB text retained per closed tab plus undo/baseline copies | **0 text bytes** retained; one metadata record (~0.1 KiB typical) | `close` drops cached snapshot; `ClosedTab` has no text payload |
-| 32 closed large tabs | up to 3.2 GiB if buffers retained | at most **64 KiB** metadata total (32 records) | Count and byte bounds on `ClosedTabStack` |
-| Idle after `trim_idle()` | snapshot copies still resident | **0 snapshot bytes + <= 64 KiB closed-tab metadata** | Derived caches cleared; identities/closed metadata/undo/recovery preserved |
-| Peak during repeated open/edit/close cycles | grows with leaked buffers | bounded by 24 MiB snapshot budget + 64 KiB metadata; per-document bytes return to 0 after close | Eviction on new revisions and release on close; verified in `t086_close_*` |
+| 1,000 undo/redo revisions of a 100 MiB file | 100 MiB per cached revision (100 GiB if cached) | at most **one** current snapshot per open document, and **0 bytes** retained at default 8 MiB cap | New revision replaces old cached snapshot; edit signal invalidates immediately; native undo history is untouched and stays in GtkSourceView |
+| Closing a 100 MiB tab | up to 100 MiB text retained per closed tab plus undo/baseline copies | **0 cached snapshot text bytes** retained; baseline handles dropped with the tab/conflict manager | `close` drops cached snapshot and conflict baseline; `ClosedTab` metadata has no text payload |
+| 32 closed large tabs | up to 3.2 GiB if buffers retained | at most **64 KiB** metadata total in the cache module (32 records) | Count and byte bounds on `ClosedTabStack` |
+| Idle after `trim_idle()` | snapshot copies still resident | **0 snapshot bytes** in cache (plus any bounded metadata and external handles) | Derived caches cleared; identities/undo/recovery preserved |
+| Peak during repeated open/edit/close cycles | grows with leaked buffers | bounded by 24 MiB snapshot budget; per-document snapshot bytes return to 0 on edit and close | Eviction on revisions, invalidation on edit and release on close; verified in app/search tests |
 
-Key trade-off: for a 100 MiB input the default cache deliberately does **not**
-retain a full snapshot (8 MiB per-entry cap), so repeated full-text snapshot
-requests still create caller-owned copies unless the app uses the large-file
-viewer path or raises `max_snapshot_bytes`/`cache_bytes`. Raising those budgets
-to at least 100 MiB makes repeated same-revision reads share one allocation at
-the cost of keeping ~100 MiB resident until `trim_idle`/eviction, which is a
-deliberate choice and not compatible with an 80 MiB idle target on its own.
+Key trade-off: for an oversized input (>8 MiB) the default cache deliberately
+does **not** retain a full snapshot, so repeated full-text snapshot requests
+still create caller-owned copies unless the app uses the large-file viewer path
+or raises `max_snapshot_bytes`/`cache_bytes`. For ordinary small files the
+snapshot is created only when a consumer materializes it, is shared across
+repeated reads at the same revision, and is released on the next edit, close,
+or idle/explicit trim. Raising the budgets to at least 100 MiB makes repeated
+same-revision reads share one allocation at the cost of keeping ~100 MiB
+resident until `trim_idle`/eviction, which is not compatible with an 80 MiB idle
+target on its own.
 
 ## Acceptance check: idle RSS vs 80 MiB target
 
-The proposed target is **80 MiB (81,920 KiB) `VmRSS` at idle**. It is stricter
-than the T079 baseline recipe target of 262,144 KiB; the existing
-`docs/performance/baseline.md` recipe still records that older target.
+The **80 MiB (81,920 KiB) `VmRSS` at idle** target remains the measured
+acceptance limit. The conductor measures the final release build after all
+repairs on the Ubuntu host using the same fresh-profile/Xvfb recipe as the
+release verification record (`docs/performance/v0.6-verification.md` and
+`benchmarks/runner/`); that final measurement, including any target miss, is
+reported there. This document does not invent pre-measurement host numbers.
 
-### Status of numeric capture in this worktree
-
-This T086 stage worker was restricted to the assigned paths
-(`crates/document/src/cache/` and `docs/performance/memory.md`) and was not
-allowed to run Cargo or attach an Xvfb/desktop display, and this checkout has
-no built `target/release/rustpad` binary. Therefore this file does not invent
-host RSS numbers. The accounting table above is derived from the implemented
-code and verified by the headless `t086_*` tests; the coordinator must capture
-the real release-build RSS sample on the Ubuntu host and fill the measured
-column below. Any value above 81,920 KiB is a target miss and must be called
-out.
-
-| Measurement | Target | Host-measured release sample | Status |
-| --- | ---: | ---: | --- |
-| Idle RSS after launch + settle (fresh private profile, empty/small tab) | <= 81,920 KiB | pending coordinator capture | pending |
-| Peak RSS (`VmHWM`) after open/edit/close cycle workload | report, compare T079 524,288 KiB recipe target | pending coordinator capture | pending |
-| Rust cache retained bytes at idle after `trim_idle` | <= 64 KiB (closed metadata only) | 0 snapshot + <= 64 KiB by construction | accounted; tested headlessly |
-| RSS after 100 repeated open/edit/close cycles (plateau) | stable, no upward trend; final <= idle + bounded cache | pending coordinator capture | pending |
-| 100 MiB input, default budgets (ordinary buffer if forced) | cache retained 0 B; caller owns one buffer | pending coordinator capture | pending |
-| 100 MiB input, raised 128 MiB snapshot budget | one ~100 MiB shared snapshot until `trim_idle`; 0 extra per hit | pending coordinator capture | pending |
-
-### Host capture procedure (Ubuntu 24.04, release build)
-
-Run from the repository root on the same host and with the same display as the
-T079 baseline comparison:
-
-```bash
-cargo build --locked --release --bin rustpad
-
-# Idle sample: fresh private profile, no fixture opened, let the window settle.
-profile=$(mktemp -d)
-env HOME="$profile" XDG_CONFIG_HOME="$profile/config" \
-    XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" \
-    XDG_STATE_HOME="$profile/state" GSETTINGS_BACKEND=memory \
-    GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1 LANG=C.UTF-8 \
-    xvfb-run -a -s "-noreset -screen 0 1280x800x24" \
-    ./target/release/rustpad &
-pid=$!
-sleep 3
-awk '/VmRSS|VmHWM/ {print}' "/proc/$pid/status"
-kill "$pid"
-```
-
-Then run the per-cycle stabilization and 100 MiB fixture checks on the same
-host, generating the large input in a private temporary directory (never
-checking it in), using the real Open/Edit/Close workflow and reading
-`/proc/<pid>/status` after each cycle:
-
-```bash
-private=$(mktemp -d)
-python3 - <<'PY' "$private/large-100mb.txt"
-import sys
-line = b"01234567 needle " + b"x" * 96 + b"\n"
-size = 100 * 1024 * 1024
-with open(sys.argv[1], "wb") as f:
-    chunk = line * 4096
-    remaining = size
-    while remaining >= len(chunk):
-        f.write(chunk)
-        remaining -= len(chunk)
-    f.write((line * ((remaining // len(line)) + 1))[:remaining])
-PY
-```
-
-Capture separately for the baseline and release builds with the same fixture
-bytes, display, profile isolation and settle time. Record `VmRSS` and `VmHWM`
-from `/proc/<pid>/status`, the number of completed open/edit/close cycles, and
-the cache `report()` counters. Confirm that after cycles the snapshot cache
-returns to 0 bytes and closed-tab metadata stays within its 64 KiB bound; a
-monotonic rise in RSS across cycles is a failure even if one sample is below
-80 MiB.
+| Measurement | Target | Final measurement status |
+| --- | ---: | --- |
+| Idle RSS after launch + settle (fresh private profile, empty/small tab) | <= 81,920 KiB | measured by conductor on final release build after all repairs |
+| Peak RSS (`VmHWM`) after open/edit/close cycle workload | report, compare T079 recipe target | measured by conductor on final release build |
+| Rust cache retained bytes at idle after `trim_idle` | <= 64 KiB metadata in cache module; 0 snapshot bytes | accounted by cache and app tests |
+| RSS after repeated open/edit/close cycles (plateau) | stable, no upward trend; snapshot cache returns to 0 per closed/edited doc | cache/accounting tests; host RSS measured by conductor |
+| 100 MiB input, default budgets (ordinary buffer if forced) | cache retained 0 B snapshot | accounted; host RSS measured by conductor |
+| 100 MiB input, raised 128 MiB snapshot budget | one ~100 MiB shared snapshot until `trim_idle`; 0 extra per hit | accounted; host RSS measured by conductor |
 
 ## Tests added
 
@@ -213,47 +220,39 @@ lower-case ticket id:
 - `t086_idle_rss_comparison_and_proc_status_parser_call_out_target_misses`
 - `t086_undo_and_redo_release_old_snapshots_without_touching_undo_history`
 - `t086_dropping_cache_releases_owned_values_after_eviction_and_close`
+- `t086_invalidate_on_edit_releases_snapshot_and_keeps_stale_revision_guard`
 
-They exercise the real cache code paths for copies, eviction, stale/closed
-rejection, oversized bypass, closed-tab bounds, repeated open/edit/close
-stabilization, idle trim, budget tightening, RSS target comparison and drop
-release. Failure paths covered include oversized entries, stale/mismatched
-revisions, closed-document work, idempotent double close, oversize/duplicate
-closed metadata and parsed RSS target misses.
+The real editor path tests are:
 
-## Integration notes and handoff risks
+- `t086_editor_search_shares_text_snapshot_and_releases_on_edit_trim_and_close`
+  (in `crates/app/src/wiring/search/tests.rs`): drives the real Find dialog
+  handler over `SourceEngine`, proves repeated Find All calls share one
+  revision-checked snapshot allocation, Replace All remains one undo step and
+  releases the cache on edit/undo, explicit trim releases it while preserving
+  the open document, and tab close releases it.
+- `t086_tab_raw_baseline_shares_loaded_bytes_and_releases_on_close`
+  (in `crates/app/src/wiring/search/tests.rs`): opens a real file tab and
+  verifies repeated raw-baseline handles share one allocation, dirty/save
+  semantics keep the loaded baseline until save, and closing/dropping the tab
+  releases its baseline ownership.
+- `t086_conflict_baseline_shares_text_and_is_forgotten_on_close`
+  (in `crates/app/src/conflicts/tests.rs`): verifies tracked/decoded conflict
+  baselines share their `SharedText` allocation and `forget_document` releases
+  the stored ownership on close.
 
-The T086 implementation is self-contained in
-`crates/document/src/cache/mod.rs` because this job could only edit that
-directory and `docs/performance/memory.md`. The coordinator still needs to wire
-it into the application paths:
+## Remaining trade-offs and limitations
 
-- Instantiate `DocumentCache` in the performance wiring (`crates/app/src/
-  wiring/performance/mod.rs`) and call `open`/`snapshot`/`close`/`trim_idle`
-  from the shell's open, edit, close and idle handlers.
-- Use `SharedText`/`SharedBytes` for duplicate baseline storage where callers
-  currently own copied `String`/`Vec<u8>` values (`FileState::saved_text`,
-  `Tab::raw_baseline`, `ConflictManager::baselines`, journal pending snapshots
-  and tool output previews). Those types live outside this job's write paths,
-  so copies remain until the coordinator adopts the shared wrappers there.
-- **Retained closed-tab risk:** `ConflictManager::baselines` in
-  `crates/app/src/conflicts/mod.rs` stores a full `DiskBaseline { text: String,
-  .. }` per opened document and has no close-time removal method in this
-  checkout. Closing a tab currently removes the tab and its journal draft, but
-  the conflict baseline map can retain one full saved text per closed document.
-  The coordinator should add a forget-on-close hook (remove `pending`,
-  `baselines` and `save_as_targets` for the document id, after preserving any
-  pending-conflict prompts required by the close flow) and share baseline text
-  with `SharedText`.
-- Similarly, `Tab::raw_baseline` and `FileState::saved_text` each own a full
-  copy of the saved document until changed to shared allocations. Without
-  those app/storage changes the idle RSS target can still be missed on large
-  open documents even though the cache itself is bounded to 0 snapshot bytes
-  after `trim_idle`.
-- `trim_idle` must be called from a GLib idle/timeout hook only when no
-  temporary snapshot handle is in use; if a background search or journal
-  writer still holds a snapshot handle, that pinned allocation is released when
-  the worker finishes, not by the cache itself.
+- `FileState::saved_text` in `rustpad-storage` still owns a decoded `String`
+  copy for dirty checking; storage is outside this repair's assigned paths.
+  `DiskVersion`/`Conflict.local` also remain owned `String`s while a conflict
+  prompt retains both versions, because external callers construct those public
+  fields directly. Conflict baselines and tab raw byte baselines are shared.
+- Session/recovery journal pending snapshots still own the text they submit to
+  the background writer; that data is intentionally retained only while the
+  journal writer needs it and is not part of the editor cache.
 - Native undo cost is intentionally not capped by this module. Do not wire
   cache eviction into undo; the promised one-step undo and recovery semantics
   remain owned by GtkSourceView and the journal.
+- `trim_idle` is called on a weak 5-second window timer and on explicit requests.
+  A consumer that still holds a snapshot handle pins that allocation until it
+  drops the handle; the cache releases its own ownership immediately.

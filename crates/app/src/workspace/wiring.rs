@@ -304,43 +304,6 @@ fn add_panel_menu_item(shell: &Shell) {
     }
 }
 
-fn attach_side_panel(shell: &Shell, panel: &WorkspacePanel) {
-    let Some(root) = shell
-        .window()
-        .child()
-        .and_then(|child| child.downcast::<gtk::Box>().ok())
-    else {
-        shell.add_panel(panel.widget());
-        return;
-    };
-    let notebook: gtk::Widget = shell.tabs().notebook().clone().upcast();
-    let mut children = Vec::new();
-    let mut child = root.first_child();
-    while let Some(widget) = child {
-        child = widget.next_sibling();
-        children.push(widget);
-    }
-    if !children.contains(&notebook) {
-        shell.add_panel(panel.widget());
-        return;
-    }
-    for widget in &children {
-        root.remove(widget);
-    }
-    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
-    paned.set_start_child(Some(panel.widget()));
-    paned.set_end_child(Some(&notebook));
-    paned.set_position(240);
-    paned.set_vexpand(true);
-    for widget in children {
-        if widget == notebook {
-            root.append(&paned);
-        } else {
-            root.append(&widget);
-        }
-    }
-}
-
 /// Install a workspace panel rooted at the active file's folder, or at the
 /// current working directory when no file tab is active. The default panel
 /// follows the first file opened while no saved root has been restored.
@@ -360,7 +323,7 @@ pub fn install_at(shell: &Rc<Shell>, root: impl AsRef<Path>) -> Rc<WorkspaceWiri
 }
 
 /// Install a workspace panel rooted at `root` with explicit enumeration
-/// bounds. The open callback delegates to the real `Shell::open_path`, so
+/// bounds. The open callback delegates to the real `Shell::open_path_routed`, so
 /// opened files go through the product storage and tab host.
 pub fn install_with(
     shell: &Rc<Shell>,
@@ -376,7 +339,18 @@ fn install_mode(
     options: EnumerationOptions,
     auto_follow: bool,
 ) -> Rc<WorkspaceWiring> {
-    let panel = WorkspacePanel::with_options(root, options);
+    // Production panels share the performance wiring's bounded job scheduler
+    // and JobsUi activities. Direct callers without performance wiring still
+    // get a bounded standalone scheduler from the panel constructor.
+    let panel = match shell.performance() {
+        Some(performance) => WorkspacePanel::with_scheduler_and_jobs(
+            root,
+            options,
+            performance.scheduler().clone(),
+            Some(performance.jobs_ui().clone()),
+        ),
+        None => WorkspacePanel::with_options(root, options),
+    };
     let weak_shell = Rc::downgrade(shell);
     panel.set_open_handler(move |path| {
         let Some(shell) = weak_shell.upgrade() else {
@@ -388,7 +362,9 @@ fn install_mode(
         let encoding = shell
             .recents()
             .and_then(|recents| recents.encoding_for(path));
-        shell.open_path_with_encoding(path, encoding).map(|_| ())
+        // T091 policy: viewer for large files, background open with
+        // progress/Cancel for ordinary files above the synchronous limit.
+        shell.open_path_routed(path, encoding).map(|_| ())
     });
     let wiring = Rc::new(WorkspaceWiring {
         shell: Rc::downgrade(shell),
@@ -397,7 +373,7 @@ fn install_mode(
         auto_follow: Cell::new(auto_follow),
     });
     wiring.install_handlers(shell);
-    attach_side_panel(shell, &wiring.panel);
+    shell.attach_workspace_panel(wiring.panel.widget());
     if !auto_follow {
         shell.set_workspace_root(Some(wiring.panel.root()));
     }

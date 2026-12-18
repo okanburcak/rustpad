@@ -15,7 +15,8 @@ The desktop build also needs `pkg-config`, `libgtk-4-dev` and
 and GtkSourceView 5.6 API levels. The standalone prototype in `spikes/gtk`
 is excluded from the workspace.
 
-For headless integration tests install `xvfb` and `xauth`. Run
+For headless integration tests install `xvfb`, `xauth` and `libxtst6` (the
+XTest library used by the performance input path). Run
 `xvfb-run -a cargo test --workspace -- --test-threads=1` to serialize GTK
 tests on a virtual display.
 
@@ -225,3 +226,31 @@ with synthetic offline data:
 
 See [release-notes-v0.5.md](release-notes-v0.5.md). Compilation and test
 execution remain with the coordinator; no physical desktop is attached.
+
+### T091 verification record
+
+The workspace release version is `0.6.0`. T091 wires the T085 deferred startup
+and T088 performance policy into the real launch, File > Open, file-drop,
+recent-file and folder-panel entry points before a complete file read, routes
+large files to the T089 bounded read-only viewer and T090 cancellable streaming
+search, and routes Copy/Find/Next/Previous/Go to Line through the active
+viewer. Large files remain in the workspace/session state without journaling
+their contents, and small files keep the ordinary editable path and restored
+rendering budgets.
+
+The v0.6 live suite in `tests/releases/v06/mod.rs` (also compiled into the
+library test target through `crates/app/src/lib.rs` and
+`crates/app/tests/release_v06.rs`) registers
+`t091_live_async_open_cancellation`,
+`t091_live_large_view_navigation_and_copy`,
+`t091_live_large_search_jump_and_cancellation` and
+`t091_live_edit_budgets_restore_small_file`; the session suite also registers
+`t091_large_recovered_disk_copy_failure_is_parked_and_saved` and the benchmark
+suite registers `t091_compare_formats_capture_with_documented_targets_and_no_private_data`
+for the generated comparison/sample files. The method, fixture definitions,
+proposed 500 ms cold-startup / 80 MB idle-RSS / 10 MB 500 ms / 100 MB 2 s
+targets, baseline evidence, and the coordinator capture tables (with explicit
+miss and agreed-exception rows) are in
+[docs/performance/v0.6-verification.md](performance/v0.6-verification.md).
+Cargo checks, release builds and Xvfb/Ubuntu measurements remain with the
+coordinator in this worktree; no physical desktop is attached.

@@ -35,6 +35,7 @@ use rustpad_tools::url::{UrlMode, UrlOperation};
 use rustpad_tools::uuid::{UuidFormat, UuidOptions, UuidSeparator};
 use rustpad_tools::{base64, checksum, diff, jwt, lines, sql, timestamp, url, uuid};
 
+use crate::jobs::{JobError, JobSpec};
 use crate::ports::{EditorEngine, StatusKind};
 use crate::shell::{Shell, Tab};
 
@@ -430,6 +431,7 @@ pub struct ToolsWiring {
     filter: RefCell<Option<Rc<LogFilterPreview>>>,
     last_output_kind: Cell<OutputKind>,
     checksum_generation: Cell<u64>,
+    checksum_activity: Cell<Option<(u64, u64)>>,
 }
 
 impl ToolsWiring {
@@ -599,6 +601,7 @@ pub fn install_tools(shell: &Rc<Shell>) -> Rc<ToolsWiring> {
         filter: RefCell::default(),
         last_output_kind: Cell::new(OutputKind::None),
         checksum_generation: Cell::new(0),
+        checksum_activity: Cell::new(None),
     });
     shell.attach_tools(wiring.clone());
     install_sql(shell, &wiring);
@@ -654,13 +657,17 @@ fn add_string_action(
     let weak_shell = Rc::downgrade(shell);
     let weak_wiring = Rc::downgrade(wiring);
     action.connect_activate(move |_, parameter| {
-        if let (Some(shell), Some(wiring)) = (weak_shell.upgrade(), weak_wiring.upgrade()) {
-            let target = parameter
-                .and_then(|value| value.get::<String>())
-                .unwrap_or_default();
-            run(&shell, &wiring, &target);
-            shell.focus_editor();
+        let (Some(shell), Some(wiring)) = (weak_shell.upgrade(), weak_wiring.upgrade()) else {
+            return;
+        };
+        let target = parameter
+            .and_then(|value| value.get::<String>())
+            .unwrap_or_default();
+        if !shell.guard_large_view_parameterized_action(name, Some(&target)) {
+            return;
         }
+        run(&shell, &wiring, &target);
+        shell.focus_editor();
     });
     shell.actions().add_action(&action);
 }
@@ -1337,6 +1344,8 @@ fn install_uuid(shell: &Rc<Shell>, wiring: &Rc<ToolsWiring>) {
 // Checksums
 // ---------------------------------------------------------------------------
 
+const CHECKSUM_FILE_JOB_KEY: &str = "checksum:raw-file";
+
 fn run_checksum(
     shell: &Rc<Shell>,
     wiring: &Rc<ToolsWiring>,
@@ -1355,6 +1364,18 @@ fn run_checksum(
     };
     let generation = wiring.checksum_generation.get().wrapping_add(1);
     wiring.checksum_generation.set(generation);
+    // Any new checksum action supersedes a raw-file worker that is still
+    // streaming, including an editor-text checksum action. Clear its activity
+    // immediately so rapid repetitions keep a single visible entry.
+    if let Some(performance) = shell.performance() {
+        performance.scheduler().cancel_key(CHECKSUM_FILE_JOB_KEY);
+        if let Some((activity, seen_generation)) = wiring.checksum_activity.get() {
+            wiring.checksum_activity.set(None);
+            if seen_generation != generation {
+                performance.finish_activity(activity);
+            }
+        }
+    }
     if raw_file_bytes {
         let Some(path) = tab.path() else {
             shell.show_status(
@@ -1363,90 +1384,171 @@ fn run_checksum(
             );
             return;
         };
+        let performance = match shell.performance() {
+            Some(performance) => performance,
+            None => crate::wiring::performance::install_performance(shell),
+        };
         let document = tab.id();
-        let worker_path = path.clone();
         let expected_path: PathBuf = path;
+        let worker_path = expected_path.clone();
         let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("rustpad-checksum-file".into())
-            .spawn(move || {
-                let result = checksum::report_file(&worker_path);
-                let _ = sender.send(result);
-            });
-        if spawned.is_err() {
-            shell.show_status(
-                StatusKind::Error,
-                format!("{label}: could not start the file checksum worker"),
-            );
-            return;
-        }
+        let worker_label = label.to_owned();
+        let name = expected_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| expected_path.display().to_string());
+        let activity = performance.begin_activity(format!("{worker_label}: {name}"));
+        let submitted = performance.scheduler().submit(
+            JobSpec::background("checksum-file").with_supersede_key(CHECKSUM_FILE_JOB_KEY),
+            move |ctx| {
+                let progress = ctx.progress();
+                let result = checksum::report_file_cancellable(
+                    &worker_path,
+                    |done, total| progress.set_bytes(done, total),
+                    || ctx.is_cancelled(),
+                );
+                match result {
+                    Ok(Some(report)) => {
+                        if ctx.is_cancelled() {
+                            return Err(JobError::Cancelled);
+                        }
+                        let _ = sender.send(Ok(report));
+                        Ok(())
+                    }
+                    Ok(None) => Err(JobError::Cancelled),
+                    Err(error) => {
+                        if ctx.is_cancelled() {
+                            return Err(JobError::Cancelled);
+                        }
+                        let _ = sender.send(Err(error));
+                        Ok(())
+                    }
+                }
+            },
+        );
+        let handle = match submitted {
+            Ok(handle) => handle,
+            Err(error) => {
+                performance.finish_activity(activity);
+                shell.show_status(
+                    StatusKind::Error,
+                    format!("{label}: could not start the file checksum worker ({error})"),
+                );
+                return;
+            }
+        };
+        let job_id = handle.id();
+        let token = handle.token();
+        drop(handle);
+        wiring.checksum_activity.set(Some((activity, generation)));
         shell.show_status(
             StatusKind::Info,
             format!("{label}: hashing raw file bytes…"),
         );
         let weak_shell = Rc::downgrade(shell);
         let weak_wiring = Rc::downgrade(wiring);
-        let worker_label = label.to_owned();
+        let weak_performance = Rc::downgrade(&performance);
         let _ = glib::timeout_add_local(Duration::from_millis(5), move || {
-            let (Some(shell), Some(wiring)) = (weak_shell.upgrade(), weak_wiring.upgrade()) else {
+            let (Some(shell), Some(wiring), Some(performance)) = (
+                weak_shell.upgrade(),
+                weak_wiring.upgrade(),
+                weak_performance.upgrade(),
+            ) else {
                 return glib::ControlFlow::Break;
             };
+            let finish_activity = || {
+                if wiring.checksum_activity.get() == Some((activity, generation)) {
+                    wiring.checksum_activity.set(None);
+                }
+                performance.finish_activity(activity);
+            };
             if wiring.checksum_generation.get() != generation {
+                performance.scheduler().cancel(job_id);
+                finish_activity();
                 return glib::ControlFlow::Break;
             }
+            let current_tab = shell.tabs().tab(document);
+            let tab_matches = current_tab
+                .as_ref()
+                .is_some_and(|tab| tab.path().as_deref() == Some(expected_path.as_path()));
+            if !tab_matches {
+                performance.scheduler().cancel(job_id);
+                finish_activity();
+                let message = match current_tab {
+                    None => format!(
+                        "{worker_label}: the requested document was closed; result discarded"
+                    ),
+                    Some(_) => format!(
+                        "{worker_label}: the requested document path changed; result discarded"
+                    ),
+                };
+                shell.show_status(StatusKind::Error, message);
+                return glib::ControlFlow::Break;
+            }
+            if token.is_cancelled() || !performance.jobs_ui().contains_activity(activity) {
+                finish_activity();
+                return glib::ControlFlow::Break;
+            }
+            if let Some(progress) = performance.scheduler().progress(job_id) {
+                let fraction = progress
+                    .bytes_total
+                    .filter(|total| *total > 0)
+                    .map(|total| progress.bytes_done as f64 / total as f64);
+                let detail = match progress.bytes_total.filter(|total| *total > 0) {
+                    Some(total) => format!("{} of {} bytes", progress.bytes_done, total),
+                    None => format!("{} bytes", progress.bytes_done),
+                };
+                performance.update_activity(activity, fraction, Some(detail));
+            }
             match receiver.try_recv() {
-                Ok(result) => {
+                Ok(Ok(report)) => {
+                    finish_activity();
                     let Some(current_tab) = shell.tabs().tab(document) else {
-                        shell.show_status(
-                            StatusKind::Error,
-                            format!(
-                                "{worker_label}: the requested document was closed; result discarded"
-                            ),
-                        );
                         return glib::ControlFlow::Break;
                     };
                     if current_tab.path().as_deref() != Some(expected_path.as_path()) {
-                        shell.show_status(
-                            StatusKind::Error,
-                            format!(
-                                "{worker_label}: the requested document path changed; result discarded"
-                            ),
-                        );
                         return glib::ControlFlow::Break;
                     }
-                    match result {
-                        Ok(report) => {
-                            copy_to_clipboard(&current_tab, &report.copy_text());
-                            let heading = format!(
-                                "{} — {} ({})",
-                                checksum::ChecksumInputMode::RawFileBytes.label(),
-                                expected_path.display(),
-                                report.scope_label()
-                            );
-                            wiring.show_output(
-                                &shell,
-                                "Checksum — Raw File Bytes",
-                                &heading,
-                                &report.render(),
-                            );
-                            shell.show_status(
-                                StatusKind::Info,
-                                format!("{worker_label} computed for raw file bytes and copied"),
-                            );
-                        }
-                        Err(error) => {
-                            shell
-                                .show_status(StatusKind::Error, format!("{worker_label}: {error}"));
-                        }
-                    }
+                    copy_to_clipboard(&current_tab, &report.copy_text());
+                    let heading = format!(
+                        "{} — {} ({})",
+                        checksum::ChecksumInputMode::RawFileBytes.label(),
+                        expected_path.display(),
+                        report.scope_label()
+                    );
+                    wiring.show_output(
+                        &shell,
+                        "Checksum — Raw File Bytes",
+                        &heading,
+                        &report.render(),
+                    );
+                    shell.show_status(
+                        StatusKind::Info,
+                        format!("{worker_label} computed for raw file bytes and copied"),
+                    );
                     glib::ControlFlow::Break
                 }
-                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Ok(Err(error)) => {
+                    finish_activity();
+                    shell.show_status(StatusKind::Error, format!("{worker_label}: {error}"));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if token.is_cancelled() {
+                        finish_activity();
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    shell.show_status(
-                        StatusKind::Error,
-                        format!("{worker_label}: file checksum worker stopped unexpectedly"),
-                    );
+                    finish_activity();
+                    if !token.is_cancelled() && wiring.checksum_generation.get() == generation {
+                        shell.show_status(
+                            StatusKind::Error,
+                            format!("{worker_label}: file checksum worker stopped unexpectedly"),
+                        );
+                    }
                     glib::ControlFlow::Break
                 }
             }
@@ -1475,25 +1577,39 @@ fn run_checksum(
     }
 }
 
+/// True when a `win.checksum::<target>` parameter selects raw-file bytes
+/// (`file:*`, `raw:*`, `raw-file:*` or `raw-file-bytes:*`), the only checksum
+/// mode safe to run against a large-file viewer tab.
+pub(crate) fn checksum_target_is_raw_file(target: &str) -> bool {
+    matches!(checksum_target(target), Some((_, true)))
+}
+
 fn checksum_target(target: &str) -> Option<(checksum::ChecksumAlgorithm, bool)> {
-    let normalized = target.trim().to_ascii_lowercase().replace('-', ":");
+    let normalized = target.trim().to_ascii_lowercase();
     let parts: Vec<&str> = normalized.split(':').collect();
-    if parts.len() == 1 {
-        return match parts[0] {
-            "sha256" | "sha256sum" => Some((checksum::ChecksumAlgorithm::Sha256, false)),
-            "crc32" | "crc32sum" => Some((checksum::ChecksumAlgorithm::Crc32, false)),
-            _ => None,
-        };
-    }
-    if parts.len() != 2 {
-        return None;
-    }
-    let algorithm = match parts[1] {
+    let (prefix, algorithm_token) = match parts.as_slice() {
+        [single] => match *single {
+            "sha256" | "sha256sum" => {
+                return Some((checksum::ChecksumAlgorithm::Sha256, false));
+            }
+            "crc32" | "crc32sum" => {
+                return Some((checksum::ChecksumAlgorithm::Crc32, false));
+            }
+            // Hyphenated targets such as `file-sha256` or `raw-file-bytes:crc32`.
+            _ => match (*single).rsplit_once('-') {
+                Some((prefix, algorithm)) => (prefix, algorithm),
+                None => return None,
+            },
+        },
+        [prefix, algorithm] => (*prefix, *algorithm),
+        _ => return None,
+    };
+    let algorithm = match algorithm_token {
         "sha256" | "sha256sum" => checksum::ChecksumAlgorithm::Sha256,
         "crc32" | "crc32sum" => checksum::ChecksumAlgorithm::Crc32,
         _ => return None,
     };
-    let raw = match parts[0] {
+    let raw = match prefix {
         "text" | "editor" | "editor-text" => false,
         "file" | "raw" | "raw-file" | "raw-file-bytes" => true,
         _ => return None,
@@ -1858,6 +1974,10 @@ fn install_diff(shell: &Rc<Shell>, wiring: &Rc<ToolsWiring>) {
             .position(|tab| tab.id() == current.id())
             .unwrap_or(0);
         let other = tabs[(index + 1) % tabs.len()].clone();
+        if !current.has_editor_document() || !other.has_editor_document() {
+            shell.refuse_large_view_command("Compare Tabs");
+            return;
+        }
         let left_version = current.engine().version();
         let right_version = other.engine().version();
         let left = current.engine().text();
@@ -2329,5 +2449,127 @@ mod tests {
         );
         assert!(timestamp_operation_from_target("epoch:seconds:+25:00").is_none());
         assert_eq!(timestamp_operation_from_target("bad"), None);
+    }
+
+    /// Regression (T091 fix-33): raw-file checksums run through the bounded
+    /// shared scheduler with a JobsUi activity/progress entry, repeated
+    /// invocations supersede old work, and the shared Cancel stops the worker.
+    #[test]
+    fn t091_checksum_raw_file_uses_scheduler_activity_and_shared_cancel() {
+        crate::ports::gtk_thread::run(|| {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "rustpad-t091-checksum-{}-{stamp}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let big = dir.join("big.bin");
+            let bytes = vec![0x5Au8; 4 * 1024 * 1024];
+            std::fs::write(&big, &bytes).unwrap();
+            let small = dir.join("small.txt");
+            std::fs::write(&small, b"abc\n").unwrap();
+
+            let window = gtk::Window::new();
+            let shell = Shell::new(&window);
+            crate::wiring::core::install_wiring(&shell);
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            for _ in 0..5 {
+                while context.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let tab = shell.open_path(&big).unwrap();
+            assert_eq!(tab.path().as_deref(), Some(big.as_path()));
+            let performance = shell.performance().expect("performance wiring");
+            let before = performance.scheduler().stats().submitted;
+            assert!(shell.registry().dispatch(CHECKSUM_FILE_SHA256));
+            assert_eq!(performance.scheduler().stats().submitted, before + 1);
+            assert!(
+                performance.jobs_ui().is_active(),
+                "raw file checksum must appear in JobsUi"
+            );
+            assert!(performance.jobs_ui().cancel_button().is_sensitive());
+            assert!(
+                performance
+                    .jobs_ui()
+                    .status_text()
+                    .contains("SHA-256 of Raw File Bytes"),
+                "{}",
+                performance.jobs_ui().status_text()
+            );
+
+            for _ in 0..4 {
+                assert!(shell.registry().dispatch(CHECKSUM_FILE_SHA256));
+            }
+            let stats = performance.scheduler().stats();
+            assert!(stats.running <= performance.policy().job_budget.max_workers);
+            assert!(stats.pending <= performance.policy().job_budget.max_pending_jobs);
+
+            performance.jobs_ui().cancel_button().emit_clicked();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                while context.iteration(false) {}
+                let stats = performance.scheduler().stats();
+                if stats.running == 0 && stats.pending == 0 && !performance.jobs_ui().is_active() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "checksum worker did not stop after shared Cancel: {stats:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Cancel also suppresses a result that is buffered but still
+            // awaiting delivery to GTK. Let the worker complete without
+            // draining the main context before clicking the active button.
+            let small_tab = shell.open_path(&small).unwrap();
+            assert_eq!(small_tab.path().as_deref(), Some(small.as_path()));
+            let before = performance.scheduler().stats().completed;
+            assert!(shell.registry().dispatch(CHECKSUM_FILE_SHA256));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while performance.scheduler().stats().completed == before {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "worker did not produce its result"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(performance.jobs_ui().cancel_button().is_sensitive());
+            performance.jobs_ui().cancel_button().emit_clicked();
+            for _ in 0..5 {
+                while context.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(shell.tools().unwrap().output_text().is_none());
+
+            // A new small raw-file checksum completes and copies its digest.
+            assert!(shell.registry().dispatch(CHECKSUM_FILE_SHA256));
+            let expected = checksum::sha256_hex(b"abc\n");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if shell
+                    .tools()
+                    .unwrap()
+                    .output_text()
+                    .is_some_and(|body| body.contains(&expected))
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "small checksum timed out"
+                );
+                while context.iteration(false) {}
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            window.destroy();
+            drop(shell);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

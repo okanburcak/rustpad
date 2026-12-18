@@ -176,6 +176,10 @@ impl SessionController {
             let (Some(shell), Some(tab)) = (weak_shell.upgrade(), weak_tab.upgrade()) else {
                 return;
             };
+            // A queued edit can outlive the closed tab's journal cleanup.
+            if shell.tabs().tab(document).is_none() {
+                return;
+            }
             if let Some(runtime) = shell.session() {
                 runtime.submit_journal(&tab);
             }

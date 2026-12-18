@@ -26,9 +26,9 @@
 //! a file. The proposed cold-launch target is [`COLD_LAUNCH_TARGET_MS`].
 //!
 //! Integration point: `launch::main_window_at` delegates to
-//! [`main_window_at`] (or `launch::open_files` delegates to
-//! [`open_files_window`]); the launch module is intentionally untouched in
-//! this ticket because it is outside this worker's write paths.
+//! [`main_window_at`], and `launch::open_files` delegates to
+//! [`open_files_window`], so the binary, self-test and session suites all use
+//! this deferred startup path.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -265,7 +265,7 @@ impl StartupHandle {
 /// Create the shell for a new window with only the first-frame work done, then
 /// schedule deferred wiring and session restore on the GTK main context.
 ///
-/// Mirrors `launch::main_window_at`. The caller keeps the shell alive (launch
+/// Used by `launch::main_window_at`. The caller keeps the shell alive (launch
 /// calls `Shell::keep_alive`), opens startup files with `launch::open_into`
 /// and calls `shell.present()`; the idle stages run after that call stack
 /// returns and after the first frame is processed.
@@ -344,6 +344,38 @@ pub fn open_files_window(
     let window = gtk::Window::builder().application(app).build();
     let (shell, handle) = start_window_at(&window, session_root);
     shell.keep_alive();
+
+    // A close on the first frame still needs to record the open paths and
+    // retain recovered tabs. Finish the deferred restore before retrying it.
+    let startup = handle.clone();
+    let close_queued = std::cell::Cell::new(false);
+    window.connect_close_request(move |window| {
+        if startup.is_complete() || startup.is_cancelled() {
+            return glib::Propagation::Proceed;
+        }
+        if !close_queued.replace(true) {
+            let startup = startup.clone();
+            let window = window.downgrade();
+            let _ = glib::timeout_add_local_full(
+                std::time::Duration::from_millis(10),
+                glib::Priority::DEFAULT_IDLE,
+                move || {
+                    let Some(window) = window.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if startup.is_cancelled() {
+                        return glib::ControlFlow::Break;
+                    }
+                    if !startup.is_complete() {
+                        return glib::ControlFlow::Continue;
+                    }
+                    window.close();
+                    glib::ControlFlow::Break
+                },
+            );
+        }
+        glib::Propagation::Stop
+    });
 
     let mut messages = shell.session_messages();
     if session_root.is_none()
@@ -447,6 +479,12 @@ fn schedule_session_restore(
         };
         profile.borrow_mut().mark("session_restore_start");
 
+        // The user may already be typing in Find or another panel while the
+        // deferred session work runs. Preserve that widget's keyboard focus.
+        let panel_focus = gtk::prelude::GtkWindowExt::focus(shell.window())
+            .filter(|_| shell.current().is_some_and(|tab| !tab.has_editor_focus()));
+        shell.set_restoring_with_panel_focus(panel_focus.is_some());
+
         // Startup paths (and any file the user already opened while the
         // deferred stages waited) are opened before restore. Remember them so
         // restored duplicates can be reconciled and the original active tab
@@ -456,7 +494,11 @@ fn schedule_session_restore(
             pre_existing_tabs.iter().map(|tab| tab.id()).collect();
         let pre_existing: Vec<(DocumentId, PathBuf)> = pre_existing_tabs
             .into_iter()
-            .filter_map(|tab| tab.path().map(|path| (tab.id(), path)))
+            .filter_map(|tab| {
+                shell
+                    .open_or_pending_path(&tab)
+                    .map(|path| (tab.id(), path))
+            })
             .collect();
         let current_before = shell.current().map(|tab| tab.id());
 
@@ -484,7 +526,12 @@ fn schedule_session_restore(
                 shell.show_tab(&tab);
             }
         }
-        shell.focus_editor();
+        shell.set_restoring_with_panel_focus(false);
+        if let Some(widget) = panel_focus.filter(|widget| widget.is_mapped()) {
+            let _ = widget.grab_focus();
+        } else {
+            shell.focus_editor();
+        }
         if let Some(runtime) = shell.session() {
             if runtime.workspace_root().is_none() {
                 if let Some(root) = shell.workspace_root() {
@@ -727,6 +774,90 @@ mod tests {
             .unwrap()
             .save(&state)
             .unwrap();
+    }
+
+    #[test]
+    fn t091_deferred_workspace_mount_keeps_the_startup_selection() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("startup-selection");
+            let startup_path = scratch.path("İstanbul.txt");
+            let text = "Selection made before the folder panel appears";
+            fs::write(&startup_path, text).unwrap();
+            let window = gtk::Window::new();
+            let (shell, handle) = start_window_at(&window, Some(&scratch.path("profile")));
+            crate::launch::open_into(&shell, &[gio::File::for_path(&startup_path)]);
+            shell.present();
+
+            let tab = shell.current().unwrap();
+            assert!(tab.engine().view().is_realized());
+            assert!(!handle.status().wiring_installed);
+            let unrealized = Rc::new(std::cell::Cell::new(false));
+            let watch = unrealized.clone();
+            tab.engine()
+                .view()
+                .connect_unrealize(move |_| watch.set(true));
+            tab.engine().select(0..text.len()).unwrap();
+            wait_until("deferred startup completion", || handle.is_complete());
+
+            assert!(shell.workspace().is_some());
+            assert!(
+                !unrealized.get(),
+                "mounting the sidebar detached the active editor"
+            );
+            assert_eq!(tab.engine().selection(), Some(0..text.len()));
+            assert_eq!(tab.engine().text(), text);
+            assert!(tab.has_editor_focus());
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn t091_session_restore_keeps_startup_find_input_focused() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("find-focus");
+            let profile = scratch.path("profile");
+            let startup_path = scratch.path("start.txt");
+            let restored_path = scratch.path("restored.txt");
+            let body = "before\nTICKET-017\nafter\n";
+            fs::write(&startup_path, body).unwrap();
+            fs::write(&restored_path, "restored body").unwrap();
+            save_workspace(&profile, &[&restored_path], 0);
+
+            let window = gtk::Window::new();
+            let (shell, handle) = start_window_at(&window, Some(&profile));
+            crate::launch::open_into(&shell, &[gio::File::for_path(&startup_path)]);
+            shell.present();
+
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handle.status().wiring_installed {
+                assert!(Instant::now() < deadline, "search wiring did not install");
+                if !context.iteration(false) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(!handle.status().session_restored);
+            window.activate_action("win.find", None).unwrap();
+            let wiring = shell.search().unwrap();
+            let find = wiring.dialog();
+            assert_eq!(find.focused_field(), crate::find_dialog::Field::Query);
+            find.query_entry().set_text(r"TICKET-\d{3}");
+
+            wait_until("session restore", || handle.is_complete());
+            pump();
+            assert_eq!(find.focused_field(), crate::find_dialog::Field::Query);
+            assert_eq!(find.query_entry().text(), r"TICKET-\d{3}");
+            assert_eq!(shell.current().unwrap().engine().text(), body);
+            assert!(shell
+                .tabs()
+                .tabs()
+                .iter()
+                .any(|tab| tab.path().as_deref() == Some(restored_path.as_path())));
+            find.hide();
+            pump();
+            assert!(shell.current().unwrap().has_editor_focus());
+            window.destroy();
+        });
     }
 
     #[test]

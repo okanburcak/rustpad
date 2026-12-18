@@ -643,6 +643,14 @@ pub enum CodecError {
         detected: Encoding,
     },
     CannotConvertToMixed,
+    /// The decoded text contains U+0000. An editable GtkTextBuffer cannot hold
+    /// NUL (its UTF-8 validation rejects the insert), so editable loaders must
+    /// reject such text instead of dropping or substituting data. This is
+    /// checked on decoded text, never on raw bytes: UTF-16 data naturally
+    /// contains zero bytes that do not represent U+0000.
+    NulCharacter {
+        byte_offset: usize,
+    },
 }
 
 impl fmt::Display for CodecError {
@@ -687,7 +695,21 @@ impl fmt::Display for CodecError {
             CodecError::CannotConvertToMixed => {
                 f.write_str("mixed line endings cannot be a conversion target")
             }
+            CodecError::NulCharacter { byte_offset } => write!(
+                f,
+                "decoded text contains a NUL character (U+0000) at byte {byte_offset}, which cannot be shown in the editable editor"
+            ),
         }
+    }
+}
+
+/// Reject decoded text containing U+0000 before it reaches an editable GTK
+/// buffer. Only the decoded string is inspected; raw UTF-16 zero bytes are
+/// normal data and decode to ordinary characters.
+pub fn check_editable_text(text: &str) -> Result<(), CodecError> {
+    match text.find('\0') {
+        Some(byte_offset) => Err(CodecError::NulCharacter { byte_offset }),
+        None => Ok(()),
     }
 }
 

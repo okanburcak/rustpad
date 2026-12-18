@@ -9,6 +9,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use super::*;
+use crate::jobs::{Cancellation, JobBudget, JobSpec};
 use crate::ports::gtk_thread;
 use crate::shell::Shell;
 
@@ -503,5 +504,341 @@ fn t062_live_side_panel_installs_actions_and_opens_tabs() {
         );
 
         window.destroy();
+    });
+}
+
+#[test]
+fn t062_directory_listing_honors_cancellation() {
+    let scratch = TempDir::new("listing-cancel");
+    scratch.write("one.txt", b"one");
+    scratch.write("two.txt", b"two");
+
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    assert_eq!(
+        list_directory_cancellable(scratch.path(), &EnumerationOptions::default(), &cancelled),
+        Err(WorkspaceError::Cancelled)
+    );
+
+    let listing = list_directory_cancellable(
+        scratch.path(),
+        &EnumerationOptions::default(),
+        &Cancellation::default(),
+    )
+    .unwrap();
+    assert_eq!(listing.entries.len(), 2);
+}
+
+#[test]
+fn t062_folder_panel_shared_cancel_clears_multiple_pending_requests() {
+    gtk_thread::run(|| {
+        let scratch = TempDir::new("shared-cancel");
+        let mut dirs = Vec::new();
+        for index in 0..5 {
+            let dir = scratch.mkdir(&format!("dir_{index}"));
+            scratch.write(&format!("dir_{index}/inside.txt"), b"inside");
+            dirs.push(dir);
+        }
+
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let policy = crate::wiring::performance::PerformancePolicy {
+            job_budget: JobBudget {
+                max_workers: 1,
+                interactive_reserve: 0,
+                max_pending_jobs: 16,
+                ..JobBudget::default()
+            },
+            ..crate::wiring::performance::PerformancePolicy::default()
+        };
+        let performance = crate::wiring::performance::install_performance_with(&shell, policy);
+        crate::wiring::core::install_wiring(&shell);
+        shell.present();
+
+        let workspace = shell.workspace().expect("production workspace installed");
+        workspace.set_root(scratch.path()).unwrap();
+        let panel = workspace.panel().clone();
+        assert_eq!(panel.scheduler().stats().workers, 1);
+        assert!(pump_until(|| {
+            panel.with_model(|model| model.listing_for(scratch.path()).is_some())
+        }));
+
+        // Occupy the single bounded worker so the following requests queue.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let blocker = performance
+            .scheduler()
+            .submit(JobSpec::background("test-blocker"), move |ctx| {
+                let _ = started_tx.send(());
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker started");
+
+        let submitted = performance.scheduler().stats().submitted;
+        for dir in &dirs {
+            panel.expand_path(dir).unwrap();
+            assert!(panel.is_loading(dir));
+        }
+        assert_eq!(
+            performance.scheduler().stats().submitted,
+            submitted + dirs.len() as u64,
+            "production panel submits to the performance scheduler"
+        );
+        assert_eq!(panel.pending_count(), dirs.len());
+        assert!(performance.jobs_ui().is_active());
+        assert!(performance.jobs_ui().cancel_button().is_sensitive());
+        assert!(performance.jobs_ui().activity_count() >= dirs.len());
+        assert!(performance
+            .jobs_ui()
+            .status_text()
+            .contains("Loading folder"));
+
+        performance.jobs_ui().cancel_button().emit_clicked();
+        for dir in &dirs {
+            assert!(!panel.is_loading(dir), "cancel clears loading state");
+            assert!(
+                panel.with_model(|model| model.listing_for(dir).is_none()),
+                "cancelled requests never apply results"
+            );
+        }
+        assert_eq!(panel.pending_count(), 0);
+        assert!(!panel.is_expanded(&dirs[0]));
+        assert!(!panel.status_text().contains("Loading"));
+        assert!(!performance.jobs_ui().is_active());
+        assert!(!performance.jobs_ui().cancel_button().is_sensitive());
+        assert_eq!(performance.jobs_ui().status_text(), "");
+
+        assert!(pump_until(|| {
+            let stats = performance.scheduler().stats();
+            stats.pending == 0 && stats.running == 0
+        }));
+        let _ = blocker.wait_timeout(Duration::from_secs(2));
+        for _ in 0..10 {
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for dir in &dirs {
+            assert!(!panel.is_loading(dir));
+            assert!(panel.with_model(|model| model.listing_for(dir).is_none()));
+        }
+
+        // The panel remains usable after the shared Cancel.
+        panel.expand_path(&dirs[0]).unwrap();
+        assert!(pump_until(|| {
+            panel.with_model(|model| {
+                model.listing_for(&dirs[0]).is_some() && !model.is_loading(&dirs[0])
+            })
+        }));
+        window.destroy();
+    });
+}
+
+#[test]
+fn t062_folder_panel_queue_rejection_and_eviction_clear_pending_state() {
+    gtk_thread::run(|| {
+        let scratch = TempDir::new("queue-reject");
+        let root = scratch.mkdir("root");
+        scratch.write("root/file.txt", b"file");
+        let target = scratch.mkdir("root/target");
+        scratch.write("root/target/inside.txt", b"inside");
+
+        let scheduler = crate::jobs::JobScheduler::new(
+            JobBudget {
+                max_workers: 1,
+                interactive_reserve: 0,
+                max_pending_jobs: 1,
+                ..JobBudget::default()
+            }
+            .normalized(),
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let blocker = scheduler
+            .submit(JobSpec::background("blocker"), move |ctx| {
+                let _ = started_tx.send(());
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker started");
+
+        // Root load occupies the only pending queue slot behind the blocker.
+        let panel =
+            WorkspacePanel::with_scheduler(&root, EnumerationOptions::default(), scheduler.clone());
+        assert!(panel.is_loading(&root));
+
+        // A second request is rejected by the bounded queue and clears its
+        // pending state instead of leaving a stale loading row forever.
+        panel.expand_path(&target).unwrap();
+        assert!(!panel.is_loading(&target));
+        let error = panel
+            .with_model(|model| model.error_for(&target))
+            .expect("queue rejection recorded");
+        assert!(error.contains("queue is full"), "{error}");
+        assert_eq!(panel.pending_count(), 1);
+
+        // An interactive submission evicts the queued root job; the poll
+        // notices the Rejected outcome and clears pending UI without applying.
+        let interactive = scheduler
+            .submit(JobSpec::interactive("evictor"), |_ctx| Ok(()))
+            .unwrap();
+        assert!(pump_until(|| !panel.is_loading(&root)));
+        let root_error = panel
+            .with_model(|model| model.root_error())
+            .expect("eviction recorded on root");
+        assert!(root_error.contains("evicted"), "{root_error}");
+        assert!(panel.with_model(|model| model.listing_for(&root).is_none()));
+        assert_eq!(panel.pending_count(), 0);
+
+        assert!(scheduler.cancel(blocker.id()));
+        let _ = blocker.wait_timeout(Duration::from_secs(2));
+        assert_eq!(
+            interactive.wait_timeout(Duration::from_secs(2)),
+            Some(crate::jobs::JobOutcome::Completed)
+        );
+        assert!(pump_until(|| {
+            let stats = scheduler.stats();
+            stats.pending == 0 && stats.running == 0
+        }));
+
+        panel.expand_path(&target).unwrap();
+        assert!(pump_until(|| {
+            panel.with_model(|model| {
+                model.listing_for(&target).is_some() && !model.is_loading(&target)
+            })
+        }));
+    });
+}
+
+#[test]
+fn t062_folder_panel_stale_refresh_and_collapse_discard_old_results() {
+    gtk_thread::run(|| {
+        let scratch = TempDir::new("stale-collapse");
+        let root = scratch.mkdir("root");
+        scratch.write("root/old.txt", b"old");
+        scratch.write("root/sub/inside.txt", b"inside");
+        let sub = root.join("sub");
+
+        let scheduler = crate::jobs::JobScheduler::new(
+            JobBudget {
+                max_workers: 1,
+                interactive_reserve: 0,
+                max_pending_jobs: 8,
+                ..JobBudget::default()
+            }
+            .normalized(),
+        );
+        let panel =
+            WorkspacePanel::with_scheduler(&root, EnumerationOptions::default(), scheduler.clone());
+
+        // Let the initial root listing finish in the worker while the GTK poll
+        // has not run yet, so an old result is waiting to be applied.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while scheduler.stats().completed == 0 {
+            assert!(Instant::now() < deadline, "initial listing never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Occupy the worker so the refreshed request cannot finish yet.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let blocker = scheduler
+            .submit(JobSpec::background("refresh-blocker"), move |ctx| {
+                let _ = started_tx.send(());
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker started");
+
+        let old = root.join("old.txt");
+        scratch.write("root/new.txt", b"new");
+        fs::remove_file(&old).unwrap();
+        panel.refresh();
+        assert!(panel.is_loading(&root));
+        for _ in 0..5 {
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            panel.with_model(|model| model.listing_for(&root).is_none()),
+            "stale pre-refresh result must not be applied"
+        );
+
+        assert!(scheduler.cancel(blocker.id()));
+        let _ = blocker.wait_timeout(Duration::from_secs(2));
+        assert!(pump_until(|| {
+            panel.with_model(|model| model.listing_for(&root).is_some() && !model.is_loading(&root))
+        }));
+        let names: Vec<String> = panel
+            .with_model(|model| model.listing_for(&root).cloned())
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert!(names.contains(&"new.txt".to_owned()), "{names:?}");
+        assert!(!names.contains(&"old.txt".to_owned()), "{names:?}");
+
+        // Collapsing a directory while its load is pending cancels the job,
+        // clears the pending state and never re-expands when it would finish.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let blocker = scheduler
+            .submit(JobSpec::background("collapse-blocker"), move |ctx| {
+                let _ = started_tx.send(());
+                while !ctx.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            })
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocker started");
+        panel.expand_path(&sub).unwrap();
+        assert!(panel.is_loading(&sub));
+        assert!(panel.expanded_paths().contains(&sub));
+        panel.collapse_path(&sub);
+        assert!(!panel.is_loading(&sub));
+        assert!(!panel.expanded_paths().contains(&sub));
+        assert_eq!(panel.pending_count(), 0);
+
+        assert!(scheduler.cancel(blocker.id()));
+        let _ = blocker.wait_timeout(Duration::from_secs(2));
+        for _ in 0..10 {
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!panel.is_loading(&sub));
+        assert!(!panel.expanded_paths().contains(&sub));
+        assert!(panel.with_model(|model| model.listing_for(&sub).is_none()));
+    });
+}
+
+#[test]
+fn t062_folder_panel_uses_standalone_bounded_scheduler() {
+    gtk_thread::run(|| {
+        let scratch = TempDir::new("standalone-bounded");
+        scratch.write("file.txt", b"file");
+        let panel = WorkspacePanel::new(scratch.path());
+        assert_eq!(
+            panel.scheduler().stats().workers,
+            JobBudget::default().max_workers,
+            "standalone panel uses a bounded default worker pool"
+        );
+        assert!(pump_until(|| {
+            panel.with_model(|model| model.listing_for(scratch.path()).is_some())
+        }));
     });
 }

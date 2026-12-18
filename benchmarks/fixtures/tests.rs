@@ -808,3 +808,68 @@ fn t084_live_growth_and_rotation_plan() {
     assert!(!cleanup.get("removed_directory").as_bool());
     assert!(out.is_dir());
 }
+
+/// Regression (T091 fix-19): generated fixtures used to be closed without an
+/// fsync, leaving freshly written pages dirty so an immediate cold probe's
+/// POSIX_FADV_DONTNEED could not evict them. Every generated data file and
+/// metadata file must be fsynced before publication.
+#[test]
+fn t091_generated_fixtures_are_fsynced_before_cold_eviction() {
+    let scratch = TempDir::new("fsync");
+    let out = scratch.path().join("synced-out");
+    let script = r#"
+import contextlib
+import importlib.util
+import io
+import os
+import sys
+from pathlib import Path
+
+generator_path, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("rustpad_fixture_generate", generator_path)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+synced = []
+real_fsync = os.fsync
+
+def recording_fsync(fd):
+    try:
+        target = os.path.realpath(os.readlink(f"/proc/self/fd/{fd}"))
+    except OSError:
+        target = ""
+    synced.append(Path(target).name)
+    return real_fsync(fd)
+
+module.os.fsync = recording_fsync
+with contextlib.redirect_stdout(io.StringIO()):
+    rc = module.main([
+        "--recipe", "all", "--size", "4096", "--out", str(out_dir),
+        "--free-bytes", "999999999",
+    ])
+assert rc == 0, rc
+expected = [
+    "short_lines.txt", "giant_json.json", "mixed_utf8.txt",
+    "live.log", "live.plan.json", ".rustpad-fixtures.json",
+]
+missing = [name for name in expected if name not in synced]
+assert not missing, f"generated files were not fsynced: {missing}; synced={synced}"
+for name in expected:
+    assert (out_dir / name).is_file(), out_dir / name
+print("ok")
+"#;
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(generator_path())
+        .arg(&out)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("failed to invoke python3");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok",
+        "fixture fsync check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

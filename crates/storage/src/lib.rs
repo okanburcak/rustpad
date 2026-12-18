@@ -206,6 +206,12 @@ impl From<std::io::Error> for StorageError {
 /// Implemented by `files` for the real filesystem. A failed save must leave
 /// the existing file intact and the caller keeps the document dirty.
 pub trait FileStore {
+    /// Whether paths refer to real local files and can be inspected with a
+    /// bounded descriptor read. Virtual stores retain their own read semantics.
+    fn is_local_filesystem(&self) -> bool {
+        false
+    }
+
     fn load(&self, path: &Path) -> Result<LoadedText, StorageError>;
     fn save(&self, path: &Path, text: &str, format: FileFormat) -> Result<(), StorageError>;
 

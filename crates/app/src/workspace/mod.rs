@@ -5,8 +5,9 @@
 //!   safeguards; skips special files; detects symlink loops; supports hidden
 //!   files and synchronous reveal for tests/tools.
 //! * [`panel`] is the live GTK collapsible side panel. Directory expansion runs
-//!   on a background worker and results are applied on the GTK thread, so a
-//!   large directory never freezes the window. Refresh, reveal-active-file,
+//!   through the shared bounded [`crate::jobs::JobScheduler`] and results are
+//!   applied on the GTK thread, so a large directory never freezes the window
+//!   or creates a thread per directory. Refresh, reveal-active-file,
 //!   hidden-files toggle and open-in-tab actions are exposed as methods.
 //! * [`wiring`] optionally installs the panel and its `win.workspace-*` actions
 //!   into the real [`crate::shell::Shell`] without editing shared wiring.
@@ -20,9 +21,10 @@ pub mod panel;
 pub mod wiring;
 
 pub use model::{
-    check_openable, list_directory, normalize_absolute, DirectoryEntry, DirectoryListing,
-    EntryKind, EnumerationOptions, FolderModel, VisibleRow, WorkspaceError, WorkspaceModel,
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_SCANNED_ENTRIES, DEFAULT_MAX_VISIBLE_ROWS,
+    check_openable, list_directory, list_directory_cancellable, normalize_absolute, DirectoryEntry,
+    DirectoryListing, EntryKind, EnumerationOptions, FolderModel, VisibleRow, WorkspaceError,
+    WorkspaceModel, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_SCANNED_ENTRIES,
+    DEFAULT_MAX_VISIBLE_ROWS,
 };
 pub use panel::{OpenCallback, WorkspacePanel};
 pub use wiring::{

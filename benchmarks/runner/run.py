@@ -10,8 +10,11 @@ a desktop session) without linking a benchmark-only mode into the product:
 * idle RSS and peak RSS come from ``/proc/<pid>/status`` (VmRSS / VmHWM);
 * UI latency is the delay from an injected ``a`` key until the first changed
   frame (the character is removed again before the next sample);
-* search speed is the delay from ``Return`` in the real Ctrl+F find panel until
-  the first changed frame (the next match is selected/scrolled into view).
+* search speed positively verifies the configured query in the real Find
+  input through the X11 PRIMARY selection, starts Find Next with the
+  non-editing ``F3`` key, and ends only when the document region repaints with
+  a real selected match (also observed through PRIMARY), never on editor typing
+  or unrelated chrome/status repaints.
 
 Only the Python standard library is used.  ``benchmarks/runner/recipe.json``
 holds fixture sizes, measurement settings and targets so baseline and release
@@ -53,7 +56,20 @@ sys.dont_write_bytecode = True
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from x11 import X11Client, X11Error, frame_colors, frame_diff  # noqa: E402
+from x11 import (  # noqa: E402
+    DOCUMENT_REGION,
+    EMPTY_EDITOR_TOLERANCE_CELLS,
+    MIN_DOCUMENT_CELLS_PER_ROW,
+    MIN_DOCUMENT_COLORS,
+    MIN_DOCUMENT_ROWS,
+    X11Client,
+    X11Error,
+    document_painted,
+    frame_colors,
+    frame_diff,
+    frame_region_diff,
+    shows_empty_editor,
+)
 
 METRIC_ORDER = [
     "launch_to_first_input_ms",
@@ -80,9 +96,12 @@ METRIC_METHOD = {
         "differs from the pre-input frame by at least 2 sampled pixel cells."
     ),
     "time_to_first_editable_frame_ms": (
-        "Wall clock from spawning the rustpad process until the mapped window "
-        "first shows a painted, non-uniform frame (then the configured settle "
-        "period elapses before idle/input measurements)."
+        "Wall clock from spawning the rustpad process until the mapped window, "
+        "titled with the fixture name, first shows drawn document text: the "
+        "document area (window chrome, tab strip, status bar and scrollbar "
+        "excluded) differs from a settled empty-editor reference frame of the "
+        "same binary and window size on at least 12 sampled rows. The "
+        "configured settle period then elapses before idle/input measurements."
     ),
     "idle_rss_kib": (
         "Process VmRSS from /proc/<pid>/status after the first editable frame, "
@@ -91,14 +110,17 @@ METRIC_METHOD = {
     "ui_latency_ms": (
         "Per iteration: time from injecting an editor 'a' key until the first "
         "changed sampled frame; the key is then removed with BackSpace and the "
-        "frame settled before the next iteration. Samples from all launches in "
-        "the mode are aggregated."
+        "frame settled before the next iteration. Fixtures above the default "
+        "8 MiB viewer threshold instead inject Page_Down in the read-only "
+        "large-file viewer (or a baseline editor viewport) and restore with "
+        "Page_Up. Samples from all launches in the mode are aggregated."
     ),
     "search_speed_ms": (
-        "With the real Ctrl+F panel open and the configured query typed, time "
-        "from pressing Return (Find Next) until the first changed sampled frame "
-        "as the next match is selected/scrolled into view. Samples from all "
-        "launches in the mode are aggregated."
+        "With the search query verified in the Find input, time from F3 "
+        "(Find Next) to a changed document frame with a selected match. "
+        "The editor reports the match through X11 PRIMARY; the read-only "
+        "viewer confirms it after GTK paints the selection. Samples from "
+        "all launches in the mode are aggregated."
     ),
     "peak_rss_kib": (
         "Kernel-reported process peak resident set size VmHWM from "
@@ -107,7 +129,35 @@ METRIC_METHOD = {
 }
 
 MIN_FRAME_DIFF_CELLS = 2
-SEARCH_KEY = "Return"
+# The empty-editor reference frame must stay unchanged this long.
+REFERENCE_STABLE_MS = 250
+# Non-editing Find Next inside the open Find dialog or the viewer search bar.
+SEARCH_KEY = "F3"
+SEARCH_MATCH_DIFF_CELLS = 2
+# Pixel-grid regions that contain the painted document and exclude the window
+# chrome/title (above), the status area (below) and, while the Find panel or
+# viewer search labels are open, their own text changes.
+SEARCH_REGION_EDITOR = (0.11, 0.67, 0.02, 0.94)
+# Bound for a single X11 PRIMARY conversion; setup retries share the recipe
+# timeout instead of adding an unbounded wait.
+PRIMARY_READ_TIMEOUT_MS = 250
+FIND_PANEL_REGION = (0.65, 0.94, 0.02, 0.90)
+FIND_PANEL_DIFF_CELLS = 100
+FIND_OPEN_RETRY_SECONDS = 0.25
+# Fixtures larger than the default v0.6 read-only large-file viewer threshold
+# open in that viewer instead of an editable GtkSourceView. The viewer has no
+# edit surface, so UI latency is measured with bounded page scrolling (which
+# also moves an ordinary editor's viewport on baseline builds).
+DEFAULT_LARGE_VIEW_BYTES = 8 * 1024 * 1024
+VIEWER_SCROLL_KEY = "Page_Down"
+VIEWER_SCROLL_BACK_KEY = "Page_Up"
+# The read-only viewer publishes its search lifecycle through this environment
+# variable (see crates/app/src/wiring/performance/large.rs). Running is written
+# before the scanning repaint and terminal states after the result repaint; a
+# baseline editor build ignores the variable, so its first changed frame is
+# still the synchronous Find result.
+SEARCH_STATUS_ENV = "RUSTPAD_LARGE_SEARCH_STATUS_OUT"
+SEARCH_ERROR_STATES = frozenset({"cancelled", "failed", "no_match", "unsupported"})
 
 
 class BenchError(RuntimeError):
@@ -480,11 +530,21 @@ def launch_environment(profile: Path, settings: dict) -> dict:
 
 
 def evict_file_cache(path: Path) -> bool:
-    """Best-effort POSIX_FADV_DONTNEED on a cold sample input."""
+    """Flush a cold sample input to disk, then advise POSIX_FADV_DONTNEED.
+
+    POSIX_FADV_DONTNEED cannot drop pages that are still dirty in the page
+    cache (for example a fixture just written by generate.py or this process),
+    so fsync the read-only descriptor before advising eviction. Both run.py and
+    open_window.py use this one shared helper so cold samples are identical.
+    """
     try:
         advice = getattr(os, "POSIX_FADV_DONTNEED", 4)
         descriptor = os.open(path, os.O_RDONLY)
         try:
+            try:
+                os.fsync(descriptor)
+            except (AttributeError, OSError):
+                return False
             os.posix_fadvise(descriptor, 0, 0, advice)
         finally:
             os.close(descriptor)
@@ -537,8 +597,14 @@ def wait_window(
         window = client.find_window_now(pid, settings["window_title"])
         # An asynchronous launch may map a blank untitled buffer before its
         # requested document loads. Time the named fixture, and send input
-        # only after the open has installed it in the tab.
-        if window and client._window_title(window).startswith(f"{document_name} - "):
+        # only after the open has installed it in the tab. Require the window
+        # to belong to the spawned process so a stale RustPad window with the
+        # same fixture title from another process is never timed or focused.
+        if (
+            window
+            and client._window_pid(window) == process.pid
+            and client._window_title(window).startswith(f"{document_name} - ")
+        ):
             return window
         code = process.poll()
         if code is not None:
@@ -585,20 +651,364 @@ def wait_frame_change(
         time.sleep(poll)
 
 
-def capture_stable(client: X11Client, window: int, process: subprocess.Popen, settings: dict):
+def wait_frame_change_optional(
+    client: X11Client,
+    window: int,
+    before,
+    process: subprocess.Popen,
+    settings: dict,
+    description: str,
+    probe_ms: int,
+):
+    """Wait up to ``probe_ms`` for a frame change; return None on timeout.
+
+    Process exit is still a hard failure. Used where focusing an already
+    visible control (the large-file viewer's search entry) may not repaint the
+    sampled grid but the control is still ready for input.
+    """
+    timeout = probe_ms / 1000.0
+    poll = settings["poll_ms"] / 1000.0
+    deadline = time.monotonic() + timeout
+    while True:
+        frame = client.capture_grid(window)
+        if frame is not None and frame_diff(before, frame) >= MIN_FRAME_DIFF_CELLS:
+            return frame
+        code = process.poll()
+        if code is not None:
+            raise BenchError(
+                f"rustpad exited with status {code} while waiting for {description}"
+            )
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(poll)
+
+
+def read_search_status(path: Path):
+    """Read the viewer-published search state key, or ``None`` if absent."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return text.strip() or None
+
+
+def search_match_painted(before, frame, region) -> bool:
+    """True when ``frame`` changes painted document cells vs ``before``.
+
+    Restricting the diff to the document region rejects editor typing in a
+    status line, dialog chrome, title/tab updates and unrelated panel repaints.
+    """
+    return (
+        frame is not None
+        and frame_region_diff(before, frame, region) >= SEARCH_MATCH_DIFF_CELLS
+    )
+
+
+def primary_matches_query(client: X11Client, query: str, timeout_ms: int) -> bool:
+    """True when X11 PRIMARY currently contains exactly the search query."""
+    max_bytes = max(4096, len(query.encode("utf-8")) + 128)
+    observed = client.read_primary_text(timeout_ms=timeout_ms, max_bytes=max_bytes)
+    return observed == query
+
+
+def verify_search_result(
+    client: X11Client,
+    before,
+    frame,
+    query: str,
+    region,
+    timeout_ms: int = PRIMARY_READ_TIMEOUT_MS,
+) -> bool:
+    """Require both a document-region repaint and a selected query match."""
+    if not search_match_painted(before, frame, region):
+        return False
+    return primary_matches_query(client, query, timeout_ms)
+
+
+def prepare_search_query(
+    client: X11Client,
+    window: int,
+    process: subprocess.Popen,
+    settings: dict,
+    query: str,
+    viewer_active: bool = False,
+) -> int:
+    """Wait for Find controls before typing, then verify the exact input."""
+    poll = settings["poll_ms"] / 1000.0
+    deadline = time.monotonic() + settings["timeout_ms"] / 1000.0
+    before = client.capture_grid(window)
+    if before is None:
+        raise BenchError("window disappeared before opening Find")
+    attempts = 0
+    next_find_key = 0.0
+
+    # Early startup can receive Ctrl+F before Find is ready. Only repeat the
+    # non-editing shortcut. The read-only viewer's Find bar is already mounted
+    # when it has published its idle status.
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise BenchError("timed out waiting for the Find panel to appear")
+        if process.poll() is not None:
+            raise BenchError("rustpad exited while opening Find")
+        if attempts:
+            frame = client.capture_grid(window)
+            if frame_region_diff(before, frame, FIND_PANEL_REGION) >= FIND_PANEL_DIFF_CELLS:
+                break
+        if now >= next_find_key:
+            client.send_key("f", ctrl=True)
+            attempts += 1
+            if viewer_active:
+                break
+            next_find_key = now + FIND_OPEN_RETRY_SECONDS
+        time.sleep(poll)
+
+    client.send_text(query)
+    client.send_key("a", ctrl=True)
+    while True:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise BenchError(f"could not verify query {query!r} in the Find input")
+        if process.poll() is not None:
+            raise BenchError("rustpad exited while verifying the Find input")
+        if primary_matches_query(client, query, min(PRIMARY_READ_TIMEOUT_MS, remaining_ms)):
+            break
+        time.sleep(poll)
+
+    client.send_key("End")
+    while True:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise BenchError("the Find input still owns the setup selection")
+        if process.poll() is not None:
+            raise BenchError("rustpad exited while collapsing the Find input selection")
+        if not primary_matches_query(client, query, min(PRIMARY_READ_TIMEOUT_MS, remaining_ms)):
+            return attempts
+        time.sleep(poll)
+
+
+def wait_search_result_frame(
+    client: X11Client,
+    window: int,
+    before,
+    process: subprocess.Popen,
+    settings: dict,
+    region,
+    query: str,
+):
+    """Wait for a real selected match painted in the document region.
+
+    Returns ``(frame, frame_captured_at)``. A changed chrome/status frame or a
+    document edit without a selected query match in PRIMARY cannot complete
+    the measurement.
+    """
     timeout = settings["timeout_ms"] / 1000.0
     poll = settings["poll_ms"] / 1000.0
     deadline = time.monotonic() + timeout
     while True:
         frame = client.capture_grid(window)
-        if frame is not None and frame_colors(frame) >= 2:
+        frame_at = time.perf_counter()
+        remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        if verify_search_result(
+            client, before, frame, query, region, min(PRIMARY_READ_TIMEOUT_MS, remaining_ms)
+        ):
+            return frame, frame_at
+        code = process.poll()
+        if code is not None:
+            raise BenchError(
+                f"rustpad exited with status {code} while waiting for search result frame"
+            )
+        if time.monotonic() >= deadline:
+            raise BenchError(
+                f"timed out after {settings['timeout_ms']} ms waiting for a painted "
+                "selected search match"
+            )
+        time.sleep(poll)
+
+
+def wait_large_search_result(
+    client: X11Client,
+    window: int,
+    before,
+    process: subprocess.Popen,
+    settings: dict,
+    status_path: Path,
+    description: str,
+    done_status="complete",
+):
+    """Wait for the required viewer state and a changed result frame.
+
+    The viewer publishes the terminal state after GTK paints it, so the
+    synchronous Searching repaint cannot complete a sample. Find Next
+    requires the selected state, which also confirms a painted match.
+    """
+    timeout = settings["timeout_ms"] / 1000.0
+    poll = settings["poll_ms"] / 1000.0
+    deadline = time.monotonic() + timeout
+    while True:
+        status = read_search_status(status_path)
+        if status in SEARCH_ERROR_STATES:
+            raise BenchError(f"large-file viewer search {status} while waiting for {description}")
+        frame = client.capture_grid(window)
+        if (
+            status == done_status
+            and frame is not None
+            and frame_diff(before, frame) >= MIN_FRAME_DIFF_CELLS
+        ):
+            return frame
+        code = process.poll()
+        if code is not None:
+            raise BenchError(
+                f"rustpad exited with status {code} while waiting for {description}"
+            )
+        if time.monotonic() >= deadline:
+            raise BenchError(
+                f"timed out after {settings['timeout_ms']} ms waiting for {description} (viewer state: {status!r})"
+            )
+        time.sleep(poll)
+
+
+def document_check_description() -> dict:
+    """Describe the drawn-document check recorded in every report."""
+    top, bottom, left, right = DOCUMENT_REGION
+    return {
+        "reference": (
+            "settled empty-editor frame of the same binary, launched untimed "
+            f"with no file and unchanged for {REFERENCE_STABLE_MS} ms"
+        ),
+        "region": {"top": top, "bottom": bottom, "left": left, "right": right},
+        "document_rule": (
+            f"at least {MIN_DOCUMENT_ROWS} sampled rows of the document region "
+            f"each have at least {MIN_DOCUMENT_CELLS_PER_ROW} cells that differ "
+            f"from the reference, the changed cells carry at least "
+            f"{MIN_DOCUMENT_COLORS} distinct pixel values (drawn text, not a "
+            "plain background change), at the reference window size"
+        ),
+        "empty_rule": (
+            "the bare startup entry ends when the document region matches the "
+            f"reference (within {EMPTY_EDITOR_TOLERANCE_CELLS} cells)"
+        ),
+    }
+
+
+def capture_empty_reference(
+    client: X11Client,
+    binary: Path,
+    work_dir: Path,
+    settings: dict,
+    label: str = "empty-reference",
+) -> dict:
+    """Capture the settled empty-editor frame of ``binary`` (untimed).
+
+    The binary is launched with no file argument in a fresh private profile.
+    The reference is the first frame (with at least two sampled colours) that
+    stays unchanged, at the same window size, for ``REFERENCE_STABLE_MS``.
+    Document-area checks compare timed samples against this frame so window
+    chrome and the window title alone can never complete a sample.
+    """
+    timeout = settings["timeout_ms"] / 1000.0
+    poll = settings["poll_ms"] / 1000.0
+    stderr_path = work_dir / "logs" / f"{label}-stderr.log"
+    stderr_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    profile = create_profile(work_dir, label)
+    env = launch_environment(profile, settings)
+    with stderr_path.open("wb") as stderr_handle:
+        process = subprocess.Popen(
+            [str(binary)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_handle,
+            close_fds=True,
+        )
+        try:
+            deadline = time.monotonic() + timeout
+            candidate = None
+            candidate_at = 0.0
+            while True:
+                now = time.monotonic()
+                window = client.find_window_now(process.pid, settings["window_title"])
+                if (
+                    window
+                    and client._window_pid(window) == process.pid
+                    and client._window_title(window).endswith("RustPad")
+                ):
+                    size = client.window_size(window)
+                    frame = client.capture_grid(window)
+                    if size is not None and frame is not None and frame_colors(frame) >= 2:
+                        if candidate is not None and candidate == (size, frame):
+                            if now - candidate_at >= REFERENCE_STABLE_MS / 1000.0:
+                                return {"frame": frame, "size": size}
+                        else:
+                            candidate = (size, frame)
+                            candidate_at = now
+                code = process.poll()
+                if code is not None:
+                    message = (
+                        f"rustpad exited with status {code} before presenting the "
+                        "empty-editor reference frame"
+                    )
+                    tail = stderr_tail(stderr_path)
+                    if tail:
+                        message += f": {tail}"
+                    raise BenchError(message)
+                if now >= deadline:
+                    raise BenchError(
+                        "timed out waiting for a settled empty-editor reference frame "
+                        f"({settings['timeout_ms']} ms)"
+                    )
+                time.sleep(poll)
+        except X11Error as error:
+            raise BenchError(f"X11 measurement failed: {error}") from error
+        finally:
+            terminate_process(process)
+
+
+def document_frame_ready(client: X11Client, window: int, reference: dict, expect_document: bool):
+    """Return the captured frame when its document area is drawn, else ``None``.
+
+    ``expect_document`` requires drawn document content that the empty editor
+    does not show; otherwise the frame must show the settled empty editor. The
+    window must have the reference's size so the sampled grids line up.
+    """
+    if client.window_size(window) != tuple(reference["size"]):
+        return None
+    frame = client.capture_grid(window)
+    if frame is None:
+        return None
+    if expect_document:
+        return frame if document_painted(frame, reference["frame"]) else None
+    return frame if shows_empty_editor(frame, reference["frame"]) else None
+
+
+def capture_stable(
+    client: X11Client,
+    window: int,
+    process: subprocess.Popen,
+    settings: dict,
+    reference: dict,
+):
+    """Wait until the document area shows the opened fixture's drawn text."""
+    timeout = settings["timeout_ms"] / 1000.0
+    poll = settings["poll_ms"] / 1000.0
+    deadline = time.monotonic() + timeout
+    while True:
+        frame = document_frame_ready(client, window, reference, expect_document=True)
+        if frame is not None:
             return frame
         if process.poll() is not None:
             raise BenchError("rustpad exited before presenting an editable frame")
         if time.monotonic() >= deadline:
+            size = client.window_size(window)
+            detail = (
+                f"; window size {size} differs from the empty-editor reference "
+                f"{tuple(reference['size'])}"
+                if size is not None and size != tuple(reference["size"])
+                else ""
+            )
             raise BenchError(
-                "timed out waiting for the first editable frame "
-                f"({settings['timeout_ms']} ms)"
+                "timed out waiting for the first editable frame with drawn document "
+                f"text ({settings['timeout_ms']} ms){detail}"
             )
         time.sleep(poll)
 
@@ -611,13 +1021,21 @@ def measure_sample(
     settings: dict,
     tag: str,
     work_dir: Path,
+    large_view: bool = False,
+    reference: dict | None = None,
 ):
+    if reference is None:
+        raise BenchError(
+            "internal error: measure_sample needs the empty-editor reference frame"
+        )
     stderr_path = work_dir / "logs" / f"{tag}-stderr.log"
     stderr_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    search_status_path = work_dir / "logs" / f"{tag}-search-status.txt"
     stderr_handle = stderr_path.open("wb")
     process = None
     try:
         env = launch_environment(profile, settings)
+        env[SEARCH_STATUS_ENV] = str(search_status_path)
         started = time.perf_counter()
         process = subprocess.Popen(
             [str(binary), str(fixture_path)],
@@ -630,7 +1048,7 @@ def measure_sample(
         pid = process.pid
         window = wait_window(client, process, pid, settings, stderr_path, fixture_path.name)
         client.focus(window)
-        first_frame = capture_stable(client, window, process, settings)
+        first_frame = capture_stable(client, window, process, settings, reference)
         first_frame_at = time.perf_counter()
         if frame_colors(first_frame) < 2:
             raise BenchError("window mapped but its frame is blank/uniform")
@@ -649,49 +1067,56 @@ def measure_sample(
             if before is None:
                 raise BenchError("window disappeared before UI latency measurement")
             send_at = time.perf_counter()
-            client.send_key("a")
+            if large_view:
+                client.send_key(VIEWER_SCROLL_KEY)
+            else:
+                client.send_key("a")
             after = wait_frame_change(
                 client,
                 window,
                 before,
                 process,
                 settings,
-                "first input frame" if iteration == 0 else "UI latency frame",
+                (
+                    "first viewer scroll frame"
+                    if large_view and iteration == 0
+                    else "viewer scroll frame"
+                    if large_view
+                    else "first input frame"
+                    if iteration == 0
+                    else "UI latency frame"
+                ),
             )
             rendered_at = time.perf_counter()
             if launch_to_first_input is None:
                 launch_to_first_input = (rendered_at - started) * 1000.0
             ui_latencies.append((rendered_at - send_at) * 1000.0)
-            client.send_key("BackSpace")
-            # Wait for deletion to render so the next iteration starts from a
-            # settled frame; this time is not part of the latency sample.
+            if large_view:
+                client.send_key(VIEWER_SCROLL_BACK_KEY)
+            else:
+                client.send_key("BackSpace")
+            # Wait for the edit deletion or scroll restore to render so the
+            # next iteration starts from a settled frame; this time is not
+            # part of the latency sample.
             wait_frame_change(
                 client,
                 window,
                 after,
                 process,
                 settings,
-                "UI erase frame",
+                "viewer scroll restore frame" if large_view else "UI erase frame",
             )
             if settle > 0:
                 time.sleep(settle)
 
-        # Search workflow through the real Ctrl+F dialog.
-        before_open = client.capture_grid(window)
-        if before_open is None:
-            raise BenchError("window disappeared before search measurement")
-        client.send_key("f", ctrl=True)
-        wait_frame_change(
-            client,
-            window,
-            before_open,
-            process,
-            settings,
-            "Find dialog frame",
+        # The viewer publishes its initial idle state when it opens (only when
+        # the automation env var is set). Its presence distinguishes the
+        # viewer completion hook from a baseline editor build on a large file.
+        viewer_active = large_view and read_search_status(search_status_path) is not None
+
+        setup_attempts = prepare_search_query(
+            client, window, process, settings, settings["query"], viewer_active
         )
-        if settle > 0:
-            time.sleep(settle)
-        client.send_text(settings["query"])
         if settle > 0:
             time.sleep(settle)
         search_samples = []
@@ -699,17 +1124,38 @@ def measure_sample(
             before_search = client.capture_grid(window)
             if before_search is None:
                 raise BenchError("window disappeared before search measurement")
+            try:
+                search_status_path.unlink()
+            except FileNotFoundError:
+                pass
             send_at = time.perf_counter()
             client.send_key(SEARCH_KEY)
-            wait_frame_change(
-                client,
-                window,
-                before_search,
-                process,
-                settings,
-                "search result frame" if iteration == 0 else "next search result frame",
+            description = (
+                "search result frame" if iteration == 0 else "next search result frame"
             )
-            search_samples.append((time.perf_counter() - send_at) * 1000.0)
+            if viewer_active:
+                wait_large_search_result(
+                    client,
+                    window,
+                    before_search,
+                    process,
+                    settings,
+                    search_status_path,
+                    description,
+                    done_status="selected",
+                )
+                rendered_at = time.perf_counter()
+            else:
+                _, rendered_at = wait_search_result_frame(
+                    client,
+                    window,
+                    before_search,
+                    process,
+                    settings,
+                    SEARCH_REGION_EDITOR,
+                    settings["query"],
+                )
+            search_samples.append((rendered_at - send_at) * 1000.0)
             if settle > 0:
                 time.sleep(settle)
 
@@ -721,6 +1167,8 @@ def measure_sample(
             "peak_rss_kib": peak_rss_kib,
             "ui_latency_ms": ui_latencies,
             "search_speed_ms": search_samples,
+            "search_setup_attempts": setup_attempts,
+            "search_completion": "viewer_after_paint" if viewer_active else "editor_frame",
         }
     except BenchError:
         raise
@@ -764,12 +1212,18 @@ def run_mode(
     fixture_source: Path | None,
     work_dir: Path,
     settings: dict,
+    reference: dict | None = None,
 ):
+    if reference is None:
+        reference = capture_empty_reference(
+            client, binary, work_dir, settings, f"empty-reference-{mode}"
+        )
     query = settings["query"]
     records = []
     cold_fixture_ok = True
     cold_binary_ok = True
     warm_fixture_path = None
+    large_view = len(fixture_bytes) > DEFAULT_LARGE_VIEW_BYTES
 
     if mode == "cold":
         # Every cold sample gets a fresh fixture copy and fresh profile; the
@@ -779,11 +1233,6 @@ def run_mode(
             sample_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
             fixture_copy = sample_dir / "fixture.txt"
             fixture_copy.write_bytes(fixture_bytes)
-            try:
-                with fixture_copy.open("rb") as handle:
-                    os.fsync(handle.fileno())
-            except OSError:
-                pass
             fixture_evicted = evict_file_cache(fixture_copy)
             binary_evicted = evict_file_cache(binary)
             cold_fixture_ok = cold_fixture_ok and fixture_evicted
@@ -797,6 +1246,8 @@ def run_mode(
                 settings,
                 f"cold-{index}",
                 work_dir,
+                large_view,
+                reference,
             )
             records.append(record)
 
@@ -815,6 +1266,8 @@ def run_mode(
                 settings,
                 f"warmup-{warmup_index}",
                 work_dir,
+                large_view,
+                reference,
             )
         for index in range(settings["samples"]):
             profile = create_profile(work_dir, f"warm-{index}")
@@ -826,6 +1279,8 @@ def run_mode(
                 settings,
                 f"warm-{index}",
                 work_dir,
+                large_view,
+                reference,
             )
             records.append(record)
 
@@ -862,7 +1317,7 @@ def run_mode(
         "cache_state": (
             {
                 "eviction": (
-                    "fresh profile and fixture copy per sample; "
+                    "fresh profile and fixture copy per sample; fsync then "
                     "posix_fadvise(POSIX_FADV_DONTNEED) on binary and fixture "
                     "copy before each launch"
                 ),
@@ -971,6 +1426,7 @@ def render_markdown(report: dict) -> str:
         "lines",
         "query",
         "query_matches",
+        "ui_interaction",
     ]:
         lines.append(f"| {key} | {report['fixture'].get(key)} |")
     lines.append("")
@@ -1141,6 +1597,12 @@ def build_report(
             else generate_fixture(fixture_metadata["definition"], settings["query"])
         )
         fixture_source = Path(fixture_metadata["path"]) if fixture_metadata["path"] else None
+        fixture_metadata = dict(fixture_metadata)
+        fixture_metadata["ui_interaction"] = (
+            "page_scroll"
+            if len(fixture_bytes) > DEFAULT_LARGE_VIEW_BYTES
+            else "edit_key"
+        )
         work_dir = output_dir / ".work"
         work_dir.mkdir(mode=0o700, exist_ok=True)
         if args.output_dir:
@@ -1150,6 +1612,9 @@ def build_report(
                 pass
         sections = {}
         try:
+            # One untimed empty-editor reference per binary; every timed
+            # first-frame sample must differ from it in the document area.
+            reference = capture_empty_reference(client, binary, work_dir, settings)
             for mode in modes:
                 sections[mode] = run_mode(
                     mode,
@@ -1159,6 +1624,7 @@ def build_report(
                     fixture_source,
                     work_dir,
                     settings,
+                    reference,
                 )
         finally:
             if args.output_dir:
@@ -1196,7 +1662,7 @@ def build_report(
             "display": display,
             "cache": {
                 "cold": {
-                    "eviction": "posix_fadvise(POSIX_FADV_DONTNEED) on binary and fresh fixture copy before each launch; fresh private profile per sample",
+                    "eviction": "fsync then posix_fadvise(POSIX_FADV_DONTNEED) on binary and fresh fixture copy before each launch; fresh private profile per sample",
                     "shared_libraries": "not evicted (unprivileged)",
                 },
                 "warm": {
@@ -1216,6 +1682,28 @@ def build_report(
                     f"requires at least {MIN_FRAME_DIFF_CELLS} changed cells; "
                     "cursor blink and animations are disabled in the private profile"
                 ),
+                "document_check": document_check_description(),
+                "search_check": {
+                    "setup": (
+                        "Ctrl+F retries within the recipe timeout if the editor "
+                        "Find panel has not appeared; the viewer's Find bar is "
+                        "already mounted. Ctrl+A and an exact X11 PRIMARY read "
+                        "confirm the entered query. End clears that selection."
+                    ),
+                    "activation": "non-editing F3 (Find Next)",
+                    "match_rule": (
+                        f"the editor repaints at least {SEARCH_MATCH_DIFF_CELLS} "
+                        "sampled document cells and its X11 PRIMARY selection "
+                        "matches the query. The viewer has a changed result frame "
+                        "and confirms the selected match from GTK's after-paint phase."
+                    ),
+                    "editor_region": {
+                        "top": SEARCH_REGION_EDITOR[0],
+                        "bottom": SEARCH_REGION_EDITOR[1],
+                        "left": SEARCH_REGION_EDITOR[2],
+                        "right": SEARCH_REGION_EDITOR[3],
+                    },
+                },
                 "input": (
                     "XTestFakeKeyEvent when libXtst is available, otherwise "
                     "XSendEvent key events; recorded in display.input_backend"

@@ -32,7 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use crate::{files::encode_checked, FileFormat, StorageError};
+use crate::files::{encode_checked, observed_oversized_length, open_regular_nonblocking};
+use crate::{FileFormat, StorageError};
 
 /// Stable identity of a file on filesystems that expose one (device + inode on
 /// Unix). Atomic replacement changes this identity even when the path stays the
@@ -50,6 +51,24 @@ pub struct FileVersion {
     pub modified: Option<SystemTime>,
     pub digest: u64,
     pub identity: Option<FileIdentity>,
+}
+
+impl FileVersion {
+    /// The version described by bytes that were already read from a
+    /// descriptor with the given metadata. Performs no I/O, so a background
+    /// open can compute the watcher baseline off the UI thread.
+    pub fn of_loaded_bytes(
+        bytes: &[u8],
+        modified: Option<SystemTime>,
+        identity: Option<FileIdentity>,
+    ) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            modified,
+            digest: digest(bytes),
+            identity,
+        }
+    }
 }
 
 /// What happened to the watched path.
@@ -110,15 +129,34 @@ impl Snapshot {
     }
 
     fn capture(path: &Path) -> Self {
-        let Some((mut file, meta)) = open_regular_nonblocking(path) else {
-            return Self::missing();
+        Self::capture_within(path, None).unwrap_or_else(|_| Self::missing())
+    }
+
+    fn capture_bounded(path: &Path, limit: u64) -> Result<Self, u64> {
+        Self::capture_within(path, Some(limit))
+    }
+
+    fn capture_within(path: &Path, limit: Option<u64>) -> Result<Self, u64> {
+        let Some((mut file, meta)) = open_regular_nonblocking(path).ok() else {
+            return Ok(Self::missing());
         };
-        let Ok((len, digest)) = stream_digest(&mut file, None) else {
-            return Self::missing();
+        if let Some(limit) = limit {
+            if meta.len() > limit {
+                return Err(meta.len());
+            }
+        }
+        let stream_limit = limit.map(|limit| limit.saturating_add(1));
+        let Ok((len, digest)) = stream_digest(&mut file, stream_limit) else {
+            return Ok(Self::missing());
         };
+        if let Some(limit) = limit {
+            if len > limit {
+                return Err(observed_oversized_length(&file, meta.len().max(len)));
+            }
+        }
         let modified = meta.modified().ok();
         let identity = identity_of(&meta);
-        Self {
+        Ok(Self {
             exists: true,
             version: Some(FileVersion {
                 len,
@@ -126,7 +164,7 @@ impl Snapshot {
                 digest,
                 identity,
             }),
-        }
+        })
     }
 }
 
@@ -170,56 +208,6 @@ fn digest(bytes: &[u8]) -> u64 {
     fnv_update(FNV_OFFSET, bytes)
 }
 
-/// Open a path read-only with `O_NONBLOCK` and inspect the opened descriptor.
-///
-/// Checking the pathname with `metadata` before reading can race with an
-/// atomic swap that replaces a regular file with a FIFO: opening the FIFO
-/// without `O_NONBLOCK` would then block the UI. Inspecting the descriptor
-/// after a non-blocking open closes that race; non-regular files are rejected.
-fn open_regular_nonblocking(path: &Path) -> Option<(fs::File, fs::Metadata)> {
-    let file = open_nonblocking(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    Some((file, meta))
-}
-
-fn open_nonblocking(path: &Path) -> io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        const O_NONBLOCK: i32 = 0x0004;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        )))]
-        const O_NONBLOCK: i32 = 0;
-
-        options.custom_flags(O_NONBLOCK);
-    }
-    options.open(path)
-}
-
 /// Stream a full file or only its first `limit` bytes through a fixed-size
 /// buffer. Returns `(bytes read, digest)`.
 fn stream_digest(file: &mut fs::File, limit: Option<u64>) -> io::Result<(u64, u64)> {
@@ -251,7 +239,7 @@ fn stream_digest(file: &mut fs::File, limit: Option<u64>) -> io::Result<(u64, u6
 /// Verify that the file's first `prefix_len` bytes still match `prefix_digest`,
 /// streaming only the prefix instead of allocating the whole file.
 fn prefix_matches(path: &Path, prefix_len: u64, prefix_digest: u64, total_len: u64) -> bool {
-    let Some((mut file, meta)) = open_regular_nonblocking(path) else {
+    let Some((mut file, meta)) = open_regular_nonblocking(path).ok() else {
         return false;
     };
     if meta.len() != total_len {
@@ -309,15 +297,57 @@ impl FileWatcher {
     /// Start watching `path`. The current contents become the baseline, so no
     /// event is reported until the file changes.
     pub fn new(path: impl AsRef<Path>) -> Self {
-        let path = path.as_ref().to_path_buf();
-        let baseline = Snapshot::capture(&path);
+        let path = path.as_ref();
+        Self::with_baseline(path, Snapshot::capture(path))
+    }
+
+    /// Watch `path` with a baseline that was already captured (for example
+    /// by an asynchronous open worker from the bytes it decoded), without
+    /// reading the file again. A disk change after that capture is reported
+    /// by the next poll.
+    pub fn with_loaded_version(path: impl AsRef<Path>, version: FileVersion) -> Self {
+        Self::with_baseline(
+            path.as_ref(),
+            Snapshot {
+                exists: true,
+                version: Some(version),
+            },
+        )
+    }
+
+    /// Watch an acknowledged missing file without absorbing a replacement
+    /// that might already have appeared since it was observed.
+    pub fn with_missing_version(path: impl AsRef<Path>) -> Self {
+        Self::with_baseline(path.as_ref(), Snapshot::missing())
+    }
+
+    fn with_baseline(path: &Path, baseline: Snapshot) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
-                path,
+                path: path.to_path_buf(),
                 baseline,
                 pending_self_saves: VecDeque::new(),
             })),
         }
+    }
+
+    /// Replace the baseline of this (possibly shared) watcher with an
+    /// already captured version, without I/O. Pending self-save expectations
+    /// are cleared, as with [`Self::rebase_to_bytes`].
+    pub fn rebase_to_version(&self, version: FileVersion) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.baseline = Snapshot {
+            exists: true,
+            version: Some(version),
+        };
+        state.pending_self_saves.clear();
+    }
+
+    /// Record a missing version without inspecting the path again.
+    pub fn rebase_to_missing(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.baseline = Snapshot::missing();
+        state.pending_self_saves.clear();
     }
 
     pub fn path(&self) -> PathBuf {
@@ -355,14 +385,23 @@ impl FileWatcher {
     /// that change instead of silently absorbing it. Returns whether the disk
     /// currently matches `bytes`.
     pub fn rebase_to_bytes(&self, bytes: &[u8]) -> bool {
+        self.rebase_to_matching_bytes(bytes).is_some()
+    }
+
+    /// Like [`Self::rebase_to_bytes`], returning descriptor metadata only if
+    /// the file still matches the supplied bytes. A file that grew since the
+    /// editor read or wrote it is never hashed beyond the expected length.
+    pub fn rebase_to_matching_bytes(&self, bytes: &[u8]) -> Option<FileVersion> {
         let expected = ExpectedSave::from_bytes(bytes);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let current = Snapshot::capture(&state.path);
-        let matches = current
+        let current = Snapshot::capture_bounded(&state.path, expected.len)
+            .unwrap_or_else(|_| Snapshot::missing());
+        let matched = current
             .version
             .as_ref()
-            .is_some_and(|version| expected.matches(version));
-        state.baseline = if matches {
+            .filter(|version| expected.matches(version))
+            .cloned();
+        state.baseline = if matched.is_some() {
             current
         } else {
             Snapshot {
@@ -379,7 +418,7 @@ impl FileWatcher {
             }
         };
         state.pending_self_saves.clear();
-        matches
+        matched
     }
 
     /// Record the exact bytes the editor is about to write. A subsequent poll
@@ -452,11 +491,23 @@ impl FileWatcher {
     /// Check the watched path once. Returns at most one event per observed
     /// change and never reports the same state twice.
     pub fn poll(&self) -> Option<WatchEvent> {
+        self.poll_with_limit(None).ok().flatten()
+    }
+
+    /// Check the watched path once without reading more than `limit + 1`
+    /// bytes. If the opened file is larger than `limit` (or grows past it
+    /// while being read), returns `Err(observed_length)` without changing the
+    /// baseline or pending self-save expectations.
+    pub fn poll_bounded(&self, limit: u64) -> Result<Option<WatchEvent>, u64> {
+        self.poll_with_limit(Some(limit))
+    }
+
+    fn poll_with_limit(&self, limit: Option<u64>) -> Result<Option<WatchEvent>, u64> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let current = Snapshot::capture(&state.path);
+        let current = Snapshot::capture_within(&state.path, limit)?;
 
         if current == state.baseline {
-            return None;
+            return Ok(None);
         }
 
         // A self-save whose bytes match exactly is not an external update.
@@ -468,7 +519,7 @@ impl FileWatcher {
             {
                 state.baseline = current;
                 state.pending_self_saves.clear();
-                return None;
+                return Ok(None);
             }
         }
 
@@ -478,11 +529,11 @@ impl FileWatcher {
 
         let previous = std::mem::replace(&mut state.baseline, current.clone());
         let kind = classify(&state.path, &previous, &current);
-        Some(WatchEvent {
+        Ok(Some(WatchEvent {
             path: state.path.clone(),
             kind,
             version: current.version,
-        })
+        }))
     }
 }
 
@@ -857,5 +908,75 @@ mod tests {
             .is_err());
         fs::write(&other, b"external after bad text\n").unwrap();
         assert!(watcher.poll().is_some());
+    }
+
+    #[test]
+    fn t055_poll_bounded_reports_oversized_length_and_keeps_baseline() {
+        let scratch = Scratch::new("poll-bounded");
+        let path = scratch.path("growth.log");
+        fs::write(&path, b"base\n").unwrap();
+        let watcher = FileWatcher::new(&path);
+        assert_eq!(watcher.poll_bounded(16), Ok(None));
+
+        let mut grown = b"base\n".to_vec();
+        grown.extend_from_slice(&[b'x'; 20]);
+        fs::write(&path, &grown).unwrap();
+        let observed = grown.len() as u64;
+        assert_eq!(watcher.poll_bounded(16), Err(observed));
+
+        // The failed bounded poll did not advance the baseline.
+        let event = watcher
+            .poll_bounded(observed)
+            .unwrap()
+            .expect("growth reported once within limit");
+        assert_eq!(event.kind, ChangeKind::Appended { added: 20 });
+        assert_eq!(watcher.poll_bounded(observed), Ok(None));
+        assert_eq!(watcher.poll(), None, "unbounded poll keeps working");
+    }
+
+    #[test]
+    fn t055_poll_bounded_oversized_keeps_pending_self_save_expectations() {
+        let scratch = Scratch::new("poll-bounded-save");
+        let path = scratch.path("save.log");
+        fs::write(&path, b"base\n").unwrap();
+        let watcher = FileWatcher::new(&path);
+
+        let saved = vec![b'e'; 32];
+        watcher.expect_save_bytes(&saved);
+        fs::write(&path, &saved).unwrap();
+        assert_eq!(watcher.poll_bounded(16), Err(32));
+        // The expectation survived the Err and still suppresses the own save.
+        assert_eq!(watcher.poll_bounded(32), Ok(None));
+
+        // A later oversized external change also leaves the baseline intact.
+        fs::write(&path, b"external\n").unwrap();
+        assert_eq!(watcher.poll_bounded(4), Err(9));
+        let event = watcher
+            .poll_bounded(100)
+            .unwrap()
+            .expect("external change reported");
+        assert_eq!(event.kind, ChangeKind::Modified);
+        assert_eq!(watcher.poll_bounded(100), Ok(None));
+    }
+
+    #[test]
+    fn t055_poll_bounded_leaves_oversized_rename_to_caller() {
+        let scratch = Scratch::new("poll-bounded-rename");
+        let path = scratch.path("old.log");
+        let moved = scratch.path("new.log");
+        fs::write(&path, b"small\n").unwrap();
+        let watcher = FileWatcher::new(&path);
+
+        let mut grown = b"small\n".to_vec();
+        grown.extend_from_slice(&[b'x'; 64]);
+        fs::write(&path, &grown).unwrap();
+        fs::rename(&path, &moved).unwrap();
+
+        let event = watcher
+            .poll_bounded(8)
+            .unwrap()
+            .expect("rename reported without reading destination");
+        assert_eq!(event.kind, ChangeKind::Renamed { to: moved });
+        assert_eq!(watcher.poll_bounded(8), Ok(None));
     }
 }

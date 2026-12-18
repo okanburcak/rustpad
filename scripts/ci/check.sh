@@ -135,8 +135,10 @@ fi
 echo "=== cargo run --release -- --self-test ==="
 if [[ -n "${RUSTPAD_SKIP_SLOW:-}" ]]; then
     echo "SKIP: Self-test skipped (RUSTPAD_SKIP_SLOW=1)"
-elif SELF_TEST_OUT=$(with_display env HOME="$PROFILE" XDG_CONFIG_HOME="$PROFILE/self-test-config" \
-            target/release/rustpad --self-test 2>&1); then
+elif TARGET_DIR=$(cargo metadata --locked --no-deps --format-version 1 \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])') \
+        && SELF_TEST_OUT=$(with_display env HOME="$PROFILE" XDG_CONFIG_HOME="$PROFILE/self-test-config" \
+            "$TARGET_DIR/release/rustpad" --self-test 2>&1); then
     echo "$SELF_TEST_OUT"
     # The final line is a JSON object; every reported check must be true.
     LAST_LINE=$(tail -n 1 <<<"$SELF_TEST_OUT")

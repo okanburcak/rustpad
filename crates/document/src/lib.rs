@@ -31,6 +31,11 @@ impl DocumentId {
             }
         }
     }
+
+    /// Use the identity of a document allocated by another editor component.
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
 }
 
 /// A snapshot token scoped to one tab. Undo and redo also advance it.

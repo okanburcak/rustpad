@@ -192,6 +192,20 @@ pub trait ResultActivator {
     fn open_file(&self, path: &Path) -> Result<LiveTarget, String>;
     /// Focus the document and select the byte range.
     fn reveal(&self, version: Version, range: Range<usize>);
+
+    /// Invalidate a previous activation when the user chooses another hit.
+    fn begin_activation(&self) {}
+
+    /// Open a file in its normal tab, or return `None` when the result will
+    /// be verified and revealed after the asynchronous open completes.
+    fn open_file_for_hit(
+        &self,
+        path: &Path,
+        _row: RowId,
+        _hit: &SearchHit,
+    ) -> Result<Option<LiveTarget>, String> {
+        self.open_file(path).map(Some)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +218,7 @@ pub struct Activated {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActivationError {
     UnknownRow,
+    Pending,
     Stale { row: RowId, reason: StaleReason },
 }
 
@@ -211,6 +226,7 @@ impl fmt::Display for ActivationError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownRow => out.write_str("the result is no longer listed"),
+            Self::Pending => out.write_str("the result file is still opening"),
             Self::Stale { reason, .. } => write!(out, "Cannot jump to result: {reason}"),
         }
     }
@@ -488,7 +504,7 @@ impl ResultsModel {
         let (id, state) = match result {
             Ok(done) => (done.row, RowState::Fresh),
             Err(ActivationError::Stale { row, reason }) => (*row, RowState::Stale(reason.clone())),
-            Err(ActivationError::UnknownRow) => return,
+            Err(ActivationError::UnknownRow | ActivationError::Pending) => return,
         };
         if Some(id.run) == self.run {
             if let Some(row) = self.rows.get_mut(id.index) {
@@ -575,11 +591,16 @@ pub fn jump(
     hit: &SearchHit,
     activator: &dyn ResultActivator,
 ) -> Result<Activated, ActivationError> {
+    activator.begin_activation();
     let live = match &hit.target {
         SearchTarget::Document(version) => activator
             .document(version.document)
             .ok_or(StaleReason::Closed),
-        SearchTarget::File(path) => activator.open_file(path).map_err(StaleReason::Unavailable),
+        SearchTarget::File(path) => match activator.open_file_for_hit(path, id, hit) {
+            Ok(Some(live)) => Ok(live),
+            Ok(None) => return Err(ActivationError::Pending),
+            Err(reason) => Err(StaleReason::Unavailable(reason)),
+        },
     };
     match live.and_then(|live| verify(hit, &live).map(|()| live.version)) {
         Ok(version) => {

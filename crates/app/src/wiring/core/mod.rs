@@ -57,9 +57,13 @@ pub fn install_wiring(shell: &Rc<Shell>) {
         let recents = crate::recents::install(shell);
         shell.attach_recents(recents);
     }
-    // T062: Folder browser side panel and workspace actions.
+    // T062: Folder browser side panel and workspace actions. Performance
+    // wiring is installed first so the panel shares its bounded scheduler and
+    // JobsUi activities.
+    let performance = crate::wiring::performance::install_performance(shell);
     let workspace = crate::workspace::install(shell);
     shell.attach_workspace(workspace);
+    performance.sync_tabs(shell);
     // T065: encodings, split views, read-only guards, log following and
     // shared per-document watchers/conflicts.
     crate::wiring::session::install_file_modes(shell);
@@ -67,10 +71,6 @@ pub fn install_wiring(shell: &Rc<Shell>) {
     // the conflict/log-follow entry points. Installed after file modes so the
     // Follow Log submenu exists when Filter Log… is attached to it.
     crate::wiring::tools::install_tools(shell);
-    // T088: async ordinary open, shared background progress/cancellation and
-    // per-tab rendering/edit budgets for every document.
-    let performance = crate::wiring::performance::install_performance(shell);
-    performance.sync_tabs(shell);
 }
 
 fn guard_editing_actions(shell: &Rc<Shell>) {

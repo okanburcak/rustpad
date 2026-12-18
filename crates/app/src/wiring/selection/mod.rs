@@ -1145,8 +1145,27 @@ fn register_selection_actions(shell: &Rc<Shell>) {
     }
 
     if let Some(spec) = shell.registry().spec("copy") {
-        let handler = action_handler(shell, |_shell, controller| controller.copy_action());
-        let _ = shell.registry().set_handler(spec.action, handler);
+        let weak = Rc::downgrade(shell);
+        let _ = shell.registry().set_handler(
+            spec.action,
+            Rc::new(move || {
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(tab) = shell.current() {
+                    if let Some(view) = tab.large_view() {
+                        crate::wiring::performance::large::run_viewer_command(
+                            &shell, &view, "copy",
+                        );
+                        return;
+                    }
+                    if let Some(controller) = tab.selection_controller() {
+                        controller.copy_action();
+                    }
+                }
+                shell.focus_editor();
+            }),
+        );
     }
     if let Some(spec) = shell.registry().spec("cut") {
         let handler = guarded_action_handler(shell, "Cut", |_shell, controller| {
@@ -1161,8 +1180,29 @@ fn register_selection_actions(shell: &Rc<Shell>) {
         let _ = shell.registry().set_handler(spec.action, handler);
     }
     if let Some(spec) = shell.registry().spec("select-all") {
-        let handler = action_handler(shell, |_shell, controller| controller.select_all_action());
-        let _ = shell.registry().set_handler(spec.action, handler);
+        let weak = Rc::downgrade(shell);
+        let _ = shell.registry().set_handler(
+            spec.action,
+            Rc::new(move || {
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(tab) = shell.current() {
+                    if let Some(view) = tab.large_view() {
+                        crate::wiring::performance::large::run_viewer_command(
+                            &shell,
+                            &view,
+                            "select-all",
+                        );
+                        return;
+                    }
+                    if let Some(controller) = tab.selection_controller() {
+                        controller.select_all_action();
+                    }
+                }
+                shell.focus_editor();
+            }),
+        );
     }
 }
 

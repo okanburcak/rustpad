@@ -11,11 +11,10 @@
 use std::io;
 use std::path::Path;
 
-use rustpad_storage::codec::{DecodedText, Encoding};
-use rustpad_storage::files::FileState;
+use rustpad_storage::codec::{check_editable_text, DecodedText, Encoding};
+use rustpad_storage::files::{read_exact_bounded, BoundedRead, FileState};
 use rustpad_storage::{
-    Encoding as LegacyEncoding, FileFormat as LegacyFileFormat, FileStore,
-    LineEnding as LegacyLineEnding, StorageError,
+    Encoding as LegacyEncoding, FileFormat as LegacyFileFormat, FileStore, StorageError,
 };
 
 /// A file read for a tab: the legacy storage state (path, saved text, BOM
@@ -46,23 +45,12 @@ pub fn parse_encoding_label(label: &str) -> Option<Encoding> {
 /// BOM-less UTF-16 encodings have no legacy equivalent; the tab's
 /// `DocumentEncoding` remains authoritative and the legacy value falls back to
 /// UTF-8 only for metadata compatibility.
+///
+/// This is the single shared mapping used by both the synchronous open path
+/// and the asynchronous open worker (`rustpad_storage::async_open`), so the
+/// two can never disagree on a codec's legacy save format.
 pub fn legacy_format_for(encoding: Encoding, text: &str) -> LegacyFileFormat {
-    let legacy = match encoding {
-        Encoding::Utf8Bom => LegacyEncoding::Utf8Bom,
-        Encoding::Utf16LeBom => LegacyEncoding::Utf16LeBom,
-        Encoding::Utf16BeBom => LegacyEncoding::Utf16BeBom,
-        Encoding::Utf8
-        | Encoding::Utf16Le
-        | Encoding::Utf16Be
-        | Encoding::Windows1254
-        | Encoding::Windows1252
-        | Encoding::Iso8859_9
-        | Encoding::Iso8859_1 => LegacyEncoding::Utf8,
-    };
-    LegacyFileFormat {
-        encoding: legacy,
-        line_ending: LegacyLineEnding::detect(text),
-    }
+    rustpad_storage::async_open::legacy_format_for(encoding, text)
 }
 
 fn encoding_from_legacy(encoding: LegacyEncoding) -> Encoding {
@@ -85,22 +73,7 @@ pub fn open_document(
     encoding: Option<Encoding>,
 ) -> Result<OpenedDocument, String> {
     match store.load_bytes(path) {
-        Ok(bytes) => {
-            let decoded = match encoding {
-                Some(encoding) => DecodedText::decode_explicit(&bytes, encoding),
-                None => DecodedText::from_bytes(&bytes),
-            }
-            .map_err(|error| error.to_string())?;
-            let format = legacy_format_for(decoded.format.encoding, &decoded.text);
-            let mut state = FileState::untitled();
-            state.adopt_saved(Some(path), &decoded.text, format);
-            Ok(OpenedDocument {
-                state,
-                text: decoded.text,
-                encoding: decoded.format.encoding,
-                bytes: Some(bytes),
-            })
-        }
+        Ok(bytes) => decode_opened(path, encoding, bytes),
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::Unsupported => {
             if let Some(encoding) = encoding {
                 return Err(format!(
@@ -109,6 +82,7 @@ pub fn open_document(
                 ));
             }
             let loaded = store.load(path).map_err(|error| error.to_string())?;
+            check_editable_text(&loaded.text).map_err(|error| error.to_string())?;
             let encoding = encoding_from_legacy(loaded.format.encoding);
             let mut state = FileState::untitled();
             state.adopt_saved(Some(path), &loaded.text, loaded.format);
@@ -121,4 +95,41 @@ pub fn open_document(
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// A local editable open can race with a growing file after the UI selected
+/// the mode. Refuse an oversized descriptor before decoding it.
+pub(crate) fn open_document_bounded(
+    path: &Path,
+    encoding: Option<Encoding>,
+    limit: u64,
+) -> Result<OpenedDocument, String> {
+    match read_exact_bounded(path, limit).map_err(|error| error.to_string())? {
+        BoundedRead::Bytes(bytes) => decode_opened(path, encoding, bytes),
+        BoundedRead::TooLarge(size) => Err(format!(
+            "the file is {size} bytes, above the {limit}-byte large-file viewer limit"
+        )),
+    }
+}
+
+fn decode_opened(
+    path: &Path,
+    encoding: Option<Encoding>,
+    bytes: Vec<u8>,
+) -> Result<OpenedDocument, String> {
+    let decoded = match encoding {
+        Some(encoding) => DecodedText::decode_explicit(&bytes, encoding),
+        None => DecodedText::from_bytes(&bytes),
+    }
+    .map_err(|error| error.to_string())?;
+    check_editable_text(&decoded.text).map_err(|error| error.to_string())?;
+    let format = legacy_format_for(decoded.format.encoding, &decoded.text);
+    let mut state = FileState::untitled();
+    state.adopt_saved(Some(path), &decoded.text, format);
+    Ok(OpenedDocument {
+        state,
+        text: decoded.text,
+        encoding: decoded.format.encoding,
+        bytes: Some(bytes),
+    })
 }

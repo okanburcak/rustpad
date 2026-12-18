@@ -608,6 +608,7 @@ fn t060_compare_reports_both_versions_with_line_differences() {
             format: FileFormat::default(),
         }),
         disk_error: None,
+        above_viewer_limit: false,
         dirty: true,
     };
     let comparison = conflict.compare(&engine);
@@ -864,27 +865,23 @@ fn t066_raw_expectation_check_keeps_physical_disk_probes() {
     // ExactBytes matches the physical bytes even when the store abstraction
     // cannot read them.
     assert_eq!(
-        check_expectation(
+        check_local_expectation(
             document,
             &path,
             "local\n",
             &WriteExpectation::ExactBytes(old.to_vec()),
-            rustpad_storage::files::read_exact,
-            |path| EmptyStore.load(path),
-            AbsentProbe::RawBytes,
+            WRITE_EXPECTATION_MAX_BYTES,
         ),
         Ok(())
     );
 
     // Absent with the raw probe sees the physical file and blocks creation.
-    match check_expectation(
+    match check_local_expectation(
         document,
         &path,
         "local\n",
         &WriteExpectation::Absent,
-        rustpad_storage::files::read_exact,
-        |path| EmptyStore.load(path),
-        AbsentProbe::RawBytes,
+        WRITE_EXPECTATION_MAX_BYTES,
     ) {
         Err(conflict) => {
             assert_eq!(conflict.path, path);
@@ -901,23 +898,22 @@ fn t066_raw_expectation_check_keeps_physical_disk_probes() {
             &path,
             "local\n",
             &WriteExpectation::Absent,
-            rustpad_storage::files::read_exact,
-            |path| EmptyStore.load(path),
-            AbsentProbe::Decoded,
+            WriteProbe {
+                store: &EmptyStore,
+                byte_limit: WRITE_EXPECTATION_MAX_BYTES,
+            },
         ),
         Ok(())
     );
 
     // A physical change after capture is still reported as a conflict.
     fs::write(&path, b"degisti \xFD\n").unwrap();
-    match check_expectation(
+    match check_local_expectation(
         document,
         &path,
         "local\n",
         &WriteExpectation::ExactBytes(old.to_vec()),
-        rustpad_storage::files::read_exact,
-        |path| EmptyStore.load(path),
-        AbsentProbe::RawBytes,
+        WRITE_EXPECTATION_MAX_BYTES,
     ) {
         Err(conflict) => {
             assert_eq!(conflict.change, ExternalChange::Modified);
@@ -1083,6 +1079,7 @@ fn t060_conflict_dialog_offers_compare_keep_reload_cancel() {
                 format: FileFormat::default(),
             }),
             disk_error: None,
+            above_viewer_limit: false,
             dirty: true,
         });
         assert!(dialog.title_text().contains("dialog.txt"));
@@ -1112,8 +1109,574 @@ fn t060_conflict_dialog_offers_compare_keep_reload_cancel() {
             local: "local\n".into(),
             disk: None,
             disk_error: None,
+            above_viewer_limit: false,
             dirty: true,
         });
         assert!(!dialog.reload_button().is_sensitive());
     });
+}
+
+#[test]
+fn t086_conflict_baseline_shares_text_and_is_forgotten_on_close() {
+    let scratch = Scratch::new("shared-baseline");
+    let path = scratch.path("doc.txt");
+    fs::write(&path, b"baseline text\n").unwrap();
+    let mut manager = ConflictManager::new();
+    let document = DocumentId(9086);
+
+    let tracked = manager.track_opened(document, &LocalFiles, &path).unwrap();
+    let stored = manager.baseline(document).unwrap();
+    assert!(tracked.text.shares_allocation(&stored.text));
+    assert_eq!(tracked.text.strong_count(), 2);
+    let cloned = stored.clone();
+    assert!(cloned.text.shares_allocation(&tracked.text));
+    drop(cloned);
+
+    let decoded = manager.track_decoded(
+        document,
+        DiskVersion {
+            path: path.clone(),
+            text: "decoded baseline\n".to_owned(),
+            format: FileFormat::default(),
+        },
+    );
+    let stored = manager.baseline(document).unwrap();
+    assert!(decoded.text.shares_allocation(&stored.text));
+    assert_eq!(decoded.text.strong_count(), 2);
+    manager.forget_document(document);
+    assert!(manager.baseline(document).is_none());
+    assert_eq!(decoded.text.strong_count(), 1);
+    assert_eq!(tracked.text.strong_count(), 1);
+
+    // Tracking the loaded disk version shares one allocation between the
+    // stored baseline and the returned handle; forgetting the closed document
+    // releases the map's ownership.
+    let saved = manager.track_opened(document, &LocalFiles, &path).unwrap();
+    assert_eq!(saved.text.as_str(), "baseline text\n");
+    let stored = manager.baseline(document).unwrap();
+    assert!(stored.text.shares_allocation(&saved.text));
+    assert_eq!(saved.text.strong_count(), 2);
+    manager.forget_document(document);
+    assert!(manager.baseline(document).is_none());
+    assert_eq!(saved.text.strong_count(), 1);
+}
+
+/// A store that fails the test when the bounded watcher path tries to read
+/// (or write) the content of a file above the large-file viewer threshold.
+struct NoContentReads;
+
+impl FileStore for NoContentReads {
+    fn load(&self, path: &Path) -> Result<LoadedText, StorageError> {
+        panic!("oversized file was read through load: {}", path.display())
+    }
+
+    fn save(&self, path: &Path, _text: &str, _format: FileFormat) -> Result<(), StorageError> {
+        panic!("the watcher path must never write: {}", path.display())
+    }
+
+    fn load_bytes(&self, path: &Path) -> Result<Vec<u8>, StorageError> {
+        panic!(
+            "oversized file was read through load_bytes: {}",
+            path.display()
+        )
+    }
+}
+
+const T091_VIEW_LIMIT: u64 = 1024;
+
+/// Append log lines (like `cat big >> app.log`) until the file is well above
+/// `T091_VIEW_LIMIT`; returns the new length.
+fn t091_grow(path: &Path) -> u64 {
+    use std::io::Write;
+    let line = b"appended log line alpha beta gamma delta\n";
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(&line.repeat(T091_VIEW_LIMIT as usize / line.len() * 4 + 1))
+        .unwrap();
+    drop(file);
+    let len = fs::metadata(path).unwrap().len();
+    assert!(len > T091_VIEW_LIMIT);
+    len
+}
+
+#[test]
+fn t091_watched_viewer_retries_stale_opens_without_ignoring_local_edits() {
+    let scratch = Scratch::new("t091-retry-growing-viewer");
+    let path = scratch.path("app.log");
+    fs::write(&path, "small\n").unwrap();
+    let watcher = FileWatcher::new(&path);
+    let engine = MemoryEngine::new();
+    engine.load("small\n");
+    let document = engine.version().document;
+    let original_len = t091_grow(&path);
+    let poll = |manager: &mut ConflictManager, dirty| {
+        manager.poll_document_bounded(
+            document,
+            &path,
+            &engine,
+            dirty,
+            &NoContentReads,
+            &watcher,
+            T091_VIEW_LIMIT,
+        )
+    };
+
+    let mut manager = ConflictManager::new();
+    assert!(matches!(
+        poll(&mut manager, false),
+        Some(ChangeOutcome::TooLarge { .. })
+    ));
+    assert!(poll(&mut manager, false).is_none());
+    assert!(manager.wait_for_stable_viewer_size(document));
+    let latest_len = t091_grow(&path);
+    assert!(latest_len > original_len);
+    for expected_to_wait in [true, false] {
+        assert!(matches!(
+            poll(&mut manager, false),
+            Some(ChangeOutcome::TooLarge { len, .. }) if len == latest_len
+        ));
+        assert_eq!(
+            manager.wait_for_stable_viewer_size(document),
+            expected_to_wait
+        );
+    }
+    for _ in 0..8 {
+        assert!(manager.defer_stale_viewer_open(document));
+        assert!(matches!(
+            poll(&mut manager, false),
+            Some(ChangeOutcome::TooLarge { len, .. }) if len == latest_len
+        ));
+        assert!(poll(&mut manager, false).is_none());
+    }
+    assert!(!manager.defer_stale_viewer_open(document));
+    assert!(!manager.has_pending());
+    assert_eq!(engine.text(), "small\n");
+
+    let mut manager = ConflictManager::new();
+    assert!(matches!(
+        poll(&mut manager, false),
+        Some(ChangeOutcome::TooLarge { .. })
+    ));
+    assert!(manager.defer_stale_viewer_open(document));
+    append_edit(&engine, "keep my changes\n");
+    let Some(ChangeOutcome::NeedsChoice(conflict)) = poll(&mut manager, true) else {
+        panic!("retry must report new local edits as an oversized conflict");
+    };
+    assert!(conflict.disk_too_large());
+    assert_eq!(conflict.local, "small\nkeep my changes\n");
+    assert_eq!(engine.text(), conflict.local);
+}
+
+/// Regression (T091 fix-16): a clean ordinary tab whose file grows past the
+/// viewer threshold is reported from metadata only. Neither the watcher digest
+/// nor the conflict manager reads the content, the buffer and baseline stay
+/// untouched, the growth is reported once, and a file that shrinks back is
+/// handled by the ordinary reload path again.
+#[test]
+fn t091_watcher_reports_grown_clean_file_without_reading_it() {
+    let scratch = Scratch::new("t091-grown-clean");
+    let path = scratch.path("app.log");
+    fs::write(&path, b"line\n").unwrap();
+    let watcher = FileWatcher::new(&path);
+    let engine = MemoryEngine::new();
+    engine.load("line\n");
+    let document = engine.version().document;
+    let mut manager = ConflictManager::new();
+    manager.track_opened(document, &LocalFiles, &path).unwrap();
+
+    let len = t091_grow(&path);
+    let outcome = manager
+        .poll_document_bounded(
+            document,
+            &path,
+            &engine,
+            false,
+            &NoContentReads,
+            &watcher,
+            T091_VIEW_LIMIT,
+        )
+        .expect("growth past the threshold is reported");
+    match outcome {
+        ChangeOutcome::TooLarge {
+            document: reported,
+            path: large,
+            len: reported_len,
+            limit,
+        } => {
+            assert_eq!(reported, document);
+            assert_eq!(large, path);
+            assert_eq!(reported_len, len);
+            assert_eq!(limit, T091_VIEW_LIMIT);
+        }
+        other => panic!("expected a too-large outcome, got {other:?}"),
+    }
+    assert_eq!(engine.text(), "line\n", "the buffer is not reloaded");
+    assert_eq!(manager.baseline(document).unwrap().text, "line\n");
+    assert!(!manager.has_pending());
+    assert_eq!(manager.oversized_disk(document).unwrap().len, len);
+
+    // Further growth while above the threshold is not reported again (and
+    // is still never read).
+    let grown_again = t091_grow(&path);
+    assert!(grown_again > len);
+    assert_eq!(
+        manager.poll_document_bounded(
+            document,
+            &path,
+            &engine,
+            false,
+            &NoContentReads,
+            &watcher,
+            T091_VIEW_LIMIT,
+        ),
+        None
+    );
+
+    // Truncated back below the threshold: the ordinary clean reload resumes
+    // because the watcher kept its last small baseline.
+    fs::write(&path, b"rotated\n").unwrap();
+    let outcome = manager
+        .poll_document_bounded(
+            document,
+            &path,
+            &engine,
+            false,
+            &LocalFiles,
+            &watcher,
+            T091_VIEW_LIMIT,
+        )
+        .expect("rotation to a small file is reported");
+    assert!(
+        matches!(&outcome, ChangeOutcome::Reloaded { disk, .. } if disk.text == "rotated\n"),
+        "{outcome:?}"
+    );
+    assert_eq!(engine.text(), "rotated\n");
+    assert!(manager.oversized_disk(document).is_none());
+
+    // A clean rename onto a large file is not followed by reading it either.
+    let renamed = scratch.path("app.log.1");
+    fs::write(&renamed, b"x").unwrap();
+    t091_grow(&renamed);
+    let outcome = manager.on_watch_event_with_encoding(
+        WatchDocument {
+            id: document,
+            path: &path,
+            engine: &engine,
+            dirty: false,
+            encoding: None,
+            large_view_bytes: Some(T091_VIEW_LIMIT),
+            native_disk: false,
+        },
+        &NoContentReads,
+        &WatchEvent {
+            path: path.clone(),
+            kind: ChangeKind::Renamed {
+                to: renamed.clone(),
+            },
+            version: None,
+        },
+    );
+    assert!(
+        matches!(&outcome, ChangeOutcome::TooLarge { path: large, .. } if *large == renamed),
+        "{outcome:?}"
+    );
+    assert_eq!(engine.text(), "rotated\n");
+}
+
+/// Regression (T091 fix-16): a dirty tab whose file is replaced by a large
+/// file keeps its local text and undo history and retains a conflict that
+/// reports the size instead of the disk text. Reload is refused by the
+/// manager (the wiring opens the viewer instead), Compare reads nothing, and a
+/// later small disk version is compared normally.
+#[test]
+fn t091_watcher_keeps_dirty_text_when_file_is_replaced_by_large_one() {
+    let scratch = Scratch::new("t091-grown-dirty");
+    let path = scratch.path("app.log");
+    fs::write(&path, b"base\n").unwrap();
+    let base_time = fs::metadata(&path).unwrap().modified().unwrap();
+    let watcher = FileWatcher::new(&path);
+    let engine = MemoryEngine::new();
+    engine.load("base\n");
+    let document = engine.version().document;
+    let mut manager = ConflictManager::new();
+    manager.track_opened(document, &LocalFiles, &path).unwrap();
+    append_edit(&engine, "local\n");
+
+    let big = scratch.path("big.log");
+    fs::write(&big, b"x").unwrap();
+    let len = t091_grow(&big);
+    fs::copy(&big, &path).unwrap();
+    let outcome = manager
+        .poll_document_bounded(
+            document,
+            &path,
+            &engine,
+            true,
+            &NoContentReads,
+            &watcher,
+            T091_VIEW_LIMIT,
+        )
+        .expect("replacement is reported");
+    let conflict = match outcome {
+        ChangeOutcome::NeedsChoice(conflict) => conflict,
+        other => panic!("expected a retained conflict, got {other:?}"),
+    };
+    assert!(conflict.disk_too_large());
+    assert!(conflict.disk.is_none());
+    assert!(!conflict.can_reload());
+    assert!(conflict.dirty);
+    assert_eq!(conflict.local, "base\nlocal\n");
+    let message = conflict.disk_error.as_deref().unwrap();
+    assert!(message.contains(&len.to_string()), "{message}");
+    assert!(message.contains(&T091_VIEW_LIMIT.to_string()), "{message}");
+    assert_eq!(engine.text(), "base\nlocal\n");
+    assert_eq!(engine.undo_depth(), 1);
+    assert_eq!(manager.baseline(document).unwrap().text, "base\n");
+
+    // Repeated ticks while the file stays large neither read nor re-prompt.
+    t091_grow(&path);
+    assert_eq!(
+        manager.poll_document_bounded(
+            document,
+            &path,
+            &engine,
+            true,
+            &NoContentReads,
+            &watcher,
+            T091_VIEW_LIMIT,
+        ),
+        None
+    );
+    assert_eq!(
+        manager.resolve(document, ConflictChoice::ReloadDisk, &engine),
+        Err(ConflictError::NoExternalVersion)
+    );
+    match manager
+        .resolve(document, ConflictChoice::Compare, &engine)
+        .unwrap()
+    {
+        ResolutionOutcome::Compared(comparison) => {
+            assert_eq!(comparison.local, "base\nlocal\n");
+            assert_eq!(comparison.external, None);
+        }
+        other => panic!("expected comparison, got {other:?}"),
+    }
+    assert_eq!(engine.text(), "base\nlocal\n");
+    assert!(manager.pending(document).unwrap().disk_too_large());
+
+    // Restoring the original bytes and timestamp can be identical to the
+    // watcher's old baseline. The pending oversized conflict still expires.
+    fs::write(&path, b"base\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(base_time))
+        .unwrap();
+    assert!(matches!(
+        manager.poll_document_bounded(
+            document, &path, &engine, true, &LocalFiles, &watcher, T091_VIEW_LIMIT,
+        ),
+        Some(ChangeOutcome::NeedsChoice(conflict))
+            if !conflict.disk_too_large()
+                && conflict.disk.as_ref().is_some_and(|disk| disk.text == "base\n")
+    ));
+
+    // Normal comparison resumes once the file is small again; the local
+    // snapshot retained by the first conflict is kept.
+    fs::write(&path, b"shrunk\n").unwrap();
+    let outcome = manager
+        .poll_document_bounded(
+            document,
+            &path,
+            &engine,
+            true,
+            &LocalFiles,
+            &watcher,
+            T091_VIEW_LIMIT,
+        )
+        .expect("shrink is reported");
+    let conflict = match outcome {
+        ChangeOutcome::NeedsChoice(conflict) => conflict,
+        other => panic!("expected a readable conflict, got {other:?}"),
+    };
+    assert!(!conflict.disk_too_large());
+    assert_eq!(conflict.disk.as_ref().unwrap().text, "shrunk\n");
+    assert_eq!(conflict.local, "base\nlocal\n");
+    assert!(manager.oversized_disk(document).is_none());
+    assert_eq!(engine.text(), "base\nlocal\n");
+}
+
+/// FileStore that fails the test if capture or pre-write rechecks fall back to
+/// unbounded whole-file reads or writes.
+struct PanicOnContent;
+impl FileStore for PanicOnContent {
+    fn is_local_filesystem(&self) -> bool {
+        true
+    }
+
+    fn load(&self, path: &Path) -> Result<LoadedText, StorageError> {
+        panic!("unexpected whole-file load: {}", path.display())
+    }
+
+    fn save(&self, path: &Path, _text: &str, _format: FileFormat) -> Result<(), StorageError> {
+        panic!("unexpected save: {}", path.display())
+    }
+
+    fn load_bytes(&self, path: &Path) -> Result<Vec<u8>, StorageError> {
+        panic!("unexpected whole-file load_bytes: {}", path.display())
+    }
+}
+
+/// Regression (T091 fix-33): an existing multi-gigabyte Save As target is
+/// captured from descriptor metadata only (no content read), a recheck after
+/// the target changes blocks without reading it, and an ordinary baseline that
+/// grows large is also blocked with a bounded descriptor probe.
+#[test]
+fn t091_save_as_capture_and_recheck_never_read_large_targets() {
+    let scratch = Scratch::new("t091-bounded-save-as");
+    let huge = scratch.path("huge.bin");
+    let large_len = WRITE_EXPECTATION_MAX_BYTES + 4096;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&huge)
+        .unwrap();
+    file.set_len(large_len).unwrap();
+    drop(file);
+
+    let captured = WriteExpectation::capture(&PanicOnContent, &huge).unwrap();
+    assert!(
+        matches!(&captured, WriteExpectation::UnchangedLarge(stamp) if stamp.len == large_len),
+        "{captured:?}"
+    );
+
+    // A later metadata change blocks the overwrite without reading content.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&huge)
+        .unwrap()
+        .set_len(large_len + 1)
+        .unwrap();
+    let blocked = save_with_recheck(
+        DocumentId(9310),
+        &PanicOnContent,
+        &huge,
+        "local\n",
+        FileFormat::default(),
+        &captured,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            &blocked,
+            WriteResult::Conflict(conflict)
+                if conflict.change == ExternalChange::Modified && conflict.disk.is_none()
+        ),
+        "{blocked:?}"
+    );
+
+    // An unchanged huge target can still be replaced by a deliberate save.
+    let captured = WriteExpectation::capture(&LocalFiles, &huge).unwrap();
+    assert!(matches!(&captured, WriteExpectation::UnchangedLarge(_)));
+    let written = save_with_recheck(
+        DocumentId(9311),
+        &LocalFiles,
+        &huge,
+        "replacement\n",
+        FileFormat::default(),
+        &captured,
+    )
+    .unwrap();
+    assert!(matches!(written, WriteResult::Written(_)), "{written:?}");
+    assert_eq!(fs::read_to_string(&huge).unwrap(), "replacement\n");
+
+    // An ordinary captured baseline whose target grows past the bounded cap
+    // blocks the write without invoking the unbounded store load.
+    let small = scratch.path("small.txt");
+    fs::write(&small, b"base\n").unwrap();
+    let baseline = DiskBaseline::load(&LocalFiles, &small).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&small)
+        .unwrap()
+        .set_len(WRITE_EXPECTATION_MAX_BYTES + 1)
+        .unwrap();
+    let blocked = save_with_recheck(
+        DocumentId(9312),
+        &PanicOnContent,
+        &small,
+        "local\n",
+        FileFormat::default(),
+        &WriteExpectation::Unchanged(baseline),
+    )
+    .unwrap();
+    match blocked {
+        WriteResult::Conflict(conflict) => {
+            assert_eq!(conflict.change, ExternalChange::Modified);
+            assert!(conflict.disk.is_none());
+            assert!(
+                conflict
+                    .disk_error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("bounded recheck limit")),
+                "{:?}",
+                conflict.disk_error
+            );
+        }
+        other => panic!("expected bounded recheck conflict, got {other:?}"),
+    }
+    assert_eq!(
+        fs::metadata(&small).unwrap().len(),
+        WRITE_EXPECTATION_MAX_BYTES + 1
+    );
+}
+
+/// A raw absent probe uses bounded disk bytes and reports existing files,
+/// including targets that cannot be decoded into an editable buffer.
+#[test]
+fn t091_raw_absent_probe_reports_physical_file_without_raw_read_fallback() {
+    let scratch = Scratch::new("t091-raw-absent-regression");
+    let path = scratch.path("existing.txt");
+    let document = DocumentId(9313);
+    fs::write(&path, b"existing\n").unwrap();
+
+    let blocked = check_local_expectation(
+        document,
+        &path,
+        "local\n",
+        &WriteExpectation::Absent,
+        WRITE_EXPECTATION_MAX_BYTES,
+    );
+    match blocked {
+        Err(conflict) => {
+            assert_eq!(conflict.path, path);
+            assert_eq!(conflict.change, ExternalChange::Modified);
+            assert_eq!(
+                conflict.disk.as_ref().map(|disk| disk.text.as_str()),
+                Some("existing\n")
+            );
+            assert!(conflict.disk_error.is_none());
+        }
+        Ok(()) => panic!("the raw absent probe must block creation over an existing file"),
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"existing\n");
+
+    let unavailable = b"eski \xFE\n";
+    fs::write(&path, unavailable).unwrap();
+    let blocked = check_local_expectation(
+        document,
+        &path,
+        "local\n",
+        &WriteExpectation::Absent,
+        WRITE_EXPECTATION_MAX_BYTES,
+    );
+    assert_eq!(fs::read(&path).unwrap(), unavailable);
+    assert!(
+        matches!(
+            blocked,
+            Err(conflict) if conflict.path == path && conflict.change == ExternalChange::Unreadable
+        ),
+        "a physical file the store cannot decode must still block creation"
+    );
 }

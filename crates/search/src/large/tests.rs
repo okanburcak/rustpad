@@ -856,3 +856,65 @@ fn t090_options_and_binary_budget_errors_report_reasons() {
     let normalized = options.normalized().unwrap();
     assert!(normalized.window_bytes <= MAX_WINDOW_BYTES);
 }
+
+/// Regression (T091 fix-24): a case-insensitive literal regex can match a
+/// different (and wider) Unicode scalar than its own source encoding: `k`
+/// matches U+212A KELVIN SIGN (3 bytes). The streaming match-width estimate
+/// must use the caseless scalar bound for both `case_sensitive == false` and
+/// inline `(?i)` patterns, so a Kelvin match across a window boundary is found
+/// and an oversized caseless pattern is rejected before any file read.
+#[test]
+fn t091_case_insensitive_regex_width_covers_unicode_case_folds_across_windows() {
+    let scratch = Scratch::new("caseless-width");
+    let kelvin = "\u{212A}".repeat(512);
+    let pattern = "k".repeat(512);
+    let prefix = "x".repeat(100);
+    let text = format!("{prefix}{kelvin}{}", "y".repeat(4096));
+    let start = prefix.len() as u64;
+    let end = start + kelvin.len() as u64;
+    let path = scratch.write("kelvin.txt", text.as_bytes());
+    let cancel = Cancellation::default();
+    let options = LargeSearchOptions::default().with_window_bytes(64);
+
+    let mut caseless = regex(&pattern);
+    caseless.case_sensitive = false;
+    for query in [
+        caseless,
+        regex(&format!("(?i){pattern}")),
+        regex(&format!("(?i:{pattern})")),
+    ] {
+        let info = check_query(&query, &options).unwrap();
+        assert!(
+            info.max_match_bytes >= pattern.len() as u64 * 4,
+            "caseless literal regex width underestimates Unicode folds: {info:?}"
+        );
+        let results = LargeSearchResults::search(
+            &LargeSearchRequest::new(&path, query.clone()).with_options(options.clone()),
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(results.hits.len(), 1, "query {:?}", query.text);
+        let hit = &results.hits[0];
+        assert_eq!(hit.range, start..end);
+        assert_eq!(
+            &text.as_bytes()[start as usize..end as usize],
+            kelvin.as_bytes()
+        );
+    }
+
+    // The short pattern can match 120,000 bytes of Kelvin signs, so it
+    // exceeds the 64 KiB match-width budget in both case-insensitive forms.
+    let mut folded = regex("k{40000}");
+    folded.case_sensitive = false;
+    for query in [folded, regex("(?i)k{40000}")] {
+        match check_query(&query, &LargeSearchOptions::default()) {
+            Err(LargeSearchError::UnsupportedQuery(reason)) => {
+                assert!(
+                    reason.contains("160000") && reason.contains("65536"),
+                    "unexpected width rejection reason: {reason}"
+                );
+            }
+            other => panic!("expected UnsupportedQuery for long caseless regex, got {other:?}"),
+        }
+    }
+}

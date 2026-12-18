@@ -103,9 +103,21 @@ impl RecentsWiring {
             .upgrade()
             .ok_or_else(|| "the window was closed".to_owned())?;
         let encoding = self.recents.borrow().encoding_for(path);
-        let tab = shell.open_path_with_encoding(path, encoding)?;
-        self.note_opened_with_encoding(path, Some(tab.document_encoding().decoded_as()));
+        let tab = shell.open_path_routed(path, encoding)?;
+        shell.show_tab(&tab);
+        shell.focus_editor();
+        self.note_routed_open(&shell, &tab, path);
         Ok(tab)
+    }
+
+    /// Record a successful open. A background open is recorded by the shell
+    /// when its decoded document is installed (with the real encoding); a
+    /// failed or cancelled background open is never recorded.
+    fn note_routed_open(&self, shell: &Shell, tab: &Tab, path: &Path) {
+        if shell.is_open_pending(tab) {
+            return;
+        }
+        self.note_opened_with_encoding(path, Some(tab.document_encoding().decoded_as()));
     }
 
     /// Open the recent entry at `index`, moving it to the front on success.
@@ -129,8 +141,10 @@ impl RecentsWiring {
             .shell
             .upgrade()
             .ok_or_else(|| "the window was closed".to_owned())?;
-        let tab = shell.open_path_with_encoding(&path, encoding)?;
-        self.note_opened_with_encoding(&path, Some(tab.document_encoding().decoded_as()));
+        let tab = shell.open_path_routed(&path, encoding)?;
+        shell.show_tab(&tab);
+        shell.focus_editor();
+        self.note_routed_open(&shell, &tab, &path);
         Ok(tab)
     }
 
@@ -152,12 +166,17 @@ impl RecentsWiring {
                 skipped.push(closed.path);
                 continue;
             }
-            match shell.open_path_with_encoding(&closed.path, closed.encoding) {
+            match shell.open_path_routed(&closed.path, closed.encoding) {
                 Ok(tab) => {
-                    self.recents.borrow_mut().record_with_encoding(
-                        &closed.path,
-                        Some(tab.document_encoding().decoded_as()),
-                    );
+                    shell.show_tab(&tab);
+                    shell.focus_editor();
+                    // A background open records the file when installed.
+                    if !shell.is_open_pending(&tab) {
+                        self.recents.borrow_mut().record_with_encoding(
+                            &closed.path,
+                            Some(tab.document_encoding().decoded_as()),
+                        );
+                    }
                     break Ok(closed.path);
                 }
                 Err(error) => {

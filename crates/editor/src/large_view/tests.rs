@@ -486,3 +486,140 @@ fn t089_long_line_render_and_copy_budgets() {
         })
     ));
 }
+
+/// Regression (T091 review): Go to Line past EOF is reported instead of being
+/// silently clamped, impossible targets are rejected from the known file size
+/// before scanning, pending jumps are validated at EOF, and failures leave the
+/// previous location and selection intact.
+#[test]
+fn t091_navigation_rejects_past_eof_and_keeps_prior_location() {
+    let scratch = Scratch::new("nav-eof");
+    let path = scratch.path("lines.log");
+    const LINE_COUNT: usize = 400;
+    let mut text = String::new();
+    for index in 0..LINE_COUNT {
+        text.push_str(&format!("row-{index:04}-abcdefghij"));
+        if index + 1 < LINE_COUNT {
+            text.push_str("\r\n");
+        }
+    }
+    fs::write(&path, text.as_bytes()).unwrap();
+    let file_len = text.len() as u64;
+
+    let index_config = LineIndexConfig::default()
+        .with_line_stride(16)
+        .with_byte_stride(256)
+        .with_read_bytes(64)
+        .with_max_anchors(16)
+        .with_progress_step_bytes(64);
+    let config = LargeViewConfig::default()
+        .with_window_bytes(128)
+        .with_viewport_lines(2)
+        .with_overscan_lines(0)
+        .with_max_render_line_bytes(1024)
+        .with_max_copy_bytes(256)
+        .with_index_step_bytes(64)
+        .with_render_index_budget_bytes(128)
+        .with_index_config(index_config);
+    let mut document = LargeFileDocument::open(&path, config).unwrap();
+
+    let initial = document.render_viewport().unwrap();
+    assert_eq!(initial.first_line, 0);
+    assert_eq!(initial.lines[0].text, "row-0000-abcdefghij");
+    assert!(!document.index_progress().complete);
+
+    // A line beyond the maximum possible line count for the known byte
+    // length is rejected without scanning or moving the viewport.
+    let before_reject = document.index_progress();
+    let impossible = document.scroll_to_line(file_len + 10).unwrap_err();
+    assert!(
+        matches!(
+            impossible,
+            LargeViewError::LineOutOfRange { line, total_lines: 0 }
+                if line == file_len + 10
+        ),
+        "unexpected error: {impossible}"
+    );
+    assert!(impossible.to_string().contains("outside"));
+    assert_eq!(document.first_line(), 0);
+    assert_eq!(document.index_progress(), before_reject);
+    let impossible_jump = document.jump_to_line(file_len + 10).unwrap_err();
+    assert!(
+        matches!(
+            impossible_jump,
+            LargeViewError::LineOutOfRange {
+                line,
+                total_lines: 0
+            } if line == file_len + 10
+        ),
+        "unexpected error: {impossible_jump}"
+    );
+    assert_eq!(document.first_line(), 0);
+    assert_eq!(document.index_progress(), before_reject);
+
+    // A plausible line that is still past EOF while indexing stays pending...
+    let target = 1_000u64;
+    assert!(target < file_len);
+    let pending = document.scroll_to_line(target).unwrap_err();
+    assert!(pending.is_index_incomplete(), "unexpected error: {pending}");
+    assert_eq!(document.first_line(), target);
+    assert!(!document.index_progress().complete);
+
+    // ...and once indexing reaches EOF it is reported, not clamped, and the
+    // previous location is restored.
+    document.index_to_eof().unwrap();
+    assert_eq!(document.total_lines(), Some(LINE_COUNT as u64));
+    let rejected = document.render_viewport().unwrap_err();
+    match rejected {
+        LargeViewError::LineOutOfRange { line, total_lines } => {
+            assert_eq!(line, target);
+            assert_eq!(total_lines, LINE_COUNT as u64);
+        }
+        other => panic!("expected LineOutOfRange, got {other:?}"),
+    }
+    assert_eq!(document.first_line(), 0);
+    let restored = document.render_viewport().unwrap();
+    assert_eq!(restored.first_line, 0);
+    assert_eq!(restored.lines[0].text, "row-0000-abcdefghij");
+
+    // Complete-index navigation past EOF rejects and leaves the prior line.
+    let located = document.scroll_to_line(5).unwrap();
+    assert_eq!(located.first_line, 5);
+    assert_eq!(located.lines[0].text, "row-0005-abcdefghij");
+    let past_end = document.scroll_to_line(LINE_COUNT as u64).unwrap_err();
+    match past_end {
+        LargeViewError::LineOutOfRange { line, total_lines } => {
+            assert_eq!(line, LINE_COUNT as u64);
+            assert_eq!(total_lines, LINE_COUNT as u64);
+        }
+        other => panic!("expected LineOutOfRange, got {other:?}"),
+    }
+    assert_eq!(document.first_line(), 5);
+    assert_eq!(document.render_viewport().unwrap().first_line, 5);
+
+    // Impossible byte ranges are rejected using the known file size without
+    // changing the previous selection.
+    document.select(0..4).unwrap();
+    let before_selection = document.selection();
+    let bad_range = document.select(0..file_len + 1).unwrap_err();
+    assert!(
+        matches!(
+            bad_range,
+            LargeViewError::InvalidSelectionRange {
+                end,
+                file_len: len,
+                ..
+            } if end == file_len + 1 && len == file_len
+        ),
+        "unexpected error: {bad_range}"
+    );
+    assert_eq!(document.selection(), before_selection);
+    let reversed = document
+        .select(std::ops::Range { start: 8, end: 4 })
+        .unwrap_err();
+    assert!(matches!(
+        reversed,
+        LargeViewError::InvalidSelectionRange { .. }
+    ));
+    assert_eq!(document.selection(), before_selection);
+}

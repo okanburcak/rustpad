@@ -15,10 +15,12 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
+use crate::watch::FileIdentity;
 use crate::{FileFormat, FileStore, LineEnding, LoadedText, StorageError};
 
 /// The real filesystem.
@@ -39,6 +41,10 @@ impl LocalFiles {
 }
 
 impl FileStore for LocalFiles {
+    fn is_local_filesystem(&self) -> bool {
+        true
+    }
+
     fn load(&self, path: &Path) -> Result<LoadedText, StorageError> {
         let meta = fs::metadata(path)?;
         if !meta.is_file() {
@@ -169,6 +175,140 @@ pub fn read_exact(path: &Path) -> Result<Vec<u8>, StorageError> {
         return Err(not_a_file(path).into());
     }
     Ok(fs::read(path)?)
+}
+
+/// Result of reading a regular file with a byte limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundedRead {
+    /// The complete file contents, at most the requested limit in length.
+    Bytes(Vec<u8>),
+    /// The file was larger than the limit; contains the observed length (at
+    /// least `limit + 1`, or the descriptor length when it is available).
+    TooLarge(u64),
+}
+
+/// Read the exact bytes of a regular file without decoding them, refusing
+/// files larger than `limit`.
+///
+/// The path is opened non-blocking and only the opened descriptor is inspected
+/// and read, so an atomic replacement cannot mix one file's metadata with
+/// another file's bytes. At most `limit + 1` bytes are ever read from the
+/// descriptor, even if the file grows while it is being read.
+pub fn read_exact_bounded(path: &Path, limit: u64) -> Result<BoundedRead, StorageError> {
+    let (mut file, meta) = open_regular_nonblocking(path)?;
+    if meta.len() > limit {
+        return Ok(BoundedRead::TooLarge(meta.len()));
+    }
+    let max_bytes = limit.saturating_add(1);
+    let initial_capacity = meta.len().min(1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    (&mut file).take(max_bytes).read_to_end(&mut bytes)?;
+    let len = bytes.len() as u64;
+    if len > limit {
+        return Ok(BoundedRead::TooLarge(observed_oversized_length(&file, len)));
+    }
+    Ok(BoundedRead::Bytes(bytes))
+}
+
+/// Descriptor metadata for a regular file, captured without reading its
+/// contents. Used by pre-write checks that must refuse huge targets without
+/// loading them into memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub changed: Option<(i64, i64)>,
+    pub identity: Option<FileIdentity>,
+}
+
+impl FileStamp {
+    pub fn of_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (changed, identity) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                Some((meta.ctime(), meta.ctime_nsec())),
+                Some(FileIdentity {
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                }),
+            )
+        };
+        #[cfg(not(unix))]
+        let (changed, identity) = (None, None);
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            changed,
+            identity,
+        }
+    }
+}
+
+/// Inspect `path` through a non-blocking regular-file descriptor and return
+/// its metadata stamp. No file content is read.
+pub fn regular_file_stamp(path: &Path) -> Result<FileStamp, StorageError> {
+    let (_file, meta) = open_regular_nonblocking(path)?;
+    Ok(FileStamp::of_metadata(&meta))
+}
+
+/// Open a path read-only with `O_NONBLOCK` and inspect the opened descriptor.
+///
+/// Checking the pathname with `metadata` before reading can race with an
+/// atomic swap that replaces a regular file with a FIFO: opening the FIFO
+/// without `O_NONBLOCK` would then block the UI. Inspecting the descriptor
+/// after a non-blocking open closes that race; non-regular files are rejected.
+pub(crate) fn open_regular_nonblocking(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let file = open_nonblocking(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_a_file(path));
+    }
+    Ok((file, meta))
+}
+
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+
+        options.custom_flags(O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+/// Report the descriptor's current length when available, never less than the
+/// size already observed during a bounded check.
+pub(crate) fn observed_oversized_length(file: &File, at_least: u64) -> u64 {
+    file.metadata()
+        .map(|meta| meta.len())
+        .unwrap_or(at_least)
+        .max(at_least)
 }
 
 /// Atomically replace (or create) `path` with exact bytes, using the same
@@ -604,5 +744,74 @@ mod tests {
         let mode = fs::metadata(&locked).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o444);
         assert!(scratch.entries().iter().all(|n| !n.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn t009_bounded_read_handles_limits_empty_missing_and_replacement() {
+        let scratch = Scratch::new("bounded");
+        let path = scratch.path("data.bin");
+        let content = b"0123456789";
+        fs::write(&path, content).unwrap();
+
+        assert_eq!(
+            read_exact_bounded(&path, content.len() as u64).unwrap(),
+            BoundedRead::Bytes(content.to_vec())
+        );
+        assert_eq!(
+            read_exact_bounded(&path, content.len() as u64 - 1).unwrap(),
+            BoundedRead::TooLarge(content.len() as u64)
+        );
+        assert_eq!(
+            read_exact_bounded(&path, 0).unwrap(),
+            BoundedRead::TooLarge(content.len() as u64)
+        );
+        assert_eq!(
+            read_exact_bounded(&path, u64::MAX).unwrap(),
+            BoundedRead::Bytes(content.to_vec())
+        );
+
+        let empty = scratch.path("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            read_exact_bounded(&empty, 0).unwrap(),
+            BoundedRead::Bytes(Vec::new())
+        );
+
+        let missing = scratch.path("missing.bin");
+        match read_exact_bounded(&missing, 10) {
+            Err(StorageError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
+            other => panic!("{other:?}"),
+        }
+        assert!(read_exact_bounded(&scratch.0, 10).is_err(), "directory");
+
+        // Replacing the path by rename before the read returns the new file's
+        // descriptor contents, not a mix with the old file.
+        let replacement = scratch.path("data.bin.tmp");
+        fs::write(&replacement, b"new").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            read_exact_bounded(&path, 3).unwrap(),
+            BoundedRead::Bytes(b"new".to_vec())
+        );
+        assert_eq!(
+            read_exact_bounded(&path, 2).unwrap(),
+            BoundedRead::TooLarge(3)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn t009_bounded_read_rejects_fifo_without_blocking() {
+        let scratch = Scratch::new("bounded-fifo");
+        let fifo = scratch.path("stream.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        match read_exact_bounded(&fifo, 64) {
+            Err(StorageError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+            other => panic!("{other:?}"),
+        }
     }
 }

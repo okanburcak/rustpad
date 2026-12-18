@@ -28,10 +28,13 @@ use std::path::{Path, PathBuf};
 
 use rustpad_contracts::DocumentId;
 use rustpad_editor::EditorEngine;
-use rustpad_storage::codec::{DecodedText, Encoding as CodecEncoding};
+use rustpad_storage::codec::{check_editable_text, DecodedText, Encoding as CodecEncoding};
+use rustpad_storage::files::{read_exact_bounded, regular_file_stamp, BoundedRead, FileStamp};
 use rustpad_storage::watch::{ChangeKind, FileWatcher, WatchEvent};
 use rustpad_storage::{FileFormat, FileStore, LineEnding, LoadedText, StorageError};
 use rustpad_tools::diff::{self, ChangeKind as DiffChangeKind, Diff, DiffOptions};
+
+use rustpad_document::cache::SharedText;
 
 pub mod dialog;
 
@@ -60,24 +63,32 @@ impl DiskVersion {
 
     pub fn load(store: &dyn FileStore, path: &Path) -> Result<Self, StorageError> {
         let loaded = store.load(path)?;
+        check_editable_text(&loaded.text).map_err(|error| {
+            StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error.to_string(),
+            ))
+        })?;
         Ok(Self::from_loaded(path, loaded))
     }
 
     pub fn into_baseline(self) -> DiskBaseline {
         DiskBaseline {
             path: self.path,
-            text: self.text,
+            text: SharedText::new(self.text),
             format: self.format,
         }
     }
 }
 
 /// The disk version a caller last observed for a path. Used to recheck the
-/// current file immediately before writing.
+/// current file immediately before writing. Its text is reference-counted so
+/// tracking, saving and returning the same baseline share one allocation
+/// instead of copying the full file for every check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskBaseline {
     pub path: PathBuf,
-    pub text: String,
+    pub text: SharedText,
     pub format: FileFormat,
 }
 
@@ -91,7 +102,7 @@ impl DiskBaseline {
     }
 
     pub fn matches_loaded(&self, loaded: &LoadedText) -> bool {
-        loaded.text == self.text && loaded.format == self.format
+        loaded.text == self.text.as_str() && loaded.format == self.format
     }
 }
 
@@ -114,6 +125,9 @@ pub enum DiskCheck {
 pub fn recheck_disk(store: &dyn FileStore, baseline: &DiskBaseline) -> DiskCheck {
     match store.load(&baseline.path) {
         Ok(loaded) => {
+            if let Err(error) = check_editable_text(&loaded.text) {
+                return DiskCheck::Unreadable(error.to_string());
+            }
             if baseline.matches_loaded(&loaded) {
                 DiskCheck::Unchanged
             } else {
@@ -136,6 +150,7 @@ fn disk_error(error: &StorageError) -> DiskCheck {
 enum DiskReadFailure {
     Removed,
     Unreadable(String),
+    TooLarge { len: u64, limit: u64 },
 }
 
 /// Read `path` for a watcher/conflict check. When the tab has an explicit
@@ -145,34 +160,56 @@ fn load_disk_version(
     store: &dyn FileStore,
     path: &Path,
     encoding: Option<CodecEncoding>,
+    native_limit: Option<u64>,
 ) -> Result<DiskVersion, DiskReadFailure> {
+    if let Some(limit) = native_limit {
+        return match read_exact_bounded(path, limit) {
+            Ok(BoundedRead::Bytes(bytes)) => decode_disk_version(path, encoding, &bytes),
+            Ok(BoundedRead::TooLarge(len)) => Err(DiskReadFailure::TooLarge { len, limit }),
+            Err(error) => Err(disk_read_failure(error)),
+        };
+    }
     let Some(encoding) = encoding else {
         return load_disk_version_auto(store, path);
     };
     match store.load_bytes(path) {
-        Ok(bytes) => match DecodedText::decode_explicit(&bytes, encoding) {
-            Ok(decoded) => {
-                let format = crate::encoding::legacy_format_for(encoding, &decoded.text);
-                Ok(DiskVersion {
-                    path: path.to_path_buf(),
-                    text: decoded.text,
-                    format,
-                })
-            }
-            Err(error) => Err(DiskReadFailure::Unreadable(error.to_string())),
-        },
+        Ok(bytes) => decode_disk_version(path, Some(encoding), &bytes),
         Err(StorageError::Io(io_error)) if io_error.kind() == io::ErrorKind::Unsupported => {
             // In-memory or older stores may not expose raw bytes; fall back to
             // their decoded load, which can still handle BOM/UTF-8 documents.
             load_disk_version_auto(store, path)
         }
-        Err(error) => match disk_error(&error) {
-            DiskCheck::Removed => Err(DiskReadFailure::Removed),
-            DiskCheck::Unreadable(message) => Err(DiskReadFailure::Unreadable(message)),
-            DiskCheck::Unchanged | DiskCheck::Changed(_) => {
-                Err(DiskReadFailure::Unreadable(error.to_string()))
+        Err(error) => Err(disk_read_failure(error)),
+    }
+}
+
+fn decode_disk_version(
+    path: &Path,
+    encoding: Option<CodecEncoding>,
+    bytes: &[u8],
+) -> Result<DiskVersion, DiskReadFailure> {
+    let loaded = match encoding {
+        Some(encoding) => {
+            let decoded = DecodedText::decode_explicit(bytes, encoding)
+                .map_err(|error| DiskReadFailure::Unreadable(error.to_string()))?;
+            LoadedText {
+                format: crate::encoding::legacy_format_for(encoding, &decoded.text),
+                text: decoded.text,
             }
-        },
+        }
+        None => LoadedText::from_bytes(bytes).map_err(disk_read_failure)?,
+    };
+    check_editable_text(&loaded.text)
+        .map_err(|error| DiskReadFailure::Unreadable(error.to_string()))?;
+    Ok(DiskVersion::from_loaded(path, loaded))
+}
+
+fn disk_read_failure(error: StorageError) -> DiskReadFailure {
+    match error {
+        StorageError::Io(ref io_error) if io_error.kind() == io::ErrorKind::NotFound => {
+            DiskReadFailure::Removed
+        }
+        _ => DiskReadFailure::Unreadable(error.to_string()),
     }
 }
 
@@ -180,16 +217,10 @@ fn load_disk_version_auto(
     store: &dyn FileStore,
     path: &Path,
 ) -> Result<DiskVersion, DiskReadFailure> {
-    match store.load(path) {
-        Ok(loaded) => Ok(DiskVersion::from_loaded(path, loaded)),
-        Err(error) => match disk_error(&error) {
-            DiskCheck::Removed => Err(DiskReadFailure::Removed),
-            DiskCheck::Unreadable(message) => Err(DiskReadFailure::Unreadable(message)),
-            DiskCheck::Unchanged | DiskCheck::Changed(_) => {
-                Err(DiskReadFailure::Unreadable(error.to_string()))
-            }
-        },
-    }
+    let loaded = store.load(path).map_err(disk_read_failure)?;
+    check_editable_text(&loaded.text)
+        .map_err(|error| DiskReadFailure::Unreadable(error.to_string()))?;
+    Ok(DiskVersion::from_loaded(path, loaded))
 }
 
 // ---------------------------------------------------------------------------
@@ -244,11 +275,20 @@ pub struct Conflict {
     pub disk: Option<DiskVersion>,
     /// Why the external version could not be read, if applicable.
     pub disk_error: Option<String>,
+    above_viewer_limit: bool,
     /// Whether the local tab had unsaved edits when the change arrived.
     pub dirty: bool,
 }
 
 impl Conflict {
+    /// True when the external version was not read because it is above the
+    /// large-file viewer threshold. Such a conflict can be kept locally or
+    /// opened in the read-only viewer, but never compared or reloaded into
+    /// the editable buffer.
+    pub fn disk_too_large(&self) -> bool {
+        self.above_viewer_limit
+    }
+
     /// Where the document lives after a rename; otherwise its original path.
     pub fn destination_path(&self) -> &Path {
         match &self.change {
@@ -374,6 +414,9 @@ pub enum ConflictError {
     /// Reload was requested for a blocked Save As target. The target is not
     /// the document's file, so loading it would replace unrelated local text.
     SaveAsTarget,
+    /// The retained external version contains U+0000 and cannot be loaded into
+    /// the editable GTK buffer.
+    NulCharacter,
 }
 
 impl fmt::Display for ConflictError {
@@ -383,6 +426,9 @@ impl fmt::Display for ConflictError {
             Self::NoExternalVersion => f.write_str("no readable external version to reload"),
             Self::SaveAsTarget => f.write_str(
                 "the Save As target is not this document's file; choose Save As again to replace it",
+            ),
+            Self::NulCharacter => f.write_str(
+                "the disk version contains a NUL character (U+0000) and cannot be loaded into the editable editor",
             ),
         }
     }
@@ -410,6 +456,29 @@ pub enum ChangeOutcome {
     /// The event needs a deliberate choice; both versions are retained in the
     /// returned conflict.
     NeedsChoice(Conflict),
+    /// A clean tab's file is now above the large-file viewer threshold. The
+    /// file was *not* read and the buffer was not touched; the caller should
+    /// switch the tab to the read-only viewer (or call
+    /// [`ConflictManager::retain_oversized_conflict`] if it cannot).
+    TooLarge {
+        document: DocumentId,
+        path: PathBuf,
+        len: u64,
+        limit: u64,
+    },
+}
+
+/// An external version that was skipped because it exceeds the large-file
+/// viewer threshold. Remembered so a growing file is reported once while it
+/// stays above the threshold, instead of on every watcher tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OversizedDisk {
+    pub path: PathBuf,
+    pub len: u64,
+    pub limit: u64,
+    viewer_retries: u8,
+    observed_viewer_len: Option<u64>,
+    retry_viewer_open: bool,
 }
 
 /// Result of choosing an action for a conflict.
@@ -443,6 +512,9 @@ pub struct ConflictManager {
     /// buffer, never moves the document's baseline and never suppresses the
     /// automatic reload of the document's own file.
     save_as_targets: HashSet<DocumentId>,
+    /// Documents whose file is currently above the viewer threshold and was
+    /// already reported without being read.
+    oversized: HashMap<DocumentId, OversizedDisk>,
 }
 
 pub(crate) struct WatchDocument<'a> {
@@ -451,6 +523,13 @@ pub(crate) struct WatchDocument<'a> {
     pub engine: &'a dyn EditorEngine,
     pub dirty: bool,
     pub encoding: Option<CodecEncoding>,
+    /// The large-file viewer threshold (`PerformancePolicy::large_view_bytes`).
+    /// When set, a changed file above it is never read or decoded; `None`
+    /// keeps the unbounded behaviour for in-memory/legacy callers.
+    pub large_view_bytes: Option<u64>,
+    /// Local windows can take a bounded read from the same descriptor that
+    /// supplies the data. A caller with a custom store keeps that store's API.
+    pub native_disk: bool,
 }
 
 impl ConflictManager {
@@ -497,6 +576,13 @@ impl ConflictManager {
     pub(crate) fn forget_document(&mut self, document: DocumentId) {
         self.take_pending(document);
         self.baselines.remove(&document);
+        self.oversized.remove(&document);
+    }
+
+    /// The oversized external version last reported for `document`, while
+    /// its file stays above the large-file viewer threshold.
+    pub fn oversized_disk(&self, document: DocumentId) -> Option<&OversizedDisk> {
+        self.oversized.get(&document)
     }
 
     pub fn baseline(&self, document: DocumentId) -> Option<&DiskBaseline> {
@@ -568,11 +654,21 @@ impl ConflictManager {
         self.track_opened(document, store, path)
     }
 
+    /// Record the disk state from text a background open worker already
+    /// read and decoded with the document's codec. Neither reads nor decodes
+    /// on the calling (UI) thread.
+    pub fn track_decoded(&mut self, document: DocumentId, disk: DiskVersion) -> DiskBaseline {
+        let baseline = disk.into_baseline();
+        self.baselines.insert(document, baseline.clone());
+        baseline
+    }
+
     /// Record the disk state produced by a successful self-save.
     pub fn note_saved(&mut self, document: DocumentId, disk: DiskVersion) {
         self.baselines.insert(document, disk.into_baseline());
         self.pending.remove(&document);
         self.save_as_targets.remove(&document);
+        self.oversized.remove(&document);
     }
 
     fn remember_conflict(&mut self, mut conflict: Conflict) -> Conflict {
@@ -610,6 +706,8 @@ impl ConflictManager {
             engine,
             dirty,
             encoding: None,
+            large_view_bytes: None,
+            native_disk: false,
         };
         self.on_watch_event_with_encoding(document, store, event)
     }
@@ -622,27 +720,45 @@ impl ConflictManager {
         store: &dyn FileStore,
         event: &WatchEvent,
     ) -> ChangeOutcome {
+        let change = ExternalChange::from_watch_event(event);
+        let disk_path = match &change {
+            ExternalChange::Renamed { to } => to.clone(),
+            _ => document.path.to_path_buf(),
+        };
+        // Never read or decode an external version above the viewer
+        // threshold (for example a log that grew or was replaced, or a rename
+        // onto a large file): check metadata first.
+        if let Some(limit) = document.large_view_bytes {
+            if !matches!(&change, ExternalChange::Removed) {
+                if let Some(len) = crate::wiring::performance::large_view_len(&disk_path, limit) {
+                    return self.on_oversized_disk(document, change, &disk_path, len, limit);
+                }
+            }
+        }
+        let (disk, disk_error) = if matches!(&change, ExternalChange::Removed) {
+            (None, None)
+        } else {
+            let native_limit = if document.native_disk {
+                document.large_view_bytes
+            } else {
+                None
+            };
+            match load_disk_version(store, &disk_path, document.encoding, native_limit) {
+                Ok(disk) => (Some(disk), None),
+                Err(DiskReadFailure::Removed) => (None, None),
+                Err(DiskReadFailure::Unreadable(message)) => (None, Some(message)),
+                Err(DiskReadFailure::TooLarge { len, limit }) => {
+                    return self.on_oversized_disk(document, change, &disk_path, len, limit);
+                }
+            }
+        };
         let WatchDocument {
             id: document,
             path,
             engine,
             dirty,
-            encoding,
+            ..
         } = document;
-        let change = ExternalChange::from_watch_event(event);
-        let disk_path = match &change {
-            ExternalChange::Renamed { to } => to.clone(),
-            _ => path.to_path_buf(),
-        };
-        let (disk, disk_error) = if matches!(&change, ExternalChange::Removed) {
-            (None, None)
-        } else {
-            match load_disk_version(store, &disk_path, encoding) {
-                Ok(disk) => (Some(disk), None),
-                Err(DiskReadFailure::Removed) => (None, None),
-                Err(DiskReadFailure::Unreadable(message)) => (None, Some(message)),
-            }
-        };
 
         // A blocked Save As target is a different file: it must not turn a
         // clean external change to this document's own file into a prompt.
@@ -686,6 +802,7 @@ impl ConflictManager {
             local: engine.text(),
             disk,
             disk_error,
+            above_viewer_limit: false,
             dirty,
         };
         ChangeOutcome::NeedsChoice(self.remember_conflict(conflict))
@@ -707,20 +824,232 @@ impl ConflictManager {
             engine,
             dirty,
             encoding: None,
+            large_view_bytes: None,
+            native_disk: false,
         };
         self.poll_document_with_encoding(document, store, watcher)
     }
 
+    /// Poll a document's shared watcher with the large-file viewer threshold
+    /// applied: a watched file above `large_view_bytes` is reported once
+    /// (from metadata only) and is neither digested, read nor decoded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_document_bounded(
+        &mut self,
+        document: DocumentId,
+        path: &Path,
+        engine: &dyn EditorEngine,
+        dirty: bool,
+        store: &dyn FileStore,
+        watcher: &FileWatcher,
+        large_view_bytes: u64,
+    ) -> Option<ChangeOutcome> {
+        let document = WatchDocument {
+            id: document,
+            path,
+            engine,
+            dirty,
+            encoding: None,
+            large_view_bytes: Some(large_view_bytes),
+            native_disk: false,
+        };
+        self.poll_document_with_encoding(document, store, watcher)
+    }
+
+    /// Keep a clean tab's current buffer until the oversized file has the
+    /// same length on consecutive polls. An open between two appends would
+    /// otherwise leave the new read-only viewer bound to an obsolete revision.
+    pub(crate) fn wait_for_stable_viewer_size(&mut self, document: DocumentId) -> bool {
+        let Some(oversized) = self.oversized.get_mut(&document) else {
+            return false;
+        };
+        if oversized.observed_viewer_len == Some(oversized.len) {
+            return false;
+        }
+        oversized.observed_viewer_len = Some(oversized.len);
+        oversized.retry_viewer_open = true;
+        true
+    }
+
+    /// Reconsider a clean viewer open on the next normal watcher poll.
+    /// The poll rechecks the file size and the document's current dirty state.
+    pub(crate) fn defer_stale_viewer_open(&mut self, document: DocumentId) -> bool {
+        const MAX_VIEWER_RETRIES: u8 = 8;
+        let Some(oversized) = self.oversized.get_mut(&document) else {
+            return false;
+        };
+        if oversized.viewer_retries >= MAX_VIEWER_RETRIES {
+            return false;
+        }
+        oversized.viewer_retries += 1;
+        oversized.retry_viewer_open = true;
+        true
+    }
+
     /// Poll a document's shared watcher and decode with the tab's explicit
     /// codec encoding when present.
+    ///
+    /// With a viewer threshold the watcher keeps its last small baseline and
+    /// stops hashing once the read exceeds the threshold. A pending oversized
+    /// conflict is updated as soon as its file becomes small again, even if
+    /// the bytes and metadata match that older baseline exactly.
     pub(crate) fn poll_document_with_encoding(
         &mut self,
         document: WatchDocument<'_>,
         store: &dyn FileStore,
         watcher: &FileWatcher,
     ) -> Option<ChangeOutcome> {
-        let event = watcher.poll()?;
+        let Some(limit) = document.large_view_bytes else {
+            let event = watcher.poll()?;
+            return Some(self.on_watch_event_with_encoding(document, store, &event));
+        };
+        let watched = watcher.path();
+        let event = match watcher.poll_bounded(limit) {
+            Err(len) => {
+                if self
+                    .oversized_disk(document.id)
+                    .is_some_and(|previous| previous.path == watched && !previous.retry_viewer_open)
+                {
+                    return None;
+                }
+                return Some(self.on_oversized_disk(
+                    document,
+                    ExternalChange::Modified,
+                    &watched,
+                    len,
+                    limit,
+                ));
+            }
+            Ok(Some(event)) => {
+                self.oversized.remove(&document.id);
+                event
+            }
+            Ok(None) => {
+                let previous = self.oversized.remove(&document.id)?;
+                let kind = if previous.path == watched {
+                    ChangeKind::Modified
+                } else {
+                    // The watcher still points to the original path after a
+                    // rename. Retry the destination while it remains oversized.
+                    if let Some(len) =
+                        crate::wiring::performance::large_view_len(&previous.path, limit)
+                    {
+                        let retry = previous.retry_viewer_open.then(|| previous.path.clone());
+                        self.oversized.insert(document.id, previous);
+                        return retry.map(|path| {
+                            let change = ExternalChange::Renamed { to: path.clone() };
+                            self.on_oversized_disk(document, change, &path, len, limit)
+                        });
+                    }
+                    ChangeKind::Renamed { to: previous.path }
+                };
+                if !self
+                    .pending(document.id)
+                    .is_some_and(Conflict::disk_too_large)
+                {
+                    return None;
+                }
+                WatchEvent {
+                    path: watched,
+                    kind,
+                    version: None,
+                }
+            }
+        };
         Some(self.on_watch_event_with_encoding(document, store, &event))
+    }
+
+    /// Handle an external version above the viewer threshold without reading
+    /// it. A clean tab without a pending conflict gets [`ChangeOutcome::TooLarge`]
+    /// (switch to the viewer); anything else keeps the local buffer and
+    /// retains a conflict that reports the size instead of the disk text.
+    fn on_oversized_disk(
+        &mut self,
+        document: WatchDocument<'_>,
+        change: ExternalChange,
+        disk_path: &Path,
+        len: u64,
+        limit: u64,
+    ) -> ChangeOutcome {
+        let WatchDocument {
+            id: document,
+            path,
+            engine,
+            dirty,
+            ..
+        } = document;
+        self.drop_save_as_conflict(document);
+        let previous = self
+            .oversized_disk(document)
+            .filter(|previous| previous.path == disk_path);
+        let viewer_retries = previous.map_or(0, |state| state.viewer_retries);
+        let observed_viewer_len = previous.and_then(|state| state.observed_viewer_len);
+        self.oversized.insert(
+            document,
+            OversizedDisk {
+                path: disk_path.to_path_buf(),
+                len,
+                limit,
+                viewer_retries,
+                observed_viewer_len,
+                retry_viewer_open: false,
+            },
+        );
+        if !dirty && !self.pending.contains_key(&document) {
+            return ChangeOutcome::TooLarge {
+                document,
+                path: disk_path.to_path_buf(),
+                len,
+                limit,
+            };
+        }
+        ChangeOutcome::NeedsChoice(self.retain_oversized_conflict(
+            document,
+            path,
+            change,
+            engine.text(),
+            dirty,
+            None,
+        ))
+    }
+
+    /// Retain a conflict for an oversized external version previously
+    /// reported for `document` (see [`Self::oversized_disk`]). The local text
+    /// is kept, nothing is read from disk and Reload stays unavailable.
+    /// `note` adds a reason, for example why the viewer could not be opened.
+    pub fn retain_oversized_conflict(
+        &mut self,
+        document: DocumentId,
+        path: &Path,
+        change: ExternalChange,
+        local: String,
+        dirty: bool,
+        note: Option<&str>,
+    ) -> Conflict {
+        let (len, limit) = self
+            .oversized
+            .get(&document)
+            .map_or((0, 0), |disk| (disk.len, disk.limit));
+        let mut message = format!(
+            "The disk version is too large to compare: it is {len} bytes, above the {limit}-byte large-file viewer limit, \
+             so it was not loaded. Your text is kept; open the file again to view it read-only"
+        );
+        if let Some(note) = note {
+            message.push_str(" (");
+            message.push_str(note);
+            message.push(')');
+        }
+        let conflict = Conflict {
+            document,
+            path: path.to_path_buf(),
+            change,
+            local,
+            disk: None,
+            disk_error: Some(message),
+            above_viewer_limit: true,
+            dirty,
+        };
+        self.remember_conflict(conflict)
     }
 
     /// Apply a deliberate choice to a pending conflict.
@@ -802,6 +1131,9 @@ impl ConflictManager {
                 let Some(disk) = conflict.disk.clone() else {
                     return Err(ConflictError::NoExternalVersion);
                 };
+                if check_editable_text(&disk.text).is_err() {
+                    return Err(ConflictError::NulCharacter);
+                }
                 self.pending.remove(&document);
                 engine.load(&disk.text);
                 self.baselines
@@ -911,6 +1243,12 @@ impl ConflictManager {
 // Pre-write disk recheck
 // ---------------------------------------------------------------------------
 
+/// Bounded read cap for Save As target capture and pre-write rechecks. An
+/// existing target larger than this is represented by descriptor metadata
+/// only (length, timestamps and device/inode identity) and is never read into
+/// memory on the GTK thread.
+pub const WRITE_EXPECTATION_MAX_BYTES: u64 = crate::wiring::performance::DEFAULT_LARGE_FILE_BYTES;
+
 /// What the writer expects to be on disk immediately before writing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteExpectation {
@@ -918,6 +1256,11 @@ pub enum WriteExpectation {
     Absent,
     /// The target must still contain exactly this baseline.
     Unchanged(DiskBaseline),
+    /// The target existed above the bounded capture limit. Only descriptor
+    /// metadata (length, modification/change time and device/inode identity)
+    /// was recorded; no content was read. The confirmed overwrite proceeds
+    /// only while that descriptor metadata is unchanged.
+    UnchangedLarge(FileStamp),
     /// The target existed with exactly these bytes, which the store cannot
     /// decode (for example a Windows-1254 file chosen as a Save As target).
     /// The confirmed overwrite proceeds only while the bytes are unchanged.
@@ -927,17 +1270,58 @@ pub enum WriteExpectation {
 }
 
 impl WriteExpectation {
-    /// Capture the current target state. A missing path yields `Absent`;
-    /// an existing readable file yields `Unchanged`; an existing file the
-    /// store cannot decode yields its exact bytes (`ExactBytes`) when the
-    /// store can read raw bytes.
+    /// Capture the current target state with the default bounded read cap. A
+    /// missing path yields `Absent`; an existing readable file up to the cap
+    /// yields `Unchanged`; an undecodable file yields `ExactBytes`; a larger
+    /// existing target yields `UnchangedLarge` from metadata only.
     pub fn capture(store: &dyn FileStore, path: &Path) -> Result<Self, StorageError> {
+        Self::capture_with_limit(store, path, WRITE_EXPECTATION_MAX_BYTES)
+    }
+
+    /// Capture the current target state without reading more than `limit`
+    /// bytes from an existing regular file. Files above the limit are stamped
+    /// from their opened descriptor metadata only.
+    pub fn capture_with_limit(
+        store: &dyn FileStore,
+        path: &Path,
+        limit: u64,
+    ) -> Result<Self, StorageError> {
+        if store.is_local_filesystem() {
+            let limit = limit.max(1);
+            let stamp = match regular_file_stamp(path) {
+                Ok(stamp) => stamp,
+                Err(error) if disk_error(&error) == DiskCheck::Removed => return Ok(Self::Absent),
+                Err(error) => return Err(error),
+            };
+            if stamp.len > limit {
+                return Ok(Self::UnchangedLarge(stamp));
+            }
+            return match read_exact_bounded(path, limit) {
+                Ok(BoundedRead::Bytes(bytes)) => Ok(expectation_from_bytes(path, bytes)),
+                // Preserve the first observation. If the file grew during
+                // capture, this stamp fails the subsequent pre-write check.
+                Ok(BoundedRead::TooLarge(_)) => Ok(Self::UnchangedLarge(stamp)),
+                Err(error) => Err(error),
+            };
+        }
         match store.load(path) {
-            Ok(loaded) => Ok(Self::Unchanged(DiskBaseline {
-                path: path.to_path_buf(),
-                text: loaded.text,
-                format: loaded.format,
-            })),
+            Ok(loaded) if check_editable_text(&loaded.text).is_ok() => {
+                Ok(Self::Unchanged(DiskBaseline {
+                    path: path.to_path_buf(),
+                    text: SharedText::new(loaded.text),
+                    format: loaded.format,
+                }))
+            }
+            Ok(_) => match store.load_bytes(path) {
+                Ok(bytes) => Ok(Self::ExactBytes(bytes)),
+                Err(bytes_error) => match disk_error(&bytes_error) {
+                    DiskCheck::Removed => Ok(Self::Absent),
+                    _ => Err(StorageError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the file contains a NUL character (U+0000) and cannot be decoded for an editable baseline",
+                    ))),
+                },
+            },
             Err(error) => match disk_error(&error) {
                 DiskCheck::Removed => Ok(Self::Absent),
                 _ => match store.load_bytes(path) {
@@ -952,6 +1336,19 @@ impl WriteExpectation {
     }
 }
 
+fn expectation_from_bytes(path: &Path, bytes: Vec<u8>) -> WriteExpectation {
+    match LoadedText::from_bytes(&bytes) {
+        Ok(loaded) if check_editable_text(&loaded.text).is_ok() => {
+            WriteExpectation::Unchanged(DiskBaseline {
+                path: path.to_path_buf(),
+                text: SharedText::new(loaded.text),
+                format: loaded.format,
+            })
+        }
+        _ => WriteExpectation::ExactBytes(bytes),
+    }
+}
+
 /// Result of a rechecked write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteResult {
@@ -962,39 +1359,50 @@ pub enum WriteResult {
     Conflict(Conflict),
 }
 
-/// How an [`WriteExpectation::Absent`] precondition checks that the target is
-/// still missing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AbsentProbe {
-    /// Probe through decoded `load_text` (store-backed writes).
-    Decoded,
-    /// Probe through `read_bytes` first (raw custom-codec writes that bypass
-    /// the `FileStore` for writing and must still see physical files).
-    RawBytes,
+#[derive(Clone, Copy)]
+struct WriteProbe<'a> {
+    store: &'a dyn FileStore,
+    byte_limit: u64,
 }
 
-/// Re-read `path` and check `expectation` without writing anything.
-///
-/// `read_bytes` supplies the exact-byte probe (`FileStore::load_bytes` for
-/// store-backed writes, `rustpad_storage::files::read_exact` for raw custom
-/// codec writes that bypass the FileStore abstraction). `load_text` supplies
-/// decoded versions for conflict details and the `Unchanged` baseline check.
-///
-/// Returns the blocking [`Conflict`] when the precondition fails, or `Ok(())`
-/// when the caller may proceed with its write.
-pub(crate) fn check_expectation<RB, LT>(
+impl WriteProbe<'_> {
+    fn bytes(self, path: &Path) -> Result<BoundedRead, StorageError> {
+        if self.store.is_local_filesystem() {
+            read_exact_bounded(path, self.byte_limit)
+        } else {
+            self.store.load_bytes(path).map(BoundedRead::Bytes)
+        }
+    }
+}
+
+/// Recheck the target before a raw encoded write. The target is a real
+/// local path and the descriptor read cannot grow beyond the configured cap.
+pub(crate) fn check_local_expectation(
     document: DocumentId,
     path: &Path,
     text: &str,
     expectation: &WriteExpectation,
-    read_bytes: RB,
-    load_text: LT,
-    absent_probe: AbsentProbe,
-) -> Result<(), Box<Conflict>>
-where
-    RB: Fn(&Path) -> Result<Vec<u8>, StorageError>,
-    LT: Fn(&Path) -> Result<LoadedText, StorageError>,
-{
+    byte_limit: u64,
+) -> Result<(), Box<Conflict>> {
+    check_expectation(
+        document,
+        path,
+        text,
+        expectation,
+        WriteProbe {
+            store: &rustpad_storage::files::LocalFiles,
+            byte_limit: byte_limit.max(1),
+        },
+    )
+}
+
+fn check_expectation(
+    document: DocumentId,
+    path: &Path,
+    text: &str,
+    expectation: &WriteExpectation,
+    probe: WriteProbe<'_>,
+) -> Result<(), Box<Conflict>> {
     let blocked =
         |change: ExternalChange, disk: Option<DiskVersion>, disk_error: Option<String>| {
             Box::new(blocked_conflict(
@@ -1011,6 +1419,38 @@ where
         };
         blocked(change, None, message)
     };
+    let changed_disk = |loaded: LoadedText| -> (Option<DiskVersion>, Option<String>) {
+        match check_editable_text(&loaded.text) {
+            Ok(()) => (Some(DiskVersion::from_loaded(path, loaded)), None),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "the file changed on disk and cannot be shown in the editable editor: {error}"
+                )),
+            ),
+        }
+    };
+    let oversized = |observed, limit| {
+        blocked(
+            ExternalChange::Modified,
+            None,
+            Some(format!(
+                "the file changed on disk and is now {observed} bytes, above the {limit}-byte bounded recheck limit; the write was blocked without reading it"
+            )),
+        )
+    };
+    let changed = |result: Result<LoadedText, StorageError>| {
+        let (disk, error) = match result {
+            Ok(loaded) => changed_disk(loaded),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "the file changed on disk and cannot be decoded: {error}"
+                )),
+            ),
+        };
+        blocked(ExternalChange::Modified, disk, error)
+    };
     match expectation {
         WriteExpectation::Unconditional => Ok(()),
         WriteExpectation::Unchanged(baseline) => {
@@ -1019,74 +1459,78 @@ where
                 text: baseline.text.clone(),
                 format: baseline.format,
             };
-            match load_text(path) {
+            let read = if probe.store.is_local_filesystem() {
+                let expected_bytes = baseline.format.encoding.encode(baseline.text.as_str());
+                let limit = (expected_bytes.len() as u64).max(probe.byte_limit);
+                match read_exact_bounded(path, limit) {
+                    Ok(BoundedRead::TooLarge(observed)) => return Err(oversized(observed, limit)),
+                    Ok(BoundedRead::Bytes(bytes)) if bytes == expected_bytes => return Ok(()),
+                    Ok(BoundedRead::Bytes(bytes)) => LoadedText::from_bytes(&bytes),
+                    Err(error) => return Err(unreadable(error)),
+                }
+            } else {
+                probe.store.load(path)
+            };
+            match read {
                 Ok(loaded) if expected.matches_loaded(&loaded) => Ok(()),
-                Ok(loaded) => Err(blocked(
-                    ExternalChange::Modified,
-                    Some(DiskVersion::from_loaded(path, loaded)),
-                    None,
-                )),
+                Ok(loaded) => Err(changed(Ok(loaded))),
                 Err(error) => Err(unreadable(error)),
             }
         }
-        WriteExpectation::ExactBytes(expected) => match read_bytes(path) {
-            Ok(current) if current == *expected => Ok(()),
-            Ok(_) => {
-                // Show the new external version when it can be decoded;
-                // otherwise report it as changed but undecodable.
-                let (disk, disk_error) = match load_text(path) {
-                    Ok(loaded) => (Some(DiskVersion::from_loaded(path, loaded)), None),
-                    Err(error) => (
-                        None,
-                        Some(format!(
-                            "the file changed on disk and cannot be decoded: {error}"
-                        )),
-                    ),
-                };
-                Err(blocked(ExternalChange::Modified, disk, disk_error))
-            }
+        WriteExpectation::UnchangedLarge(stamp) => match regular_file_stamp(path) {
+            Ok(actual) if actual == *stamp => Ok(()),
+            Ok(actual) => Err(blocked(
+                ExternalChange::Modified,
+                None,
+                Some(format!(
+                    "the overwrite destination changed on disk (was {} bytes; now {} bytes, file metadata differs)",
+                    stamp.len, actual.len
+                )),
+            )),
             Err(error) => Err(unreadable(error)),
         },
-        WriteExpectation::Absent => match absent_probe {
-            AbsentProbe::Decoded => match load_text(path) {
-                Err(error) if disk_error(&error) == DiskCheck::Removed => Ok(()),
-                Ok(loaded) => Err(blocked(
-                    ExternalChange::Modified,
-                    Some(DiskVersion::from_loaded(path, loaded)),
-                    None,
-                )),
-                Err(error) => Err(blocked(
-                    ExternalChange::Unreadable,
-                    None,
-                    Some(error.to_string()),
-                )),
-            },
-            AbsentProbe::RawBytes => match read_bytes(path) {
-                Ok(_) => match load_text(path) {
-                    Ok(loaded) => Err(blocked(
-                        ExternalChange::Modified,
-                        Some(DiskVersion::from_loaded(path, loaded)),
-                        None,
-                    )),
-                    Err(error) => Err(blocked(
-                        ExternalChange::Unreadable,
-                        None,
-                        Some(error.to_string()),
-                    )),
-                },
-                Err(error) => match disk_error(&error) {
-                    DiskCheck::Removed => Ok(()),
-                    DiskCheck::Unreadable(message) => {
-                        Err(blocked(ExternalChange::Unreadable, None, Some(message)))
+        WriteExpectation::ExactBytes(expected) => {
+            let probe = WriteProbe {
+                byte_limit: (expected.len() as u64).max(probe.byte_limit),
+                ..probe
+            };
+            match probe.bytes(path) {
+                Ok(BoundedRead::TooLarge(observed)) => Err(oversized(observed, probe.byte_limit)),
+                Ok(BoundedRead::Bytes(current)) if current == *expected => Ok(()),
+                Ok(BoundedRead::Bytes(current)) => {
+                    let decoded = if probe.store.is_local_filesystem() {
+                        LoadedText::from_bytes(&current)
+                    } else {
+                        probe.store.load(path)
+                    };
+                    Err(changed(decoded))
+                }
+                Err(error) => Err(unreadable(error)),
+            }
+        }
+        WriteExpectation::Absent => {
+            let loaded = if probe.store.is_local_filesystem() {
+                match probe.bytes(path) {
+                    Ok(BoundedRead::TooLarge(observed)) => {
+                        return Err(oversized(observed, probe.byte_limit));
                     }
-                    DiskCheck::Unchanged | DiskCheck::Changed(_) => Err(blocked(
-                        ExternalChange::Unreadable,
-                        None,
-                        Some(error.to_string()),
-                    )),
-                },
-            },
-        },
+                    Ok(BoundedRead::Bytes(bytes)) => {
+                        return match LoadedText::from_bytes(&bytes) {
+                            Ok(data) => Err(changed(Ok(data))),
+                            Err(error) => Err(unreadable(error)),
+                        };
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                probe.store.load(path)
+            };
+            match loaded {
+                Err(error) if disk_error(&error) == DiskCheck::Removed => Ok(()),
+                Ok(data) => Err(changed(Ok(data))),
+                Err(error) => Err(unreadable(error)),
+            }
+        }
     }
 }
 
@@ -1108,9 +1552,10 @@ pub fn save_with_recheck(
         path,
         text,
         expectation,
-        |path| store.load_bytes(path),
-        |path| store.load(path),
-        AbsentProbe::Decoded,
+        WriteProbe {
+            store,
+            byte_limit: WRITE_EXPECTATION_MAX_BYTES,
+        },
     ) {
         return Ok(WriteResult::Conflict(*conflict));
     }
@@ -1142,6 +1587,7 @@ pub(crate) fn blocked_conflict(
         local: text.to_owned(),
         disk,
         disk_error,
+        above_viewer_limit: false,
         dirty: true,
     }
 }

@@ -32,12 +32,13 @@ use std::collections::{hash_map::Entry, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::hash::Hash;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::{DocumentId, Revision};
 
-/// Proposed idle RSS acceptance target (80 MiB).
+/// Idle RSS acceptance target (80 MiB).
 pub const DEFAULT_IDLE_RSS_TARGET_BYTES: u64 = 80 * 1024 * 1024;
 /// Default total byte budget for cached derived text snapshots (24 MiB).
 pub const DEFAULT_CACHE_BYTES: usize = 24 * 1024 * 1024;
@@ -107,6 +108,62 @@ impl AsRef<str> for SharedText {
     }
 }
 
+impl Deref for SharedText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<String> for SharedText {
+    fn from(text: String) -> Self {
+        Self::new(text)
+    }
+}
+
+impl PartialEq<str> for SharedText {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SharedText {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SharedText {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<SharedText> for str {
+    fn eq(&self, other: &SharedText) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<SharedText> for &str {
+    fn eq(&self, other: &SharedText) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<SharedText> for String {
+    fn eq(&self, other: &SharedText) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl fmt::Display for SharedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// An immutable byte buffer shared by reference-counted handles.
 ///
 /// Moves an owned `Vec<u8>` into the `Arc` without copying its payload.
@@ -153,6 +210,56 @@ impl SharedBytes {
 impl AsRef<[u8]> for SharedBytes {
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
+    }
+}
+
+impl Deref for SharedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for SharedBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl PartialEq<[u8]> for SharedBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for SharedBytes {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for SharedBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<SharedBytes> for [u8] {
+    fn eq(&self, other: &SharedBytes) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl PartialEq<SharedBytes> for &[u8] {
+    fn eq(&self, other: &SharedBytes) -> bool {
+        *self == other.as_slice()
+    }
+}
+
+impl PartialEq<SharedBytes> for Vec<u8> {
+    fn eq(&self, other: &SharedBytes) -> bool {
+        self.as_slice() == other.as_slice()
     }
 }
 
@@ -2045,5 +2152,44 @@ mod tests {
         documents.close(id, None);
         assert_eq!(snapshot.shared_strong_count(), 1);
         assert_eq!(snapshot.as_str(), "payload");
+    }
+
+    #[test]
+    fn t086_invalidate_on_edit_releases_snapshot_and_keeps_stale_revision_guard() {
+        let mut cache = DocumentCache::new();
+        let mut document = Document::opened("invalidate.txt");
+        let id = document.id();
+        cache.open(id);
+        let rev0 = document.revision();
+        let first = cache.snapshot(id, rev0, || "a".repeat(128)).unwrap();
+        assert_eq!(cache.stats().snapshots.bytes, 128);
+
+        let rev1 = document.record(rev0, Change::Edit).unwrap();
+        let removed = cache.invalidate(id).expect("cached snapshot removed");
+        assert_eq!(removed.shared_strong_count(), 2);
+        drop(removed);
+        assert_eq!(first.shared_strong_count(), 1);
+        assert_eq!(cache.stats().snapshots.bytes, 0);
+        assert!(cache.cached_snapshot(id).is_none());
+
+        let second = cache.snapshot(id, rev1, || "b".repeat(256)).unwrap();
+        assert_eq!(second.as_str(), "b".repeat(256));
+        assert_eq!(cache.stats().snapshots.bytes, 256);
+        assert_eq!(
+            cache.snapshot(id, rev0, || unreachable!()).unwrap_err(),
+            CacheError::StaleRevision {
+                document: id,
+                current: rev1.number,
+                requested: rev0.number,
+            }
+        );
+        assert_eq!(cache.trim_snapshots_to(0), 256);
+        assert_eq!(cache.stats().snapshots.bytes, 0);
+        assert_eq!(first.as_str(), "a".repeat(128));
+
+        let bytes = SharedBytes::new(b"abc".to_vec());
+        assert!(bytes == b"abc".as_slice());
+        assert!(b"abc".to_vec() == bytes);
+        assert_eq!(SharedText::from("value".to_owned()), "value");
     }
 }

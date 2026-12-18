@@ -81,9 +81,22 @@ pub fn find_step(
 ) -> Result<Step, SearchError> {
     let text = engine.text();
     let version = engine.version();
+    find_step_in(engine, &text, version, query, scope, direction)
+}
+
+/// Like [`find_step`] but uses `text` already materialized for `version`
+/// (for example a shared cache snapshot) instead of copying the buffer again.
+pub(super) fn find_step_in(
+    engine: &dyn EditorEngine,
+    text: &str,
+    version: Version,
+    query: &SearchQuery,
+    scope: &ReplaceScope,
+    direction: Direction,
+) -> Result<Step, SearchError> {
     let current = current_range(engine);
     let hit = document::find_adjacent(
-        DocumentSnapshot::new(version, &text),
+        DocumentSnapshot::new(version, text),
         query,
         scope,
         current,
@@ -114,11 +127,24 @@ pub fn replace_one_step(
     replacement: &str,
     scope: &ReplaceScope,
 ) -> Result<Step, SearchError> {
-    let cancel = Cancellation::default();
     let text = engine.text();
     let version = engine.version();
+    replace_one_step_in(engine, &text, version, query, replacement, scope)
+}
+
+/// Like [`replace_one_step`] but reuses `text` for `version` and for live
+/// validation while the revision is unchanged.
+pub(super) fn replace_one_step_in(
+    engine: &dyn EditorEngine,
+    text: &str,
+    version: Version,
+    query: &SearchQuery,
+    replacement: &str,
+    scope: &ReplaceScope,
+) -> Result<Step, SearchError> {
+    let cancel = Cancellation::default();
     let planned = document::plan_replace_one(
-        DocumentSnapshot::new(version, &text),
+        DocumentSnapshot::new(version, text),
         query,
         replacement,
         scope,
@@ -150,8 +176,10 @@ pub fn replace_one_step(
             let after = plan
                 .selection_after()
                 .unwrap_or(edit.range.start..edit.range.start);
-            let live = engine.text();
-            plan.validate(DocumentSnapshot::new(engine.version(), &live))
+            let live_version = engine.version();
+            let live_owned = (live_version != version).then(|| engine.text());
+            let live = live_owned.as_deref().unwrap_or(text);
+            plan.validate(DocumentSnapshot::new(live_version, live))
                 .map_err(search_error)?;
             let new_version = engine
                 .replace(
@@ -163,9 +191,9 @@ pub fn replace_one_step(
                 )
                 .map_err(command_error)?;
             let _ = engine.select(after.clone());
-            let text = engine.text();
+            let next_text = engine.text();
             let next = document::find_adjacent(
-                DocumentSnapshot::new(new_version, &text),
+                DocumentSnapshot::new(new_version, &next_text),
                 query,
                 &next_scope,
                 after.clone(),
@@ -210,10 +238,23 @@ pub fn replace_all_step(
     replacement: &str,
     scope: &ReplaceScope,
 ) -> Result<Step, SearchError> {
-    let cancel = Cancellation::default();
     let text = engine.text();
     let version = engine.version();
-    let snapshot = DocumentSnapshot::new(version, &text);
+    replace_all_step_in(engine, &text, version, query, replacement, scope)
+}
+
+/// Like [`replace_all_step`] but uses the supplied snapshot text and only
+/// re-materializes live text if the revision changed before validation.
+pub(super) fn replace_all_step_in(
+    engine: &dyn EditorEngine,
+    text: &str,
+    version: Version,
+    query: &SearchQuery,
+    replacement: &str,
+    scope: &ReplaceScope,
+) -> Result<Step, SearchError> {
+    let cancel = Cancellation::default();
+    let snapshot = DocumentSnapshot::new(version, text);
     let plan = document::plan_replace_all(snapshot, query, replacement, scope, &cancel)
         .map_err(search_error)?;
     let Some(plan) = plan else {
@@ -226,10 +267,12 @@ pub fn replace_all_step(
             FindOutcome::Replaced { count: 0 }
         }));
     };
-    let live = engine.text();
-    plan.validate(DocumentSnapshot::new(engine.version(), &live))
+    let live_version = engine.version();
+    let live_owned = (live_version != version).then(|| engine.text());
+    let live = live_owned.as_deref().unwrap_or(text);
+    plan.validate(DocumentSnapshot::new(live_version, live))
         .map_err(search_error)?;
-    let edit = combined_edit(&text, &plan.edits).ok_or(SearchError::InvalidScope)?;
+    let edit = combined_edit(text, &plan.edits).ok_or(SearchError::InvalidScope)?;
     let caret = edit.range.start + edit.replacement.len();
     let new_version = engine.replace(version, &edit).map_err(command_error)?;
     let selected = match scope {
@@ -273,8 +316,18 @@ pub fn find_all_hits(
 ) -> Result<Vec<SearchHit>, SearchError> {
     let text = engine.text();
     let version = engine.version();
+    find_all_hits_in(version, &text, query, scope)
+}
+
+/// Like [`find_all_hits`] over an already available snapshot text.
+pub(super) fn find_all_hits_in(
+    version: Version,
+    text: &str,
+    query: &SearchQuery,
+    scope: &ReplaceScope,
+) -> Result<Vec<SearchHit>, SearchError> {
     let matches = document::find_matches(
-        DocumentSnapshot::new(version, &text),
+        DocumentSnapshot::new(version, text),
         query,
         scope,
         &Cancellation::default(),
@@ -282,7 +335,7 @@ pub fn find_all_hits(
     .map_err(search_error)?;
     Ok(matches
         .into_iter()
-        .filter_map(|found| document_hit(version, &text, found.range))
+        .filter_map(|found| document_hit(version, text, found.range))
         .collect())
 }
 

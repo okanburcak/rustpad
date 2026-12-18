@@ -58,7 +58,7 @@
 
 mod gtk_view;
 
-pub use gtk_view::LargeFileViewer;
+pub use gtk_view::{IndexingEvent, LargeFileViewer};
 
 use std::fmt;
 use std::ops::Range;
@@ -247,7 +247,9 @@ pub enum LargeViewError {
         progress: IndexProgress,
         budget_bytes: u64,
     },
-    /// Requested line does not exist in the indexed file.
+    /// Requested line does not exist in the file. `total_lines` is `0` only
+    /// when a target beyond the maximum possible line count was rejected from
+    /// the known file size before the exact line count was indexed.
     LineOutOfRange { line: u64, total_lines: u64 },
     /// Byte range is reversed or extends past the end of the file.
     InvalidSelectionRange { start: u64, end: u64, file_len: u64 },
@@ -263,6 +265,8 @@ pub enum LargeViewError {
         expected: u64,
         actual: usize,
     },
+    /// The desktop clipboard did not accept the selected bytes.
+    ClipboardUnavailable,
 }
 
 impl LargeViewError {
@@ -298,12 +302,18 @@ impl fmt::Display for LargeViewError {
                 progress.total_bytes,
                 format_bytes(*budget_bytes),
             ),
-            LargeViewError::LineOutOfRange { line, total_lines } => write!(
-                f,
-                "line {} is outside the file ({} lines)",
-                line.saturating_add(1),
-                total_lines
-            ),
+            LargeViewError::LineOutOfRange { line, total_lines } => {
+                if *total_lines == 0 {
+                    write!(f, "line {} is outside the file", line.saturating_add(1))
+                } else {
+                    write!(
+                        f,
+                        "line {} is outside the file ({} lines)",
+                        line.saturating_add(1),
+                        total_lines
+                    )
+                }
+            }
             LargeViewError::InvalidSelectionRange {
                 start,
                 end,
@@ -333,6 +343,9 @@ impl fmt::Display for LargeViewError {
                 f,
                 "short read at byte {offset}: expected {expected} bytes, got {actual}"
             ),
+            LargeViewError::ClipboardUnavailable => {
+                f.write_str("the desktop clipboard could not accept the selection")
+            }
         }
     }
 }
@@ -526,6 +539,14 @@ struct CachedViewport {
     snapshot: ViewportSnapshot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingScroll {
+    /// Previously committed top line, restored if this navigation fails.
+    origin: u64,
+    /// Go to Line style request: a past-EOF target is an error, not a clamp.
+    exact: bool,
+}
+
 /// Virtualized read-only model for one large file.
 ///
 /// All line and selection coordinates are original file byte offsets. The
@@ -540,6 +561,7 @@ pub struct LargeFileDocument {
     first_line: u64,
     selection: Option<Range<u64>>,
     cache: Option<CachedViewport>,
+    pending_scroll: Option<PendingScroll>,
 }
 
 impl fmt::Debug for LargeFileDocument {
@@ -570,6 +592,7 @@ impl LargeFileDocument {
             first_line: 0,
             selection: None,
             cache: None,
+            pending_scroll: None,
         })
     }
 
@@ -747,6 +770,7 @@ impl LargeFileDocument {
         let progress = self.index.reopen()?;
         self.cache = None;
         self.selection = None;
+        self.pending_scroll = None;
         Ok(progress)
     }
 
@@ -768,6 +792,28 @@ impl LargeFileDocument {
     pub fn render_viewport_cancellable<F>(
         &mut self,
         mut cancelled: F,
+    ) -> Result<ViewportSnapshot, LargeViewError>
+    where
+        F: FnMut() -> bool,
+    {
+        let result = self.render_viewport_cancellable_inner(&mut cancelled);
+        match result {
+            Ok(snapshot) => {
+                self.pending_scroll = None;
+                Ok(snapshot)
+            }
+            Err(error) => {
+                if !error.is_index_incomplete() {
+                    self.restore_pending_scroll();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn render_viewport_cancellable_inner<F>(
+        &mut self,
+        cancelled: &mut F,
     ) -> Result<ViewportSnapshot, LargeViewError>
     where
         F: FnMut() -> bool,
@@ -798,7 +844,7 @@ impl LargeFileDocument {
                 }
             }
         }
-        let snapshot = self.build_viewport(&mut cancelled)?;
+        let snapshot = self.build_viewport(cancelled)?;
         self.first_line = snapshot.first_line;
         self.cache = Some(CachedViewport {
             key: ViewportKey {
@@ -813,15 +859,50 @@ impl LargeFileDocument {
         Ok(snapshot)
     }
 
+    fn restore_pending_scroll(&mut self) {
+        if let Some(pending) = self.pending_scroll.take() {
+            self.first_line = pending.origin;
+        }
+    }
+
+    /// Resolve the requested top line against the line count when known.
+    /// An exact navigation (Go to Line) past EOF is an error and restores the
+    /// prior location; scrolling keeps its historical clamp behaviour.
+    fn resolve_first_line(&mut self, requested: u64) -> Result<u64, LargeViewError> {
+        if let Some(total) = self.index.line_count() {
+            if requested >= total {
+                if self.pending_scroll.is_some_and(|pending| pending.exact) {
+                    self.restore_pending_scroll();
+                    self.cache = None;
+                    return Err(LargeViewError::LineOutOfRange {
+                        line: requested,
+                        total_lines: total,
+                    });
+                }
+                return Ok(clamp_line(requested, total));
+            }
+            return Ok(requested);
+        }
+        if requested > self.index.file_len()
+            && self.pending_scroll.is_some_and(|pending| pending.exact)
+        {
+            self.restore_pending_scroll();
+            self.cache = None;
+            return Err(LargeViewError::LineOutOfRange {
+                line: requested,
+                total_lines: 0,
+            });
+        }
+        Ok(requested)
+    }
+
     fn build_viewport<F>(&mut self, cancelled: &mut F) -> Result<ViewportSnapshot, LargeViewError>
     where
         F: FnMut() -> bool,
     {
         self.index.verify_unchanged()?;
-        let mut first = self.first_line;
-        if let Some(total) = self.index.line_count() {
-            first = clamp_line(first, total);
-        }
+        let requested = self.first_line;
+        let mut first = self.resolve_first_line(requested)?;
         let viewport = self.config.viewport_lines as u64;
         let overscan = self.config.overscan_lines as u64;
         let mut preliminary_end = first.saturating_add(viewport).saturating_add(overscan);
@@ -830,9 +911,7 @@ impl LargeFileDocument {
         }
         let needed_last = preliminary_end.saturating_sub(1);
         self.ensure_lines_ready(needed_last, cancelled)?;
-        if let Some(total) = self.index.line_count() {
-            first = clamp_line(first, total);
-        }
+        first = self.resolve_first_line(requested)?;
         let render_start = first.saturating_sub(overscan);
         let mut render_end = first.saturating_add(viewport).saturating_add(overscan);
         if let Some(total) = self.index.line_count() {
@@ -991,7 +1070,7 @@ impl LargeFileDocument {
         if let Some(total) = self.index.line_count() {
             target = target.min(total.saturating_sub(1));
         }
-        self.scroll_to_line(target)
+        self.navigate_to_line(target, false)
     }
 
     /// Scroll by whole viewport pages (negative scrolls up).
@@ -1000,11 +1079,7 @@ impl LargeFileDocument {
         self.scroll_lines(delta)
     }
 
-    /// Move the viewport to an existing line using at most the configured
-    /// render indexing budget. If the index has not reached that line yet,
-    /// returns [`LargeViewError::IndexIncomplete`] and keeps the requested line
-    /// as the viewport top for the next render after more indexing.
-    pub fn scroll_to_line(&mut self, line: u64) -> Result<ViewportSnapshot, LargeViewError> {
+    fn validate_line_target(&self, line: u64) -> Result<(), LargeViewError> {
         if let Some(total) = self.index.line_count() {
             if line >= total {
                 return Err(LargeViewError::LineOutOfRange {
@@ -1012,15 +1087,51 @@ impl LargeFileDocument {
                     total_lines: total,
                 });
             }
+        } else if line > self.index.file_len() {
+            return Err(LargeViewError::LineOutOfRange {
+                line,
+                total_lines: 0,
+            });
         }
-        self.first_line = line;
-        match self.render_viewport() {
-            Err(error) if !error.is_index_incomplete() => {
-                self.cache = None;
-                Err(error)
+        Ok(())
+    }
+
+    fn navigate_to_line(
+        &mut self,
+        line: u64,
+        exact: bool,
+    ) -> Result<ViewportSnapshot, LargeViewError> {
+        self.index.verify_unchanged()?;
+        let mut target = line;
+        if exact {
+            self.validate_line_target(target)?;
+        } else {
+            // A zero-based line can never exceed the file length (the worst
+            // case is a file made only of line breaks).
+            let file_len = self.index.file_len();
+            if target > file_len {
+                target = file_len;
             }
-            result => result,
+            if let Some(total) = self.index.line_count() {
+                target = clamp_line(target, total);
+            }
         }
+        let origin = self
+            .pending_scroll
+            .map_or(self.first_line, |pending| pending.origin);
+        self.pending_scroll = Some(PendingScroll { origin, exact });
+        self.first_line = target;
+        self.render_viewport()
+    }
+
+    /// Move the viewport to an existing line using at most the configured
+    /// render indexing budget. If the index has not reached that line yet,
+    /// returns [`LargeViewError::IndexIncomplete`] and keeps the requested line
+    /// as the viewport top for the next render after more indexing. A line past
+    /// EOF is reported as an error (including when it is only discovered at
+    /// EOF while indexing) and leaves the previous location intact.
+    pub fn scroll_to_line(&mut self, line: u64) -> Result<ViewportSnapshot, LargeViewError> {
+        self.navigate_to_line(line, true)
     }
 
     /// Jump to a zero-based line anywhere in the file. The sparse index is
@@ -1043,6 +1154,7 @@ impl LargeFileDocument {
         F: FnMut() -> bool,
     {
         self.index.verify_unchanged()?;
+        self.validate_line_target(line)?;
         if !self.index.is_complete() {
             let result = self.index.advance_cancellable(u64::MAX, &mut cancelled);
             self.cache = None;
@@ -1055,9 +1167,20 @@ impl LargeFileDocument {
                 total_lines: total,
             });
         }
+        let origin = self
+            .pending_scroll
+            .map_or(self.first_line, |pending| pending.origin);
+        self.pending_scroll = None;
         self.first_line = line;
         self.cache = None;
-        self.render_viewport_cancellable(cancelled)
+        match self.render_viewport_cancellable(cancelled) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                self.first_line = origin;
+                self.cache = None;
+                Err(error)
+            }
+        }
     }
 
     /// Select a non-empty UTF-8 byte range in original file offsets. Both

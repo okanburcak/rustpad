@@ -34,9 +34,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
-use crate::codec::{self, CodecError, DecodedText, Encoding as CodecEncoding};
+use crate::codec::{self, check_editable_text, CodecError, DecodedText, Encoding as CodecEncoding};
 use crate::files::FileState;
-use crate::watch::FileIdentity;
+use crate::watch::{FileIdentity, FileVersion};
 use crate::{
     Encoding as LegacyEncoding, FileFormat as LegacyFileFormat, LineEnding as LegacyLineEnding,
 };
@@ -95,6 +95,12 @@ pub struct AsyncOpenLimits {
     /// Largest file a worker will read. A file larger than this fails with
     /// [`OpenFailure::TooLarge`] and no decoded buffer is produced.
     pub max_file_bytes: u64,
+    /// Files strictly larger than this are not read into an editable buffer:
+    /// the worker reports [`OpenFailure::RequiresLargeViewer`] as soon as the
+    /// opened descriptor or a read crosses this limit so the caller can route
+    /// the file to the bounded large-file viewer without a complete read.
+    /// `u64::MAX` disables the check.
+    pub large_view_bytes: u64,
     /// Read buffer size / bounded read chunk.
     pub chunk_bytes: usize,
     /// Maximum number of active workers plus ready handoff results.
@@ -114,6 +120,7 @@ impl Default for AsyncOpenLimits {
     fn default() -> Self {
         Self {
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            large_view_bytes: u64::MAX,
             chunk_bytes: DEFAULT_CHUNK_BYTES,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             handoff_capacity: DEFAULT_HANDOFF_CAPACITY,
@@ -124,8 +131,12 @@ impl Default for AsyncOpenLimits {
 }
 
 impl AsyncOpenLimits {
-    fn normalized(mut self) -> Self {
+    /// The limits actually enforced by [`AsyncOpenService::new`]. Callers
+    /// that display or persist budgets must use this instead of reimplementing
+    /// the normalization, so the visible values always match the service.
+    pub fn normalized(mut self) -> Self {
         self.max_file_bytes = self.max_file_bytes.max(1);
+        self.large_view_bytes = self.large_view_bytes.max(1);
         self.chunk_bytes = self.chunk_bytes.max(1);
         self.max_in_flight = self.max_in_flight.max(1);
         self.handoff_capacity = self.handoff_capacity.max(self.max_in_flight);
@@ -175,6 +186,15 @@ pub enum OpenFailure {
         /// the size of the chunk that crossed the limit.
         observed_bytes: u64,
     },
+    /// The file crossed the configured large-file viewer threshold while it
+    /// was being opened. No decoded editable buffer was produced (and reading
+    /// stopped at the threshold), so the caller can open the path in the
+    /// bounded read-only viewer instead of showing an error.
+    RequiresLargeViewer {
+        path: PathBuf,
+        threshold_bytes: u64,
+        observed_bytes: u64,
+    },
     Io {
         path: PathBuf,
         kind: io::ErrorKind,
@@ -210,6 +230,15 @@ impl fmt::Display for OpenFailure {
                 "{} is too large to open asynchronously ({observed_bytes} bytes; limit {limit_bytes} bytes)",
                 path.display()
             ),
+            OpenFailure::RequiresLargeViewer {
+                path,
+                threshold_bytes,
+                observed_bytes,
+            } => write!(
+                f,
+                "{} is above the editable-buffer viewer threshold ({observed_bytes} bytes; threshold {threshold_bytes} bytes) and must open in the large-file viewer",
+                path.display()
+            ),
             OpenFailure::Io {
                 path, message, ..
             } => {
@@ -228,7 +257,10 @@ impl std::error::Error for OpenFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             OpenFailure::Decode(error) => Some(error),
-            _ => None,
+            OpenFailure::TooLarge { .. }
+            | OpenFailure::RequiresLargeViewer { .. }
+            | OpenFailure::NotRegularFile { .. }
+            | OpenFailure::Io { .. } => None,
         }
     }
 }
@@ -290,6 +322,14 @@ pub struct OpenedFile {
     /// Exact bytes the text was decoded from, usable as the watcher/save
     /// baseline without a second read.
     pub bytes: Vec<u8>,
+    /// Watcher baseline (length, descriptor mtime, digest of `bytes`,
+    /// identity) computed on the worker so installing the result needs no
+    /// file I/O or hashing on the UI thread. `modified` is `None` when the
+    /// file's size changed while it was read (the version is then not a
+    /// stable disk state, and the next watcher poll reports the change).
+    pub version: FileVersion,
+    /// Whether the opened descriptor's permissions are read-only.
+    pub read_only: bool,
 }
 
 /// One completed operation, tagged with the tab and operation it belongs to.
@@ -327,6 +367,7 @@ pub struct AsyncOpenStats {
     pub handoff_capacity: usize,
     pub progress_capacity: usize,
     pub max_file_bytes: u64,
+    pub large_view_bytes: u64,
     pub chunk_bytes: usize,
     pub counters: AsyncOpenCounters,
 }
@@ -430,6 +471,7 @@ impl AsyncOpenService {
             handoff_capacity: self.shared.limits.handoff_capacity,
             progress_capacity: self.shared.limits.progress_capacity,
             max_file_bytes: self.shared.limits.max_file_bytes,
+            large_view_bytes: self.shared.limits.large_view_bytes,
             chunk_bytes: self.shared.limits.chunk_bytes,
             counters: state.counters,
         }
@@ -667,8 +709,10 @@ impl Drop for AsyncOpenService {
     }
 }
 
-/// Map a codec encoding to the legacy `FileFormat` stored in `FileState`,
-/// matching `crates/app/src/encoding/open.rs::legacy_format_for`.
+/// Map a codec encoding to the legacy `FileFormat` stored in `FileState`.
+/// This is the only implementation: the application's synchronous open
+/// (`rustpad_app::encoding::legacy_format_for`) delegates here, so async and
+/// synchronous opens always agree on save/encoding semantics.
 pub fn legacy_format_for(encoding: CodecEncoding, text: &str) -> LegacyFileFormat {
     let legacy = match encoding {
         CodecEncoding::Utf8Bom => LegacyEncoding::Utf8Bom,
@@ -840,6 +884,13 @@ fn read_and_decode(
     };
     let total_bytes = Some(metadata.len());
     send_progress(progress, tab, operation, OpenPhase::Reading, 0, total_bytes);
+    if metadata.len() > limits.large_view_bytes {
+        return Some(Err(OpenFailure::RequiresLargeViewer {
+            path: path.to_path_buf(),
+            threshold_bytes: limits.large_view_bytes,
+            observed_bytes: metadata.len(),
+        }));
+    }
     if metadata.len() > limits.max_file_bytes {
         return Some(Err(OpenFailure::TooLarge {
             path: path.to_path_buf(),
@@ -848,7 +899,11 @@ fn read_and_decode(
         }));
     }
     let identity = identity_of(&metadata);
-    let initial_capacity = metadata.len().min(limits.max_file_bytes).min(1024 * 1024) as usize;
+    let initial_capacity = metadata
+        .len()
+        .min(limits.max_file_bytes)
+        .min(limits.large_view_bytes)
+        .min(1024 * 1024) as usize;
     let mut bytes = Vec::with_capacity(initial_capacity);
     let mut buffer = vec![0u8; limits.chunk_bytes];
     let mut last_progress = 0u64;
@@ -861,6 +916,17 @@ fn read_and_decode(
             Ok(0) => break,
             Ok(read) => {
                 let new_len = bytes.len() as u64 + read as u64;
+                // Check the viewer routing threshold before the ordinary
+                // async limit: a file that grew past the viewer threshold
+                // while it was being read must open in the bounded viewer
+                // instead of failing as TooLarge.
+                if new_len > limits.large_view_bytes {
+                    return Some(Err(OpenFailure::RequiresLargeViewer {
+                        path: path.to_path_buf(),
+                        threshold_bytes: limits.large_view_bytes,
+                        observed_bytes: new_len,
+                    }));
+                }
                 if new_len > limits.max_file_bytes {
                     return Some(Err(OpenFailure::TooLarge {
                         path: path.to_path_buf(),
@@ -925,9 +991,18 @@ fn read_and_decode(
     let format = decoded.format;
     let line_endings = decoded.line_endings;
     let text = decoded.text;
+    if let Err(error) = check_editable_text(&text) {
+        return Some(Err(OpenFailure::Decode(error)));
+    }
     let legacy_format = legacy_format_for(format.encoding, &text);
     let mut state = FileState::untitled();
     state.adopt_saved(Some(path), &text, legacy_format);
+    // A size change during the read means the metadata does not describe
+    // the bytes; drop the mtime so the baseline cannot match by accident.
+    let modified = (metadata.len() == bytes.len() as u64)
+        .then(|| metadata.modified().ok())
+        .flatten();
+    let version = FileVersion::of_loaded_bytes(&bytes, modified, identity);
     Some(Ok(OpenedFile {
         path: path.to_path_buf(),
         state,
@@ -937,6 +1012,8 @@ fn read_and_decode(
         line_endings,
         identity,
         bytes,
+        version,
+        read_only: metadata.permissions().readonly(),
     }))
 }
 
@@ -1137,6 +1214,41 @@ mod tests {
             );
         }
         assert_eq!(service.try_complete(), None);
+    }
+
+    /// Regression (T091 fix-02): the worker supplies the watcher baseline so
+    /// installing a result never re-reads or re-hashes the file on the UI
+    /// thread. The baseline must equal the watcher's own capture of the
+    /// unchanged file and still detect a later external write.
+    #[test]
+    fn t091_worker_version_is_a_quiet_watcher_baseline_and_detects_changes() {
+        let scratch = Scratch::new("version");
+        let path = scratch.path("watched.txt");
+        fs::write(&path, "first line\r\nsecond").unwrap();
+        let service = AsyncOpenService::new(AsyncOpenLimits {
+            chunk_bytes: 4,
+            progress_step_bytes: 4,
+            ..AsyncOpenLimits::default()
+        });
+        service.open(TabId(1), &path, None).unwrap();
+        let opened = wait_completion(&service, Duration::from_secs(3))
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(opened.version.len, opened.bytes.len() as u64);
+        assert!(opened.version.modified.is_some());
+        assert_eq!(opened.version.identity, opened.identity);
+        assert!(!opened.read_only);
+
+        let watcher = crate::watch::FileWatcher::with_loaded_version(&path, opened.version.clone());
+        assert_eq!(watcher.poll(), None, "unchanged file must be quiet");
+        // Same digest as the watcher's own baseline for the same bytes.
+        assert!(watcher.rebase_to_bytes(&opened.bytes));
+
+        let watcher = crate::watch::FileWatcher::with_loaded_version(&path, opened.version);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, "external change\n").unwrap();
+        assert!(watcher.poll().is_some(), "external write must be reported");
     }
 
     #[test]
@@ -1402,6 +1514,46 @@ mod tests {
         assert_eq!(stats.counters.delivered_ok, 1);
     }
 
+    /// Regression (T091 fix-21): the asynchronous ordinary open worker checks
+    /// decoded text for U+0000 (not raw bytes, so UTF-16 zero bytes are fine)
+    /// and returns a decoder failure instead of producing an empty/truncated
+    /// editable document.
+    #[test]
+    fn t091_async_open_rejects_decoded_nul_and_allows_utf16_zero_bytes() {
+        let scratch = Scratch::new("decoded-nul");
+        let service = AsyncOpenService::new(AsyncOpenLimits {
+            max_file_bytes: 4096,
+            chunk_bytes: 4,
+            progress_step_bytes: 4,
+            ..AsyncOpenLimits::default()
+        });
+
+        let nul = scratch.path("nul.txt");
+        fs::write(&nul, b"head\0tail\n").unwrap();
+        let operation = service.open(TabId(1), &nul, None).unwrap();
+        let completion = wait_completion(&service, Duration::from_secs(3))
+            .expect("NUL open must complete as a failure");
+        assert_eq!(completion.operation, operation);
+        match completion.result {
+            Err(OpenFailure::Decode(CodecError::NulCharacter { byte_offset: 4 })) => {}
+            other => panic!("expected a NUL decode failure, got {other:?}"),
+        }
+
+        let utf16 = scratch.path("utf16.txt");
+        let bytes = CodecEncoding::Utf16LeBom
+            .encode_checked("head tail\n")
+            .unwrap();
+        assert!(bytes.contains(&0u8));
+        fs::write(&utf16, bytes).unwrap();
+        let operation = service.open(TabId(2), &utf16, None).unwrap();
+        let completion =
+            wait_completion(&service, Duration::from_secs(3)).expect("UTF-16 completion");
+        assert_eq!(completion.operation, operation);
+        let opened = completion.result.expect("UTF-16 zero bytes decode as text");
+        assert_eq!(opened.text, "head tail\n");
+        assert_eq!(opened.encoding, CodecEncoding::Utf16LeBom);
+    }
+
     #[cfg(unix)]
     #[test]
     fn t080_worker_rejects_fifo_and_other_non_regular_files_without_blocking() {
@@ -1606,5 +1758,76 @@ mod tests {
         drop(service);
         thread::sleep(Duration::from_millis(10));
         assert!(dropped_operation != retry);
+    }
+
+    /// Regression (T091 fix-24): a file that crosses the large-file viewer
+    /// threshold after an ordinary open started (either before the worker
+    /// opened its descriptor or while it was reading) must stop as
+    /// `RequiresLargeViewer`, not decode a full buffer and not fail as
+    /// `TooLarge` once it also passes `max_file_bytes`.
+    #[test]
+    fn t091_async_open_reports_large_viewer_required_before_buffer_or_too_large() {
+        let scratch = Scratch::new("large-view-route");
+
+        // Metadata already beyond the viewer threshold (and beyond the async
+        // limit): the viewer route takes precedence over TooLarge.
+        let already_large = scratch.path("already-large.txt");
+        fs::write(&already_large, vec![b'a'; 512]).unwrap();
+        let service = AsyncOpenService::new(AsyncOpenLimits {
+            max_file_bytes: 1024,
+            large_view_bytes: 256,
+            chunk_bytes: 16,
+            ..AsyncOpenLimits::default()
+        });
+        assert_eq!(service.limits().large_view_bytes, 256);
+        let operation = service.open(TabId(1), &already_large, None).unwrap();
+        let completion = wait_completion(&service, Duration::from_secs(3)).unwrap();
+        assert_eq!(completion.operation, operation);
+        match completion.result {
+            Err(OpenFailure::RequiresLargeViewer {
+                path,
+                threshold_bytes,
+                observed_bytes,
+            }) => {
+                assert_eq!(path, already_large);
+                assert_eq!(threshold_bytes, 256);
+                assert_eq!(observed_bytes, 512);
+            }
+            other => panic!("expected RequiresLargeViewer, got {other:?}"),
+        }
+
+        // The file starts below the viewer threshold but grows past both it
+        // and max_file_bytes while the worker is reading.
+        let growing = scratch.path("growing.txt");
+        fs::write(&growing, vec![b'g'; 128 * 1024]).unwrap();
+        let service = AsyncOpenService::new(AsyncOpenLimits {
+            max_file_bytes: 512 * 1024,
+            large_view_bytes: 256 * 1024,
+            chunk_bytes: 1,
+            progress_step_bytes: 1024 * 1024,
+            ..AsyncOpenLimits::default()
+        });
+        let operation = service.open(TabId(2), &growing, None).unwrap();
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&growing).unwrap();
+            file.write_all(&vec![b'h'; 512 * 1024]).unwrap();
+        }
+        let completion = wait_completion(&service, Duration::from_secs(10)).unwrap();
+        assert_eq!(completion.operation, operation);
+        match completion.result {
+            Err(OpenFailure::RequiresLargeViewer {
+                threshold_bytes,
+                observed_bytes,
+                ..
+            }) => {
+                assert_eq!(threshold_bytes, 256 * 1024);
+                assert!(
+                    observed_bytes > threshold_bytes,
+                    "worker must stop only after crossing the viewer threshold"
+                );
+            }
+            other => panic!("expected RequiresLargeViewer for growing file, got {other:?}"),
+        }
     }
 }

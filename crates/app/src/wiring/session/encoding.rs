@@ -2,9 +2,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::prelude::*;
+use rustpad_storage::files::{read_exact_bounded, BoundedRead};
 
 use crate::encoding::{
     error_status, menu_entries, parse_encoding_label, Applied, DiskSource, DocumentEncoding,
@@ -131,19 +134,44 @@ pub fn apply_current(shell: &Rc<Shell>, command: EncodingCommand) {
     apply_for_tab(shell, &tab, command);
 }
 
+struct FileForEncoding {
+    path: Option<PathBuf>,
+    limit: u64,
+}
+
+impl DiskSource for FileForEncoding {
+    fn read_bytes(&self) -> Option<io::Result<Vec<u8>>> {
+        let path = self.path.as_deref()?;
+        Some(match read_exact_bounded(path, self.limit) {
+            Ok(BoundedRead::Bytes(bytes)) => Ok(bytes),
+            Ok(BoundedRead::TooLarge(size)) => Err(io::Error::other(format!(
+                "the file is {size} bytes, above the large-file viewer limit. Open it in the read-only viewer"
+            ))),
+            Err(error) => Err(io::Error::other(error)),
+        })
+    }
+}
+
 /// Apply an encoding command to one tab. Mutating commands are refused for
 /// read-only documents, and errors never write or alter the undo history.
 pub fn apply_for_tab(shell: &Rc<Shell>, tab: &Rc<Tab>, command: EncodingCommand) {
+    if !tab.has_editor_document() {
+        shell.refuse_large_view_command(&command.label());
+        return;
+    }
     if tab.is_read_only() && command.is_mutating() {
         let error = crate::encoding::EncodingCommandError::ReadOnly;
         let message = error_status(&error);
         shell.show_status(message.kind, message.text);
         return;
     }
-    let disk = tab.path();
+    let disk = FileForEncoding {
+        path: tab.path(),
+        limit: shell.large_view_threshold(),
+    };
     let target = Target {
         engine: tab.engine(),
-        disk: &disk as &dyn DiskSource,
+        disk: &disk,
         text_dirty: tab.file_state().is_dirty(&tab.engine().text()),
         read_only: tab.is_read_only(),
     };
@@ -218,10 +246,13 @@ pub fn apply_for_tab(shell: &Rc<Shell>, tab: &Rc<Tab>, command: EncodingCommand)
                 let Some(tab) = shell.tabs().tab(document) else {
                     return;
                 };
-                let disk = tab.path();
+                let disk = FileForEncoding {
+                    path: tab.path(),
+                    limit: shell.large_view_threshold(),
+                };
                 let target = Target {
                     engine: tab.engine(),
-                    disk: &disk as &dyn DiskSource,
+                    disk: &disk,
                     text_dirty: tab.file_state().is_dirty(&tab.engine().text()),
                     read_only: tab.is_read_only(),
                 };

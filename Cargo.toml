@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["spikes/gtk"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 publish = false
 
@@ -18,6 +18,7 @@ publish = false
 rustpad-session = { path = "crates/session" }
 rustpad-search = { path = "crates/search" }
 rustpad-contracts = { path = "crates/contracts" }
+rustpad-document = { path = "crates/document" }
 
 rustpad-format-json = { path = "crates/format-json" }
 rustpad-format-xml = { path = "crates/format-xml" }

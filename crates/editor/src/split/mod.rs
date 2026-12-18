@@ -774,6 +774,9 @@ impl PaneInner {
 impl Drop for PaneInner {
     fn drop(&mut self) {
         self.cleanup();
+        // A detached GtkSourceView may outlive this pane through its gutter
+        // snapshot. Other panes keep their own references to the document.
+        self.view.set_buffer(None::<&gtk::TextBuffer>);
     }
 }
 

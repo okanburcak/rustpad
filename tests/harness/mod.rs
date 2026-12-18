@@ -65,6 +65,28 @@ fn t012_harness_locates_workspace_and_fixtures() {
     assert_eq!(formatter.validate(&json), Ok(()));
 }
 
+/// Regression (T091 fix-33): the README verification/source-check
+/// prerequisites include `libxtst6`, matching CI and the performance input
+/// path that needs XTest.
+#[test]
+fn t091_readme_verification_prerequisites_include_libxtst6() {
+    let readme = std::fs::read_to_string(workspace_root().join("README.md")).unwrap();
+    assert!(
+        readme
+            .lines()
+            .any(|line| line.contains("bash scripts/ci/check.sh")),
+        "README documents the verification script"
+    );
+    let install_line = readme
+        .lines()
+        .find(|line| line.contains("sudo apt install") && line.contains("xvfb"))
+        .expect("README has a verification install command");
+    assert!(
+        install_line.contains("libxtst6"),
+        "README verification install must include libxtst6: {install_line}"
+    );
+}
+
 #[test]
 fn t012_window_with_editor_maps_under_virtual_display() {
     let (mapped, title, text) = gtk_thread::run(|| {

@@ -913,3 +913,278 @@ fn t066_folder_replace_skips_codec_changed_after_preview() {
         window.destroy();
     });
 }
+
+#[test]
+fn t086_editor_search_shares_text_snapshot_and_releases_on_edit_trim_and_close() {
+    gtk_thread::run(|| {
+        let (window, shell, search) = new_shell();
+        let tab = shell.current().unwrap();
+        let engine = tab.engine();
+        let original = "alpha needle beta needle gamma\n".to_owned();
+        engine.load(&original);
+        assert_eq!(shell.tabs().memory_cache_stats().snapshots.bytes, 0);
+
+        let request = |id: u64, action: FindAction, replacement: Option<&str>| FindRequest {
+            id,
+            action,
+            query: SearchQuery {
+                text: "needle".into(),
+                ..SearchQuery::default()
+            },
+            scope: SearchScope::Document,
+            replacement: replacement.map(str::to_owned),
+        };
+
+        // A real Find All goes through the normal editor path and materializes
+        // the buffer text once through the bounded revision-checked cache.
+        let outcome = search
+            .handle(&request(1, FindAction::FindAll, None))
+            .unwrap();
+        assert_eq!(outcome, FindOutcome::Listed { matches: 2 });
+        let stats = shell.tabs().memory_cache_stats();
+        assert_eq!(stats.snapshots.copies_loaded, 1);
+        assert_eq!(stats.snapshots.bytes, original.len());
+        assert_eq!(stats.snapshots.entries, 1);
+        let cached = tab.cached_text_snapshot().expect("search populated cache");
+        assert_eq!(cached.as_str(), original.as_str());
+
+        // A second operation at the same revision shares the allocation.
+        let outcome = search
+            .handle(&request(2, FindAction::FindAll, None))
+            .unwrap();
+        assert_eq!(outcome, FindOutcome::Listed { matches: 2 });
+        let stats = shell.tabs().memory_cache_stats();
+        assert_eq!(stats.snapshots.copies_loaded, 1);
+        assert!(stats.snapshots.copies_avoided >= 1);
+        let first = tab.text_snapshot();
+        let second = tab.text_snapshot();
+        assert!(first.shares_text_with(&second));
+        assert!(first.shares_text_with(&cached));
+        assert!(first.shared_strong_count() >= 3);
+
+        // Replace All still edits as one undo unit and immediately releases the
+        // old cached snapshot on the buffer change.
+        let outcome = search
+            .handle(&request(3, FindAction::ReplaceAll, Some("x")))
+            .unwrap();
+        assert_eq!(outcome, FindOutcome::Replaced { count: 2 });
+        assert_eq!(engine.text(), "alpha x beta x gamma\n");
+        assert_eq!(shell.tabs().memory_cache_stats().snapshots.bytes, 0);
+        assert!(tab.cached_text_snapshot().is_none());
+        assert_eq!(
+            first.as_str(),
+            original.as_str(),
+            "held snapshot stays valid"
+        );
+        assert!(engine.undo());
+        assert_eq!(engine.text(), original);
+        assert_eq!(
+            shell.tabs().memory_cache_stats().snapshots.bytes,
+            0,
+            "undo/redo changes also release derived snapshots"
+        );
+
+        // Explicit/idle trim releases the cache while the open tab and its
+        // buffer (and undo history) stay intact.
+        let _ = search
+            .handle(&request(4, FindAction::FindAll, None))
+            .unwrap();
+        assert_eq!(
+            shell.tabs().memory_cache_stats().snapshots.bytes,
+            original.len()
+        );
+        let freed = shell.tabs().trim_memory_cache();
+        assert_eq!(freed, original.len());
+        let stats = shell.tabs().memory_cache_stats();
+        assert_eq!(stats.snapshots.bytes, 0);
+        assert_eq!(stats.open_documents, 1);
+        assert_eq!(stats.idle_trims, 1);
+        assert!(tab.cached_text_snapshot().is_none());
+
+        // Closing the tab releases its cached snapshot; an already-held handle
+        // stays valid until the consumer drops it.
+        let _ = search
+            .handle(&request(5, FindAction::FindAll, None))
+            .unwrap();
+        let held = tab.text_snapshot();
+        let id = tab.id();
+        assert!(shell.tabs().close(id));
+        let stats = shell.tabs().memory_cache_stats();
+        assert_eq!(stats.snapshots.bytes, 0);
+        assert_eq!(stats.closed_releases, 1);
+        assert_eq!(stats.open_documents, 1, "a fresh untitled tab remains");
+        assert_eq!(held.as_str(), original.as_str());
+        window.destroy();
+    });
+}
+
+fn new_shell_with_policy(
+    policy: crate::wiring::performance::PerformancePolicy,
+) -> (gtk::Window, Rc<Shell>, Rc<SearchWiring>) {
+    let window = gtk::Window::new();
+    let shell = Shell::new(&window);
+    crate::wiring::performance::install_performance_with(&shell, policy);
+    crate::wiring::core::install_wiring(&shell);
+    shell.present();
+    pump();
+    let search = shell.search().expect("install_wiring installs search");
+    (window, shell, search)
+}
+
+/// Regression (T091 fix-33): activating a folder-search result for an
+/// ordinary file above the synchronous open limit routes through the shared
+/// background open policy with JobsUi progress, then verifies and selects the
+/// original match once the document is installed.
+#[test]
+fn t091_search_result_activation_routes_async_open_with_progress() {
+    gtk_thread::run(|| {
+        let scratch = Scratch::new("search-async-activation");
+        let dir = scratch.0.join("tree");
+        fs::create_dir_all(&dir).unwrap();
+        let mut body = String::from("needle at start\n");
+        let mut line = 0usize;
+        while body.len() < crate::shell::SYNC_OPEN_MAX_BYTES as usize + 64 * 1024 {
+            body.push_str(&format!("padding line {line:06} with enough text\n"));
+            line += 1;
+        }
+        let path = scratch.file("tree/ordinary.txt", &body);
+        let (window, shell, search) =
+            new_shell_with_policy(crate::wiring::performance::PerformancePolicy::default());
+
+        assert!(press(&shell, "<Control><Shift>f"));
+        pump();
+        let dialog = search.dialog().clone();
+        dialog.folder_entry().set_text(&dir.display().to_string());
+        dialog.query_entry().set_text("needle");
+        dialog.action_button(FindAction::FindAll).emit_clicked();
+        wait_until("folder result row", || {
+            search.panel().with_model(|model| model.rows().len() == 1)
+        });
+        let row = search.panel().with_model(|model| model.rows()[0].id);
+
+        assert_eq!(
+            search.panel().activate(row),
+            Err(results::ActivationError::Pending)
+        );
+        let tab = shell.current().unwrap();
+        let pending_tabs = shell.tabs().len();
+        assert_eq!(
+            search.panel().activate(row),
+            Err(results::ActivationError::Pending)
+        );
+        assert_eq!(
+            shell.tabs().len(),
+            pending_tabs,
+            "reactivation must reuse the pending tab"
+        );
+        assert_eq!(shell.current().unwrap().id(), tab.id());
+        assert!(
+            shell.is_open_pending(&tab),
+            "search activation must use the background open policy"
+        );
+        let performance = shell.performance().unwrap();
+        assert!(performance.jobs_ui().is_active());
+        assert!(performance.jobs_ui().cancel_button().is_sensitive());
+        assert!(
+            performance.jobs_ui().status_text().contains("Opening"),
+            "{}",
+            performance.jobs_ui().status_text()
+        );
+
+        wait_until("search result file installed", || {
+            shell.tabs().tab(tab.id()).is_some_and(|tab| {
+                tab.path().as_deref() == Some(path.as_path()) && !shell.is_open_pending(&tab)
+            })
+        });
+        wait_until("search result match selected", || {
+            shell
+                .tabs()
+                .tab(tab.id())
+                .is_some_and(|tab| tab.engine().selection() == Some(0..6))
+        });
+        assert_eq!(tab.engine().text(), body);
+        window.destroy();
+    });
+}
+
+/// Regression (T091 fix-33): reloading a clean tab whose file was rewritten
+/// past the large-file viewer threshold switches it to the bounded read-only
+/// viewer instead of reading the output twice into an editable buffer.
+#[test]
+fn t091_folder_replace_reload_routes_large_output_to_viewer() {
+    gtk_thread::run(|| {
+        let scratch = Scratch::new("reload-large-viewer");
+        let path = scratch.file("large.txt", "needle\n");
+        let policy = crate::wiring::performance::PerformancePolicy {
+            large_file_bytes: 1024,
+            large_view_bytes: 1024,
+            search_max_file_bytes: 1024 * 1024,
+            window_bytes: 4096,
+            ..crate::wiring::performance::PerformancePolicy::default()
+        };
+        let (window, shell, _) = new_shell_with_policy(policy);
+        let tab = shell.open_path(&path).unwrap();
+        assert!(!tab.is_large_view());
+        let expanded = format!("needle\n{}", "x".repeat(4096));
+        fs::write(&path, expanded.as_bytes()).unwrap();
+
+        reload_written(
+            &shell,
+            &[FileWriteReport {
+                path: path.clone(),
+                status: FileWriteStatus::Written {
+                    replacements: 1,
+                    backup: None,
+                },
+            }],
+        );
+
+        let tab = shell.tabs().tab(tab.id()).unwrap();
+        assert!(
+            tab.is_large_view(),
+            "rewrite must use the large-file viewer"
+        );
+        assert!(tab.is_read_only());
+        assert!(tab.engine().text().is_empty());
+        let view = tab.large_view().expect("viewer attached");
+        assert_eq!(view.path(), path);
+        assert_eq!(view.viewer().file_len(), expanded.len() as u64);
+        window.destroy();
+    });
+}
+
+#[test]
+fn t086_tab_raw_baseline_shares_loaded_bytes_and_releases_on_close() {
+    gtk_thread::run(|| {
+        let scratch = Scratch::new("baseline-share");
+        let path = scratch.file("shared.txt", "raw baseline bytes\n");
+        let (window, shell, _search) = new_shell();
+        let tab = shell.open_path(&path).unwrap();
+
+        let first = tab.raw_baseline().expect("loaded raw baseline");
+        let second = tab.raw_baseline().expect("loaded raw baseline");
+        assert!(first.shares_allocation(&second));
+        assert!(first == b"raw baseline bytes\n".as_slice());
+        assert!(first.strong_count() >= 2);
+
+        // Dirty/save semantics keep the loaded baseline until a real save.
+        let buffer = tab.engine().buffer();
+        buffer.begin_user_action();
+        buffer.insert(&mut buffer.end_iter(), "!");
+        buffer.end_user_action();
+        assert!(tab.is_dirty());
+        assert!(tab.raw_baseline().unwrap().shares_allocation(&first));
+        assert!(shell.save_tab(&tab, None));
+        assert!(!tab.is_dirty());
+        let saved = tab.raw_baseline().expect("saved raw baseline");
+        assert!(saved == b"raw baseline bytes\n!".as_slice());
+        assert!(tab.raw_baseline().unwrap().shares_allocation(&saved));
+        assert_ne!(saved.as_slice().as_ptr(), first.as_slice().as_ptr());
+
+        let id = tab.id();
+        assert!(shell.tabs().close(id));
+        drop(tab);
+        assert_eq!(saved.strong_count(), 1, "closed tab released baseline");
+        window.destroy();
+    });
+}

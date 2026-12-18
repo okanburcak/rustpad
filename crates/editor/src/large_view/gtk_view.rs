@@ -4,7 +4,10 @@
 //! visible text. Only the current visible lines (never the whole file) are
 //! placed in their buffers. A virtual `GtkScrollbar` maps the first visible
 //! line over the indexed line count, and PageUp/PageDown/Up/Down keys move the
-//! virtual viewport. All GTK work runs on the main thread; background indexing
+//! virtual viewport, as does the mouse wheel. The rendered lines sit in a
+//! clipping `GtkScrolledWindow` (vertical policy `External`) so their height is
+//! never imposed on the toplevel window: opening a large file keeps the
+//! window's size. All GTK work runs on the main thread; background indexing
 //! is advanced in bounded main-loop ticks so no single tick allocates beyond
 //! the configured budgets.
 
@@ -29,16 +32,45 @@ pub struct LargeFileViewer {
     inner: Rc<ViewerInner>,
 }
 
+/// Background indexing lifecycle reported to an observer installed with
+/// [`LargeFileViewer::set_indexing_observer`]. Always delivered on the GTK
+/// main thread, with no viewer borrow held, so observers may query the
+/// viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexingEvent {
+    /// The bounded indexing timer started.
+    Started(rustpad_storage::line_index::IndexProgress),
+    /// One bounded indexing tick advanced.
+    Progress(rustpad_storage::line_index::IndexProgress),
+    /// The timer stopped: indexing completed, failed, the viewer was hidden
+    /// or indexing was cancelled with [`LargeFileViewer::cancel_indexing`].
+    Stopped(rustpad_storage::line_index::IndexProgress),
+}
+
+type IndexingObserver = Rc<dyn Fn(IndexingEvent)>;
+
+/// Viewport lines moved per discrete wheel step.
+const WHEEL_LINES_PER_STEP: f64 = 3.0;
+
 struct ViewerInner {
     document: RefCell<LargeFileDocument>,
     root: gtk::Box,
     number_view: gtk::TextView,
     text_view: gtk::TextView,
+    /// Clips the rendered viewport to the allocated height (see `open`).
+    text_scroller: gtk::ScrolledWindow,
+    /// Fractional wheel/touchpad lines not yet applied to the viewport.
+    wheel_remainder: Cell<f64>,
     adjustment: gtk::Adjustment,
     scrollbar: gtk::Scrollbar,
     status: gtk::Label,
     updating: Cell<bool>,
-    timer_active: Cell<bool>,
+    primary_released: Rc<Cell<bool>>,
+    index_timer: RefCell<Option<glib::SourceId>>,
+    /// Set by an explicit Cancel: background indexing does not restart on
+    /// map/refresh until the user navigates or calls `resume_indexing`.
+    index_paused: Cell<bool>,
+    index_observer: RefCell<Option<IndexingObserver>>,
     display: RefCell<DisplayMap>,
     last_render: RefCell<Option<ViewportSnapshot>>,
     last_error: RefCell<Option<String>>,
@@ -50,6 +82,65 @@ struct DisplayMap {
     text: String,
 }
 
+/// GTK text buffers reject text containing U+0000 (its UTF-8 validation
+/// fails with an explicit length and nothing is inserted), so a NUL byte in
+/// the file is painted as U+2400 SYMBOL FOR NULL. Only the painted text is
+/// substituted: rendered lines, selections, search hits and copies keep the
+/// original bytes and offsets.
+const NUL_DISPLAY: char = '\u{2400}';
+const CLIPBOARD_UTF8_MIME: &str = "text/plain;charset=utf-8";
+
+/// Display bytes painted for one source byte of `line`.
+fn display_width_of(byte: u8) -> usize {
+    if byte == 0 {
+        NUL_DISPLAY.len_utf8()
+    } else {
+        1
+    }
+}
+
+/// Byte length of `text` once NUL bytes are substituted for display.
+fn display_len(text: &str) -> usize {
+    text.bytes().map(display_width_of).sum()
+}
+
+/// Display byte offset of source byte `delta` inside one rendered line.
+fn source_to_display_delta(text: &str, delta: usize) -> usize {
+    let delta = delta.min(text.len());
+    text.as_bytes()[..delta]
+        .iter()
+        .copied()
+        .map(display_width_of)
+        .sum()
+}
+
+/// Source byte offset of display byte `display_delta` inside one rendered
+/// line. An offset inside a substituted NUL symbol rounds to the byte after
+/// the NUL (GTK only reports character boundaries, so this does not occur in
+/// practice).
+fn display_to_source_delta(text: &str, display_delta: usize) -> usize {
+    let mut display = 0usize;
+    for (index, byte) in text.bytes().enumerate() {
+        if display >= display_delta {
+            return index;
+        }
+        display += display_width_of(byte);
+    }
+    text.len()
+}
+
+/// Text painted for one rendered line (NUL bytes made visible).
+fn push_display_line(out: &mut String, text: &str) {
+    if !text.contains('\0') {
+        out.push_str(text);
+        return;
+    }
+    out.extend(
+        text.chars()
+            .map(|ch| if ch == '\0' { NUL_DISPLAY } else { ch }),
+    );
+}
+
 impl DisplayMap {
     fn from_snapshot(snapshot: &ViewportSnapshot) -> Self {
         let lines: Vec<RenderedLine> = snapshot.visible_lines().to_vec();
@@ -58,28 +149,27 @@ impl DisplayMap {
             if index > 0 {
                 text.push('\n');
             }
-            text.push_str(&line.text);
+            push_display_line(&mut text, &line.text);
         }
         Self { lines, text }
     }
 
     /// Map a display byte offset (including line separators) to an original
-    /// file byte offset. The display joins line contents with `\n`, so the
-    /// mapping deliberately uses the original `RenderedLine` span offsets and
-    /// never uses the normalized display terminator for copied bytes.
+    /// file byte offset. The display joins line contents with `\n` and paints
+    /// NUL bytes as a 3-byte symbol, so the mapping deliberately uses the
+    /// original `RenderedLine` span offsets and never uses the normalized
+    /// display text for copied bytes.
     fn byte_to_file_offset(&self, display_offset: usize) -> u64 {
         let Some(last) = self.lines.last() else {
             return 0;
         };
         let mut base = 0usize;
         for (index, line) in self.lines.iter().enumerate() {
-            let end = base + line.text.len();
-            if display_offset < end {
-                let delta = display_offset.saturating_sub(base).min(line.text.len());
+            let end = base + display_len(&line.text);
+            if display_offset <= end {
+                let delta =
+                    display_to_source_delta(&line.text, display_offset.saturating_sub(base));
                 return line.start.saturating_add(delta as u64);
-            }
-            if display_offset == end {
-                return line.start.saturating_add(line.text.len() as u64);
             }
             if index + 1 < self.lines.len() {
                 base = end + 1;
@@ -95,14 +185,15 @@ impl DisplayMap {
         let mut last_end = 0usize;
         for (index, line) in self.lines.iter().enumerate() {
             let text_len = line.text.len();
-            let display_end = base + text_len;
+            let display_end = base + display_len(&line.text);
             let line_text_end = line.start.saturating_add(text_len as u64);
             if file_offset <= line.start {
                 return base;
             }
             if file_offset <= line_text_end {
                 let delta = file_offset.saturating_sub(line.start);
-                return base + (delta as usize).min(text_len);
+                let delta = usize::try_from(delta).unwrap_or(usize::MAX);
+                return base + source_to_display_delta(&line.text, delta);
             }
             last_end = display_end;
             if index + 1 < self.lines.len() {
@@ -193,6 +284,19 @@ impl LargeFileViewer {
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         content.set_hexpand(true);
         content.set_vexpand(true);
+        // The rendered viewport (numbers + text) lives in a scrolled window
+        // whose vertical policy is External: the virtual scrollbar drives the
+        // viewport, and the rendered lines' height is never propagated as the
+        // container's minimum. Without this, the configured viewport lines
+        // force the toplevel window to grow when a large file opens.
+        let lines = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        lines.set_hexpand(true);
+        lines.set_vexpand(true);
+        let text_scroller = gtk::ScrolledWindow::new();
+        text_scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::External);
+        text_scroller.set_propagate_natural_height(false);
+        text_scroller.set_hexpand(true);
+        text_scroller.set_vexpand(true);
 
         let number_view = gtk::TextView::new();
         number_view.set_monospace(true);
@@ -228,8 +332,10 @@ impl LargeFileViewer {
         status.set_wrap(true);
         status.set_hexpand(true);
 
-        content.append(&number_view);
-        content.append(&text_view);
+        lines.append(&number_view);
+        lines.append(&text_view);
+        text_scroller.set_child(Some(&lines));
+        content.append(&text_scroller);
         content.append(&scrollbar);
         root.append(&content);
         root.append(&status);
@@ -239,11 +345,16 @@ impl LargeFileViewer {
             root,
             number_view,
             text_view,
+            text_scroller,
+            wheel_remainder: Cell::new(0.0),
             adjustment,
             scrollbar,
             status,
             updating: Cell::new(false),
-            timer_active: Cell::new(false),
+            primary_released: Rc::new(Cell::new(false)),
+            index_timer: RefCell::default(),
+            index_paused: Cell::new(false),
+            index_observer: RefCell::default(),
             display: RefCell::default(),
             last_render: RefCell::default(),
             last_error: RefCell::default(),
@@ -256,11 +367,59 @@ impl LargeFileViewer {
             }
         });
 
+        let weak = Rc::downgrade(&inner);
+        inner.root.connect_map(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.start_index_timer();
+            }
+        });
+        let weak = Rc::downgrade(&inner);
+        inner.root.connect_unmap(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.stop_index_timer();
+            }
+        });
+
         let buffer = inner.text_view.buffer();
         let weak = Rc::downgrade(&inner);
         buffer.connect_mark_set(move |buffer, _, _| {
             if let Some(inner) = weak.upgrade() {
                 inner.sync_selection_from_buffer(buffer);
+            }
+        });
+        // GtkTextView attaches its buffer to PRIMARY during realize. Follow
+        // the window's logical focus so the search field can own PRIMARY
+        // without clearing the model selection in the viewer.
+        let focus_handler = Rc::new(RefCell::new(None));
+        let focus_handler_for_realize = focus_handler.clone();
+        let weak = Rc::downgrade(&inner);
+        inner.text_view.connect_local("realize", true, move |_| {
+            if let Some(inner) = weak.upgrade() {
+                if let Some(window) = inner.text_view.root().and_downcast::<gtk::Window>() {
+                    let weak = Rc::downgrade(&inner);
+                    let handler = window.connect_notify_local(Some("focus-widget"), move |_, _| {
+                        if let Some(inner) = weak.upgrade() {
+                            inner.update_primary_selection();
+                        }
+                    });
+                    *focus_handler_for_realize.borrow_mut() = Some((window.downgrade(), handler));
+                }
+                inner.update_primary_selection();
+            }
+            None
+        });
+        let primary_released = inner.primary_released.clone();
+        inner.text_view.connect_unrealize(move |view| {
+            if let Some((window, handler)) = focus_handler.borrow_mut().take() {
+                if let Some(window) = window.upgrade() {
+                    window.disconnect(handler);
+                }
+            }
+            // GtkTextView removes its realize-time attachment in the default
+            // handler. Balance it even if the viewer model dropped first.
+            if primary_released.replace(false) {
+                view.buffer()
+                    .add_selection_clipboard(&view.primary_clipboard());
             }
         });
 
@@ -274,6 +433,35 @@ impl LargeFileViewer {
             inner.on_key_pressed(keyval, state)
         });
         inner.root.add_controller(keys);
+
+        // Vertical wheel/touchpad input moves the virtual viewport through the
+        // bounded line scroll (never a full-file scan in one event). It runs
+        // in the capture phase so the clipping scrolled window never scrolls
+        // the rendered buffer away from the viewport's first line; horizontal
+        // scrolling still reaches the scrolled window.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&inner);
+        wheel.connect_scroll(move |_, _dx, dy| {
+            let Some(inner) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            inner.on_wheel(dy);
+            glib::Propagation::Stop
+        });
+        inner.text_scroller.add_controller(wheel);
+        let weak = Rc::downgrade(&inner);
+        inner
+            .text_scroller
+            .vadjustment()
+            .connect_page_size_notify(move |_| {
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.update_scrollbar_page_size();
+                    }
+                });
+            });
 
         match inner.render_current() {
             Ok(_) => {}
@@ -315,6 +503,40 @@ impl LargeFileViewer {
         *self.inner.document.borrow().config()
     }
 
+    /// Source revision the open descriptor and index belong to. Callers that
+    /// retain derived results (for example large-file search hits) compare
+    /// against this before reusing them.
+    pub fn source_version(&self) -> rustpad_storage::windows::SourceVersion {
+        self.inner.document.borrow().source_version().clone()
+    }
+
+    /// File length of the opened source version in original bytes.
+    pub fn file_len(&self) -> u64 {
+        self.inner.document.borrow().file_len()
+    }
+
+    /// Requested top line of the viewport (zero-based). While a bounded
+    /// scroll waits for indexing this is the pending target, not the line
+    /// currently painted; see [`Self::rendered_first_line`].
+    pub fn first_line(&self) -> u64 {
+        self.inner.document.borrow().first_line()
+    }
+
+    /// Top line of the viewport currently painted in the GTK buffer.
+    pub fn rendered_first_line(&self) -> Option<u64> {
+        self.inner
+            .last_render
+            .borrow()
+            .as_ref()
+            .map(|snapshot| snapshot.first_line)
+    }
+
+    /// True while a bounded scroll/jump target is waiting for incremental
+    /// indexing to reach it.
+    pub fn has_pending_scroll(&self) -> bool {
+        self.inner.has_pending_scroll()
+    }
+
     /// Give keyboard focus to the read-only text area (Copy and scroll keys).
     pub fn focus(&self) {
         let _ = self.inner.text_view.grab_focus();
@@ -343,7 +565,11 @@ impl LargeFileViewer {
     }
 
     /// Reopen the current path after an approved reload and re-render.
+    /// A reopened file that needs bounded indexing is normal progress, not a
+    /// reload failure; actual errors (missing/changed/invalid source) are
+    /// still returned and recorded.
     pub fn reopen(&self) -> Result<(), LargeViewError> {
+        self.inner.index_paused.set(false);
         let result = {
             let mut document = self.inner.document.borrow_mut();
             match document.reopen() {
@@ -351,7 +577,24 @@ impl LargeFileViewer {
                 Err(error) => Err(error),
             }
         };
-        self.inner.handle_render_result(result)
+        match result {
+            Err(error) if error.is_index_incomplete() => {
+                // The reopened file needs bounded indexing before its first
+                // viewport is ready; clear the previous file's viewport so it
+                // is never shown as if it belonged to the reloaded file.
+                self.inner.updating.set(true);
+                self.inner.text_view.buffer().set_text("");
+                self.inner.number_view.buffer().set_text("");
+                *self.inner.display.borrow_mut() = DisplayMap::default();
+                *self.inner.last_render.borrow_mut() = None;
+                self.inner.updating.set(false);
+                self.inner.last_error.borrow_mut().take();
+                self.inner.update_status();
+                self.inner.start_index_timer();
+                Ok(())
+            }
+            other => self.inner.handle_render_result(other),
+        }
     }
 
     pub fn status(&self) -> LargeViewStatus {
@@ -368,6 +611,45 @@ impl LargeFileViewer {
 
     pub fn index_progress(&self) -> rustpad_storage::line_index::IndexProgress {
         self.inner.document.borrow().index_progress()
+    }
+
+    /// True while the bounded background indexing timer is running.
+    pub fn is_indexing(&self) -> bool {
+        self.inner.index_timer.borrow().is_some()
+    }
+
+    /// True after [`Self::cancel_indexing`] until navigation or
+    /// [`Self::resume_indexing`] restarts indexing.
+    pub fn is_indexing_paused(&self) -> bool {
+        self.inner.index_paused.get()
+    }
+
+    /// Stop background indexing (the shared Cancel button). Indexed
+    /// progress is kept; the timer does not restart when the viewer is
+    /// re-shown. Explicit navigation (scrolling, Go to Line, search jumps)
+    /// or [`Self::resume_indexing`] continues from the kept progress.
+    /// Returns true when an indexing timer was actually stopped.
+    pub fn cancel_indexing(&self) -> bool {
+        let incomplete = !self.inner.document.borrow().index_progress().complete;
+        if incomplete {
+            self.inner.index_paused.set(true);
+        }
+        let stopped = self.inner.stop_index_timer();
+        self.inner.update_status();
+        stopped
+    }
+
+    /// Continue background indexing after [`Self::cancel_indexing`].
+    pub fn resume_indexing(&self) {
+        self.inner.index_paused.set(false);
+        self.inner.start_index_timer();
+        self.inner.update_status();
+    }
+
+    /// Observe the background indexing lifecycle (used by the application
+    /// to publish indexing through its shared progress/Cancel UI).
+    pub fn set_indexing_observer(&self, observer: Option<Rc<dyn Fn(IndexingEvent)>>) {
+        *self.inner.index_observer.borrow_mut() = observer;
     }
 
     pub fn index_memory_bytes(&self) -> usize {
@@ -457,25 +739,34 @@ impl LargeFileViewer {
     /// Jump to a zero-based line anywhere in the file (indexing it with
     /// bounded reads when needed) and show that line at the viewport top.
     pub fn jump_to_line(&self, line: u64) -> Result<(), LargeViewError> {
+        self.inner.index_paused.set(false);
         let result = self.inner.document.borrow_mut().jump_to_line(line);
         self.inner.handle_render_result(result)
     }
 
     /// Move the viewport to an already-indexed line using only the bounded
-    /// render indexing budget (used by drag scrolling).
+    /// render indexing budget (used by drag scrolling). An explicit
+    /// navigation resumes cancelled indexing so the target can be reached.
     pub fn scroll_to_line(&self, line: u64) -> Result<(), LargeViewError> {
+        self.inner.index_paused.set(false);
         let result = self.inner.document.borrow_mut().scroll_to_line(line);
         self.inner.handle_render_result(result)
     }
 
     pub fn scroll_lines(&self, delta: i64) -> Result<(), LargeViewError> {
+        self.inner.index_paused.set(false);
         let result = self.inner.document.borrow_mut().scroll_lines(delta);
         self.inner.handle_render_result(result)
     }
 
     pub fn scroll_pages(&self, pages: i64) -> Result<(), LargeViewError> {
-        let result = self.inner.document.borrow_mut().scroll_pages(pages);
-        self.inner.handle_render_result(result)
+        self.inner.scroll_pages(pages)
+    }
+
+    /// Select the whole original-file byte range (read-only; copy stays
+    /// bounded by the copy budget).
+    pub fn select_all(&self) -> Result<(), LargeViewError> {
+        self.inner.select_all()
     }
 
     /// Select original-file UTF-8 byte offsets. The selection may extend
@@ -571,6 +862,7 @@ impl ViewerInner {
                 Ok(())
             }
             Err(error) if error.is_index_incomplete() => {
+                self.last_error.borrow_mut().take();
                 self.update_status();
                 self.start_index_timer();
                 Err(error)
@@ -586,6 +878,16 @@ impl ViewerInner {
         self.document.borrow_mut().render_viewport()
     }
 
+    /// A bounded scroll moved the requested top line past the painted
+    /// viewport (or nothing is painted yet) and is waiting for indexing.
+    fn has_pending_scroll(&self) -> bool {
+        let requested = self.document.borrow().first_line();
+        match self.last_render.borrow().as_ref() {
+            Some(snapshot) => snapshot.first_line != requested,
+            None => self.last_error.borrow().is_none(),
+        }
+    }
+
     fn on_adjustment_value_changed(self: &Rc<Self>, adjustment: &gtk::Adjustment) {
         if self.updating.get() {
             return;
@@ -594,6 +896,7 @@ impl ViewerInner {
         if line == self.document.borrow().first_line() {
             return;
         }
+        self.index_paused.set(false);
         let result = self.document.borrow_mut().scroll_to_line(line);
         let _ = self.handle_render_result(result);
     }
@@ -603,18 +906,41 @@ impl ViewerInner {
         keyval: gtk::gdk::Key,
         state: gtk::gdk::ModifierType,
     ) -> glib::Propagation {
-        if state.contains(gtk::gdk::ModifierType::CONTROL_MASK)
-            && keyval.to_lower().to_unicode() == Some('c')
-        {
-            let _ = self.copy_selection_to_clipboard();
-            return glib::Propagation::Stop;
+        // Never steal keys from a text field (for example a search entry an
+        // embedding places inside this container): copy, arrows and paging
+        // there belong to the field.
+        if self.focus_is_editable() {
+            return glib::Propagation::Proceed;
         }
-        let page = self.document.borrow().config().viewport_lines as i64;
+        if state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+            let key = keyval.to_lower().to_unicode();
+            if key == Some('c') {
+                // Route through the window's established viewer Copy action
+                // when embedded in the app so copy-budget limits are reported
+                // in the shell status; standalone viewers still copy directly.
+                if self.root.activate_action("win.copy", None).is_err() {
+                    let result = self.copy_selection_to_clipboard();
+                    if let Err(error) = &result {
+                        self.record_error(error);
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            if key == Some('a') {
+                // Select the whole original file instead of only the visible
+                // GtkTextBuffer prefix. A focused search entry is handled by
+                // the earlier editable-focus guard and keeps native editing.
+                if self.root.activate_action("win.select-all", None).is_err() {
+                    let _ = self.select_all();
+                }
+                return glib::Propagation::Stop;
+            }
+        }
         if keyval == gtk::gdk::Key::Page_Up {
-            let _ = self.scroll_by(-page);
+            let _ = self.scroll_pages(-1);
             glib::Propagation::Stop
         } else if keyval == gtk::gdk::Key::Page_Down {
-            let _ = self.scroll_by(page);
+            let _ = self.scroll_pages(1);
             glib::Propagation::Stop
         } else if keyval == gtk::gdk::Key::Up {
             let _ = self.scroll_by(-1);
@@ -627,7 +953,77 @@ impl ViewerInner {
         }
     }
 
+    fn focus_is_editable(&self) -> bool {
+        self.root
+            .root()
+            .and_then(|root| gtk::prelude::RootExt::focus(&root))
+            .is_some_and(|widget| widget.dynamic_cast_ref::<gtk::Editable>().is_some())
+    }
+
+    /// Apply a vertical wheel delta (in GTK scroll units) to the viewport.
+    fn on_wheel(self: &Rc<Self>, dy: f64) {
+        if !dy.is_finite() || dy == 0.0 {
+            return;
+        }
+        let total = self.wheel_remainder.get() + dy * WHEEL_LINES_PER_STEP;
+        let lines = total.trunc();
+        self.wheel_remainder.set(total - lines);
+        if lines != 0.0 {
+            let _ = self.scroll_by(lines as i64);
+        }
+    }
+
+    fn page_lines(&self) -> i64 {
+        let limit = self.document.borrow().config().viewport_lines as i64;
+        let height = self.text_scroller.vadjustment().page_size().floor() as i32;
+        // An unallocated viewer still honours the configured model viewport.
+        if height <= 0 || !self.text_view.is_mapped() {
+            return limit;
+        }
+        let buffer = self.text_view.buffer();
+        let painted_limit = limit.min(i64::from(buffer.line_count())) as i32;
+        // GTK briefly reports all the unlaid text as the first row and zero
+        // heights for the following rows. Retain the last allocated page while
+        // the next image of the viewport is being prepared.
+        if buffer
+            .iter_at_line(1)
+            .is_some_and(|second| self.text_view.line_yrange(&second).1 == 0)
+        {
+            return (self.adjustment.page_increment() as i64).clamp(1, limit);
+        }
+        (0..painted_limit)
+            .take_while(|&line| {
+                buffer.iter_at_line(line).is_some_and(|iter| {
+                    let (top, row_height) = self.text_view.line_yrange(&iter);
+                    top.saturating_add(row_height) <= height
+                })
+            })
+            .count()
+            .max(1) as i64
+    }
+
+    fn scroll_pages(self: &Rc<Self>, pages: i64) -> Result<(), LargeViewError> {
+        self.scroll_by(self.page_lines().saturating_mul(pages))
+    }
+
+    fn update_scrollbar_page_size(&self) {
+        let Some(visible_lines) = self
+            .last_render
+            .borrow()
+            .as_ref()
+            .map(|snapshot| snapshot.visible_line_count)
+        else {
+            return;
+        };
+        let page = (self.page_lines() as usize).min(visible_lines).max(1) as f64;
+        let was_updating = self.updating.replace(true);
+        self.adjustment.set_page_increment(page);
+        self.adjustment.set_page_size(page);
+        self.updating.set(was_updating);
+    }
+
     fn scroll_by(self: &Rc<Self>, delta: i64) -> Result<(), LargeViewError> {
+        self.index_paused.set(false);
         let result = self.document.borrow_mut().scroll_lines(delta);
         self.handle_render_result(result)
     }
@@ -644,7 +1040,6 @@ impl ViewerInner {
         self.updating.set(true);
         self.text_view.buffer().set_text(&display.text);
         self.number_view.buffer().set_text(&numbers);
-        let viewport = snapshot.visible_line_count.max(1) as f64;
         let upper = snapshot
             .total_lines
             .map(|total| total as f64)
@@ -659,13 +1054,15 @@ impl ViewerInner {
         adjustment.set_lower(0.0);
         adjustment.set_upper(upper);
         adjustment.set_step_increment(1.0);
-        adjustment.set_page_increment(viewport);
-        adjustment.set_page_size(viewport);
-        adjustment.set_value(snapshot.first_line as f64);
         *self.display.borrow_mut() = display;
         *self.last_render.borrow_mut() = Some(snapshot.clone());
+        self.update_scrollbar_page_size();
+        adjustment.set_value(snapshot.first_line as f64);
         self.last_error.borrow_mut().take();
         self.select_buffer_for_file_selection(selection);
+        // The painted viewport always starts at its first line: the clipping
+        // scrolled window must not keep an offset from a previous render.
+        self.text_scroller.vadjustment().set_value(0.0);
         self.updating.set(false);
         self.update_status();
     }
@@ -702,11 +1099,44 @@ impl ViewerInner {
         self.updating.set(false);
     }
 
+    fn update_primary_selection(&self) {
+        let view = &self.text_view;
+        if !view.is_realized() {
+            return;
+        }
+        let buffer = view.buffer();
+        let clipboard = view.primary_clipboard();
+        if view.is_focus() {
+            if self.primary_released.replace(false) {
+                buffer.add_selection_clipboard(&clipboard);
+            }
+        } else if !self.primary_released.replace(true) {
+            let selection = self.document.borrow().selection();
+            let was_updating = self.updating.replace(true);
+            buffer.remove_selection_clipboard(&clipboard);
+            self.select_buffer_for_file_selection(selection);
+            self.updating.set(was_updating);
+        }
+    }
+
     fn sync_selection_from_buffer(&self, buffer: &gtk::TextBuffer) {
         if self.updating.get() {
             return;
         }
         let Some((start, end)) = buffer.selection_bounds() else {
+            if !self.text_view.is_focus() {
+                // An unfocused viewer can have its GTK selection collapsed by
+                // clipboard/primary ownership changes or a render of another
+                // widget. That is not the user clearing the model selection
+                // (used by Find Next/Previous and Copy), so keep and restore it.
+                let selection = self.document.borrow().selection();
+                if selection.is_some() {
+                    self.updating.set(true);
+                    self.select_buffer_for_file_selection(selection);
+                    self.updating.set(false);
+                }
+                return;
+            }
             self.document.borrow_mut().clear_selection();
             self.update_status();
             return;
@@ -738,10 +1168,39 @@ impl ViewerInner {
         self.document.borrow().selection_text()
     }
 
+    fn select_all(&self) -> Result<(), LargeViewError> {
+        let len = self.document.borrow().file_len();
+        let result = self.document.borrow_mut().select(0..len);
+        match result {
+            Ok(()) => {
+                self.apply_model_selection();
+                self.update_status();
+                Ok(())
+            }
+            Err(error) => {
+                self.record_error(&error);
+                Err(error)
+            }
+        }
+    }
+
     fn copy_selection_to_clipboard(&self) -> Result<Option<String>, LargeViewError> {
         let text = self.current_selection_text()?;
         if let Some(text) = &text {
-            self.text_view.clipboard().set_text(text);
+            let clipboard = self.text_view.clipboard();
+            if text.contains('\0') {
+                // A length-aware provider keeps the NUL bytes that GDK's
+                // C string text setter would truncate.
+                let bytes = glib::Bytes::from(text.as_bytes());
+                let provider = gtk::gdk::ContentProvider::for_bytes(CLIPBOARD_UTF8_MIME, &bytes);
+                clipboard
+                    .set_content(Some(&provider))
+                    .map_err(|_| LargeViewError::ClipboardUnavailable)?;
+            } else {
+                clipboard.set_text(text);
+            }
+            // A successful copy clears an earlier viewer error.
+            self.last_error.borrow_mut().take();
             self.update_status();
         }
         Ok(text)
@@ -749,6 +1208,9 @@ impl ViewerInner {
 
     fn update_status(&self) {
         let mut text = self.document.borrow().status_text();
+        if self.index_paused.get() && !self.document.borrow().index_progress().complete {
+            text.push_str(" · indexing cancelled (scroll or Go to Line continues it)");
+        }
         if let Some(error) = self.last_error.borrow().as_ref() {
             text.push_str(" · ");
             text.push_str(error);
@@ -770,46 +1232,139 @@ impl ViewerInner {
         self.update_status();
     }
 
+    fn notify_indexing(&self, event: IndexingEvent) {
+        // Clone the observer out first so it can freely call back into the
+        // viewer (and even replace the observer).
+        let observer = self.index_observer.borrow().clone();
+        if let Some(observer) = observer {
+            observer(event);
+        }
+    }
+
     fn start_index_timer(self: &Rc<Self>) {
+        if self.index_paused.get() {
+            return;
+        }
         if self.document.borrow().index_progress().complete {
             return;
         }
-        if self.timer_active.replace(true) {
+        if self.index_timer.borrow().is_some() {
             return;
         }
         let weak: Weak<ViewerInner> = Rc::downgrade(self);
-        let _ = glib::timeout_add_local(Duration::from_millis(5), move || {
-            let Some(inner) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if inner.document.borrow().index_progress().complete {
-                inner.timer_active.set(false);
-                return glib::ControlFlow::Break;
-            }
-            let step = inner.document.borrow().config().index_step_bytes;
-            let result = inner.document.borrow_mut().index_step(Some(step));
-            match result {
-                Ok(progress) => {
-                    if progress.complete {
-                        inner.timer_active.set(false);
-                        let rendered = inner.raw_viewport_result();
-                        match rendered {
-                            Ok(snapshot) => inner.apply_snapshot(&snapshot),
-                            Err(error) => inner.record_error(&error),
+        let timer = glib::timeout_add_local_full(
+            Duration::from_millis(5),
+            glib::Priority::LOW,
+            move || {
+                let Some(inner) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                let flow = inner.index_tick();
+                let progress = inner.document.borrow().index_progress();
+                if matches!(flow, glib::ControlFlow::Break) {
+                    inner.index_timer.borrow_mut().take();
+                    inner.notify_indexing(IndexingEvent::Stopped(progress));
+                } else {
+                    inner.notify_indexing(IndexingEvent::Progress(progress));
+                }
+                flow
+            },
+        );
+        *self.index_timer.borrow_mut() = Some(timer);
+        let progress = self.document.borrow().index_progress();
+        self.notify_indexing(IndexingEvent::Started(progress));
+    }
+
+    /// One bounded indexing step. `Break` means the timer must stop.
+    fn index_tick(&self) -> glib::ControlFlow {
+        if self.index_paused.get() || self.document.borrow().index_progress().complete {
+            return glib::ControlFlow::Break;
+        }
+        let step = self.document.borrow().config().index_step_bytes;
+        let result = self.document.borrow_mut().index_step(Some(step));
+        match result {
+            Ok(progress) => {
+                if progress.complete {
+                    let rendered = self.raw_viewport_result();
+                    match rendered {
+                        Ok(snapshot) => self.apply_snapshot(&snapshot),
+                        Err(error) => {
+                            // A pending Go to Line target past EOF restores the
+                            // previous location in the model. Repaint that
+                            // location, then surface the actual error without
+                            // letting apply_snapshot clear it.
+                            if !error.is_stale() && !error.is_cancelled() {
+                                if let Ok(snapshot) = self.raw_viewport_result() {
+                                    self.apply_snapshot(&snapshot);
+                                }
+                            }
+                            self.record_error(&error);
                         }
-                        glib::ControlFlow::Break
-                    } else {
-                        inner.update_status();
-                        glib::ControlFlow::Continue
                     }
-                }
-                Err(error) => {
-                    inner.timer_active.set(false);
-                    inner.record_error(&error);
                     glib::ControlFlow::Break
+                } else if self.has_pending_scroll() {
+                    // A bounded scroll/jump into the unindexed area keeps
+                    // its requested top line. Retry that render once per
+                    // tick (bounded by the render indexing budget) so the
+                    // target appears as soon as indexing reaches it,
+                    // instead of only after the whole file is indexed.
+                    match self.raw_viewport_result() {
+                        Ok(snapshot) => {
+                            self.apply_snapshot(&snapshot);
+                            if snapshot.index.complete {
+                                return glib::ControlFlow::Break;
+                            }
+                            glib::ControlFlow::Continue
+                        }
+                        Err(error) if error.is_index_incomplete() => {
+                            self.update_status();
+                            glib::ControlFlow::Continue
+                        }
+                        Err(error) => {
+                            // A pending jump may have hit EOF inside this
+                            // bounded render; the model restored the prior
+                            // location, so paint it before reporting the error.
+                            if !error.is_stale() && !error.is_cancelled() {
+                                if let Ok(snapshot) = self.raw_viewport_result() {
+                                    self.apply_snapshot(&snapshot);
+                                }
+                            }
+                            self.record_error(&error);
+                            glib::ControlFlow::Break
+                        }
+                    }
+                } else {
+                    self.update_status();
+                    glib::ControlFlow::Continue
                 }
             }
-        });
+            Err(error) => {
+                self.record_error(&error);
+                glib::ControlFlow::Break
+            }
+        }
+    }
+
+    /// Stop the indexing timer. Returns true when one was running.
+    fn stop_index_timer(&self) -> bool {
+        let timer = self.index_timer.borrow_mut().take();
+        match timer {
+            Some(timer) => {
+                timer.remove();
+                let progress = self.document.borrow().index_progress();
+                self.notify_indexing(IndexingEvent::Stopped(progress));
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for ViewerInner {
+    fn drop(&mut self) {
+        if let Some(timer) = self.index_timer.get_mut().take() {
+            timer.remove();
+        }
     }
 }
 

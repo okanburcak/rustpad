@@ -8,19 +8,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use rustpad_storage::files::LocalFiles;
+use rustpad_editor::large_view::LargeViewError;
+use rustpad_storage::files::{read_exact_bounded, BoundedRead, LocalFiles};
 
 use super::registry::{CommandRegistry, CommandSpec, Handler, MenuSlot};
 use super::tab_host::{Tab, TabHost};
 use crate::appearance::ThemeController;
 use crate::conflicts::{
-    Conflict, ConflictChoice, ConflictManager, DiskVersion, ExternalChange, WriteExpectation,
-    WriteResult,
+    save_with_recheck, Conflict, ConflictChoice, ConflictManager, DiskVersion, ExternalChange,
+    WriteExpectation, WriteResult,
 };
 use crate::ports::{
     execute_in_tab, Command, DocumentId, EditorEngine, FileStore, Language, StatusKind,
@@ -28,6 +30,37 @@ use crate::ports::{
 };
 
 const SHELL_CSS: &str = include_str!("../../../../resources/shell/shell.css");
+
+/// Largest ordinary file the user entry points read synchronously (a single
+/// bounded read). Anything larger uses the background open with progress and
+/// the shared Cancel button.
+pub const SYNC_OPEN_MAX_BYTES: u64 = 256 * 1024;
+
+/// Keep source-version errors typed until the watched-file path can retry.
+#[derive(Debug)]
+pub(crate) enum LargeViewInstallError {
+    UnsupportedEncoding(crate::encoding::Encoding),
+    Viewer(LargeViewError),
+}
+
+impl LargeViewInstallError {
+    pub(crate) fn is_stale(&self) -> bool {
+        matches!(self, Self::Viewer(error) if error.is_stale())
+    }
+}
+
+impl fmt::Display for LargeViewInstallError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedEncoding(encoding) => write!(
+                formatter,
+                "the large-file viewer supports UTF-8 only (requested {})",
+                encoding.display_name()
+            ),
+            Self::Viewer(error) => write!(formatter, "{error}"),
+        }
+    }
+}
 
 pub struct Shell {
     window: gtk::Window,
@@ -39,6 +72,7 @@ pub struct Shell {
     panels_menu: gio::Menu,
     toolbar: gtk::Box,
     tabs: Rc<TabHost>,
+    workspace_body: gtk::Paned,
     panel_slot: gtk::Box,
     status_body: gtk::Box,
     status: gtk::Label,
@@ -71,6 +105,9 @@ pub struct Shell {
     /// T088 performance wiring: asynchronous loading, background progress,
     /// shared cancellation and per-tab rendering/edit budgets.
     performance: RefCell<Option<Rc<crate::wiring::performance::PerformanceWiring>>>,
+    /// T091 transient Go to Line dialog for ordinary and large-file tabs.
+    go_to_line_dialog: RefCell<Option<crate::wiring::performance::large::GoToLineDialog>>,
+    restoring_with_panel_focus: Cell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +122,68 @@ struct Batch {
     saved: usize,
     failures: Vec<String>,
     after: AfterSave,
+}
+
+/// Actions that work on (or alongside) the virtualized read-only large-file
+/// viewer. Everything else targets an editor document and is refused by the
+/// viewer gate instead of running against the viewer tab's hidden empty
+/// placeholder buffer.
+fn large_view_safe_action(action: &str, target: Option<&str>) -> bool {
+    // `checksum` is a parameterized action: raw-file targets stream the file
+    // descriptor and are safe in the viewer, while editor-text targets would
+    // hash the hidden empty placeholder buffer and must stay refused.
+    if action == crate::wiring::tools::CHECKSUM {
+        return target.is_some_and(crate::wiring::tools::checksum_target_is_raw_file);
+    }
+    matches!(
+        action,
+        "copy"
+            | "select-all"
+            | "find"
+            | "find-next"
+            | "find-previous"
+            | "replace"
+            | "find-in-files"
+            | "goto-line"
+            // Raw-file checksums stream the real file descriptor and never
+            // read or modify the viewer's hidden empty editor placeholder.
+            | "checksum-file-sha256"
+            | "checksum-file-crc32"
+            | "new-tab"
+            | "open"
+            | "open-with-encoding"
+            | "save-all"
+            | "close-tab"
+            | "quit"
+            | "about"
+            | "reopen-closed"
+            | "clear-recents"
+            | "remove-missing-recents"
+            | "workspace-toggle"
+            | "workspace-refresh"
+            | "workspace-reveal-active"
+            | "workspace-open-selected"
+            | "workspace-open-in-tab"
+            | "workspace-toggle-hidden"
+            | "workspace-open-folder"
+            | "workspace-change-root"
+            | "toggle-workspace-panel"
+            | "refresh-workspace"
+            | "workspace-reveal-active-file"
+            | "reveal-active-file"
+            | "open-workspace-selected"
+            | "open-in-tab"
+            | "toggle-hidden-files"
+            | "workspace-toggle-hidden-files"
+            | "open-folder"
+            | "open-workspace-folder"
+            | "theme-light"
+            | "theme-dark"
+            | "theme-follow-system"
+            | "theme-preview"
+            | "syntax-highlighting"
+    ) || action.starts_with("recent-file-")
+        || action.starts_with("open-recent-")
 }
 
 impl Shell {
@@ -125,7 +224,16 @@ impl Shell {
             let action = gio::SimpleAction::new(spec.action, None);
             let registry = Rc::downgrade(&registry);
             let name = spec.action;
+            let focus_window = window.downgrade();
             action.connect_activate(move |_, _| {
+                // Clipboard/edit shortcuts typed into the large-file viewer's
+                // search field act on that field, not on the viewer or the
+                // (empty, read-only) editor buffer.
+                if let Some(window) = focus_window.upgrade() {
+                    if crate::wiring::performance::large::forward_entry_edit_action(&window, name) {
+                        return;
+                    }
+                }
                 if let Some(registry) = registry.upgrade() {
                     registry.dispatch(name);
                 }
@@ -153,6 +261,9 @@ impl Shell {
         let toolbar = build_toolbar(&registry);
 
         let tabs = TabHost::new();
+        let workspace_body = gtk::Paned::new(gtk::Orientation::Horizontal);
+        workspace_body.set_end_child(Some(tabs.notebook()));
+        workspace_body.set_vexpand(true);
         let panel_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         panel_slot.add_css_class("rustpad-panels");
         panel_slot.set_visible(false);
@@ -170,7 +281,7 @@ impl Shell {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&menubar);
         root.append(&toolbar);
-        root.append(tabs.notebook());
+        root.append(&workspace_body);
         root.append(&panel_slot);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         root.append(&status_bar);
@@ -186,6 +297,7 @@ impl Shell {
             panels_menu,
             toolbar,
             tabs,
+            workspace_body,
             panel_slot,
             status_body: status_bar,
             status,
@@ -207,7 +319,19 @@ impl Shell {
             retry_after_failed_save: RefCell::default(),
             tools: RefCell::default(),
             performance: RefCell::default(),
+            go_to_line_dialog: RefCell::default(),
+            restoring_with_panel_focus: Cell::new(false),
         });
+        {
+            // One gate for every registry-backed command: a large-file viewer
+            // tab has no editor document, so document/tool commands are refused
+            // instead of silently running on its hidden placeholder buffer.
+            let weak = Rc::downgrade(&shell);
+            shell.registry.set_dispatch_gate(Rc::new(move |action| {
+                weak.upgrade()
+                    .is_none_or(|shell| shell.guard_large_view_action(action))
+            }));
+        }
         shell.connect_signals();
         shell.install_default_handlers();
         shell.tabs.add_untitled();
@@ -278,6 +402,13 @@ impl Shell {
         self.panel_slot.set_visible(true);
     }
 
+    /// Mount the deferred folder panel without reparenting the live editor.
+    /// Realizing the notebook again would also disturb GTK's PRIMARY selection.
+    pub(crate) fn attach_workspace_panel(&self, panel: &impl IsA<gtk::Widget>) {
+        self.workspace_body.set_start_child(Some(panel));
+        self.workspace_body.set_position(240);
+    }
+
     pub fn status_label(&self) -> &gtk::Label {
         &self.status
     }
@@ -305,6 +436,22 @@ impl Shell {
         performance: Rc<crate::wiring::performance::PerformanceWiring>,
     ) {
         *self.performance.borrow_mut() = Some(performance);
+    }
+
+    /// The transient Go to Line dialog, when open.
+    pub fn go_to_line_dialog(&self) -> Option<crate::wiring::performance::large::GoToLineDialog> {
+        self.go_to_line_dialog.borrow().clone()
+    }
+
+    pub(crate) fn set_go_to_line_dialog(
+        &self,
+        dialog: crate::wiring::performance::large::GoToLineDialog,
+    ) {
+        *self.go_to_line_dialog.borrow_mut() = Some(dialog);
+    }
+
+    pub(crate) fn clear_go_to_line_dialog(&self) {
+        self.go_to_line_dialog.borrow_mut().take();
     }
 
     pub fn show_status(&self, kind: StatusKind, text: impl Into<String>) {
@@ -485,15 +632,24 @@ impl Shell {
         self.tabs.current()
     }
 
+    pub(crate) fn set_restoring_with_panel_focus(&self, preserve: bool) {
+        self.restoring_with_panel_focus.set(preserve);
+    }
+
     /// Focus the current visible editor now and again once pending GTK work
     /// (tab switches, split mapping) has run, so focus reliably ends in the
     /// focused text pane even when the original engine view is detached.
     pub fn focus_editor(&self) {
+        // The modal Go to Line dialog owns keyboard focus while it is open, so
+        // deferred focus requests from earlier tab/open work must not pull it
+        // back to the editor or large-file viewer behind the dialog.
+        if self.go_to_line_dialog.borrow().is_some() || self.restoring_with_panel_focus.get() {
+            return;
+        }
         let Some(tab) = self.current() else {
             return;
         };
         tab.focus_editor();
-        let tab = tab.clone();
         glib::idle_add_local_once(move || tab.focus_editor());
     }
 
@@ -511,6 +667,207 @@ impl Shell {
         self.open_path_with_encoding(path, None)
     }
 
+    /// The active large-file viewer threshold (the visible performance policy,
+    /// or the default before the performance wiring is installed). Shared by
+    /// open routing and the file watcher.
+    pub(crate) fn large_view_threshold(&self) -> u64 {
+        self.performance()
+            .map(|performance| performance.policy().large_view_bytes)
+            .unwrap_or(crate::wiring::performance::DEFAULT_LARGE_FILE_BYTES)
+    }
+
+    /// Return the file length when `path` is a regular file that must open in
+    /// the virtualized read-only large-file viewer. Metadata is inspected
+    /// before any complete file read.
+    pub(crate) fn large_view_applicable(&self, path: &Path) -> Option<u64> {
+        crate::wiring::performance::large_view_len(path, self.large_view_threshold())
+    }
+
+    pub(crate) fn read_editable_document(
+        &self,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<crate::encoding::OpenedDocument, String> {
+        if self.direct_disk {
+            crate::encoding::open_document_bounded(path, encoding, self.large_view_threshold())
+        } else {
+            crate::encoding::open_document(self.store.as_ref(), path, encoding)
+        }
+    }
+
+    /// The current untitled tab when it is empty, never edited and not already
+    /// reserved by an asynchronous open. Synchronous ordinary open and the
+    /// large-view open share this check so neither can steal a placeholder that
+    /// a background worker is about to fill.
+    pub(crate) fn reusable_pristine_tab(&self) -> Option<Rc<Tab>> {
+        self.current()
+            .filter(|tab| tab.is_pristine() && !self.is_open_pending(tab))
+    }
+
+    /// True when `action` may run with the current tab. A large-file viewer
+    /// tab has no editor document: only viewer-aware commands and shell-global
+    /// actions are allowed, and every other command is refused with a clear
+    /// status message instead of running on the hidden empty buffer.
+    pub(crate) fn guard_large_view_action(&self, action: &str) -> bool {
+        self.guard_large_view_parameterized_action(action, None)
+    }
+
+    /// Target-aware viewer gate for string-parameterized actions. Only the
+    /// raw-file checksum targets are allowed to run on a viewer tab.
+    pub(crate) fn guard_large_view_parameterized_action(
+        &self,
+        action: &str,
+        target: Option<&str>,
+    ) -> bool {
+        let Some(tab) = self.current() else {
+            return true;
+        };
+        if tab.has_editor_document() || large_view_safe_action(action, target) {
+            return true;
+        }
+        let label = self
+            .registry
+            .spec(action)
+            .map(|spec| spec.label.replace('_', ""))
+            .unwrap_or_else(|| action.replace('-', " "));
+        self.refuse_large_view_command(&label);
+        false
+    }
+
+    /// Report that a document command is unavailable on a large-file viewer
+    /// tab without touching its hidden editor placeholder.
+    pub(crate) fn refuse_large_view_command(&self, label: &str) {
+        self.show_status(
+            StatusKind::Error,
+            format!("{label}: not available in the read-only large-file viewer"),
+        );
+        self.focus_editor();
+    }
+
+    fn build_large_file_tab(
+        &self,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<crate::wiring::performance::large::LargeFileTab, LargeViewInstallError> {
+        if let Some(encoding) = encoding.filter(|encoding| {
+            !matches!(
+                *encoding,
+                crate::encoding::Encoding::Utf8 | crate::encoding::Encoding::Utf8Bom
+            )
+        }) {
+            return Err(LargeViewInstallError::UnsupportedEncoding(encoding));
+        }
+        let policy = crate::wiring::performance::PerformancePolicy::default();
+        let config = self
+            .performance()
+            .map(|performance| performance.large_view_config())
+            .unwrap_or_else(|| policy.large_view_config());
+        let options = self
+            .performance()
+            .map(|performance| performance.large_search_options())
+            .unwrap_or_else(|| policy.large_search_options());
+        let view = crate::wiring::performance::large::LargeFileTab::open(path, config, options)
+            .map_err(LargeViewInstallError::Viewer)?;
+        if let Some(performance) = self.performance() {
+            view.set_jobs_ui(Some(performance.jobs_ui().clone()));
+            view.set_scheduler(performance.scheduler());
+        }
+        Ok(view)
+    }
+
+    fn attach_large_view(
+        &self,
+        tab: &Rc<Tab>,
+        path: &Path,
+        view: crate::wiring::performance::large::LargeFileTab,
+    ) {
+        tab.install_large_view(path, view);
+        self.tabs.changed();
+    }
+
+    /// Shared post-install bookkeeping for a tab that now shows the
+    /// read-only large-file viewer (opened directly or routed after an async
+    /// open crossed the threshold).
+    pub(crate) fn finish_large_view_open(&self, tab: &Rc<Tab>, path: &Path) {
+        self.schedule_state_after_change();
+        if let Some(recents) = self.recents.borrow().as_ref() {
+            if path.exists() || self.direct_disk {
+                recents.note_opened_with_encoding(path, Some(tab.document_encoding().decoded_as()));
+            }
+        }
+        if self.current().is_some_and(|active| active.id() == tab.id()) {
+            if let Some(workspace) = self.workspace() {
+                workspace.follow_active_file(path);
+            }
+            self.show_status(
+                StatusKind::Info,
+                format!(
+                    "Opened {} (large file: Read-only large-file viewer; original file offsets; budgets in viewer status)",
+                    path.display()
+                ),
+            );
+            self.focus_editor();
+        }
+    }
+
+    /// Open `path` in the virtualized read-only large-file viewer, reusing a
+    /// pristine untitled tab when possible. The file is never loaded into a
+    /// GtkTextBuffer or a recovery-journal draft.
+    pub fn open_large_file_path(
+        &self,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<Rc<Tab>, String> {
+        let view = self
+            .build_large_file_tab(path, encoding)
+            .map_err(|error| error.to_string())?;
+        let tab = self
+            .reusable_pristine_tab()
+            .unwrap_or_else(|| self.tabs.add_untitled());
+        self.attach_large_view(&tab, path, view);
+        self.finish_large_view_open(&tab, path);
+        Ok(tab)
+    }
+
+    /// Install the virtualized read-only viewer into the already-bound tab of
+    /// an asynchronous open that crossed the viewer threshold after the
+    /// initial stat. Nothing is read into the editable buffer; on failure the
+    /// tab is left untouched so the caller can report the error.
+    pub(crate) fn install_async_large_view(
+        &self,
+        tab: &Rc<Tab>,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<(), String> {
+        self.install_large_view_into(tab, path, encoding)?;
+        self.finish_large_view_open(tab, path);
+        Ok(())
+    }
+
+    /// Install the virtualized viewer into an existing restored tab without
+    /// reading the whole file. Used by session restore before saved view state
+    /// is applied.
+    pub(crate) fn install_large_view_into(
+        &self,
+        tab: &Rc<Tab>,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<(), String> {
+        self.install_large_view_into_typed(tab, path, encoding)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn install_large_view_into_typed(
+        &self,
+        tab: &Rc<Tab>,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<(), LargeViewInstallError> {
+        let view = self.build_large_file_tab(path, encoding)?;
+        self.attach_large_view(tab, path, view);
+        Ok(())
+    }
+
     /// Open `path`, optionally decoding it with an explicitly chosen codec
     /// (for example Windows-1254). `None` keeps BOM/UTF-8 detection.
     pub fn open_path_with_encoding(
@@ -518,9 +875,20 @@ impl Shell {
         path: &Path,
         encoding: Option<crate::encoding::Encoding>,
     ) -> Result<Rc<Tab>, String> {
-        match crate::encoding::open_document(self.store.as_ref(), path, encoding) {
+        if self.uses_direct_disk() && self.large_view_applicable(path).is_some() {
+            return match self.open_large_file_path(path, encoding) {
+                Ok(tab) => Ok(tab),
+                Err(error) => {
+                    let text = format!("Could not open {}: {error}", path.display());
+                    self.show_status(StatusKind::Error, text.clone());
+                    self.focus_editor();
+                    Err(text)
+                }
+            };
+        }
+        match self.read_editable_document(path, encoding) {
             Ok(opened) => {
-                let tab = match self.current().filter(|tab| tab.is_pristine()) {
+                let tab = match self.reusable_pristine_tab() {
                     Some(tab) => tab,
                     None => self.tabs.add_untitled(),
                 };
@@ -564,6 +932,57 @@ impl Shell {
         self.open_path_with_encoding(path, encoding)
     }
 
+    /// Open through the T091 policy used by every user entry point (launch
+    /// arguments, the file chooser, file drops, File > Recent, Reopen Closed and
+    /// the folder panel), checking file metadata before a complete read:
+    ///
+    /// * above the viewer threshold → the bounded read-only viewer;
+    /// * missing/non-regular paths, in-memory stores and files of at most
+    ///   [`SYNC_OPEN_MAX_BYTES`] → the synchronous path (one bounded read,
+    ///   immediate result and error reporting);
+    /// * any other ordinary file → the background worker with progress and
+    ///   the shared Cancel. The performance wiring is installed on demand,
+    ///   so a large startup file never blocks the first frame.
+    ///
+    /// The returned tab is either the installed document or the bound
+    /// placeholder of a pending open (see [`Self::is_open_pending`]).
+    pub fn open_path_routed(
+        self: &Rc<Self>,
+        path: &Path,
+        encoding: Option<crate::encoding::Encoding>,
+    ) -> Result<Rc<Tab>, String> {
+        if !self.direct_disk || self.large_view_applicable(path).is_some() {
+            return self.open_path_with_encoding(path, encoding);
+        }
+        let ordinary_len = std::fs::metadata(path)
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len());
+        match ordinary_len {
+            Some(len) if len > SYNC_OPEN_MAX_BYTES => {
+                if self.performance().is_none() {
+                    crate::wiring::performance::install_performance(self);
+                }
+                self.open_path_async_with_encoding(path, encoding)
+            }
+            _ => self.open_path_with_encoding(path, encoding),
+        }
+    }
+
+    /// True while `tab` is the placeholder of an asynchronous open that has
+    /// not been installed yet.
+    pub fn is_open_pending(&self, tab: &Tab) -> bool {
+        self.performance()
+            .is_some_and(|performance| performance.has_pending_open(tab.id()))
+    }
+
+    pub(crate) fn open_or_pending_path(&self, tab: &Tab) -> Option<PathBuf> {
+        tab.path().or_else(|| {
+            self.performance()
+                .and_then(|jobs| jobs.pending_open_path(tab.id()))
+        })
+    }
+
     /// Cancel every asynchronous open and background search together. All
     /// progress indicators clear immediately and stale completions are
     /// rejected before they can update a tab.
@@ -580,24 +999,44 @@ impl Shell {
     /// Install a completed asynchronous open into `tab` with the same decoded
     /// document, encoding, line endings, watcher baseline, conflict tracking,
     /// recent-file entry and save semantics as a synchronous open.
+    ///
+    /// Everything the synchronous path would read from disk (raw save
+    /// baseline, watcher digest, recovery fingerprint, read-only flag and
+    /// conflict baseline) comes from the worker's result, so this performs no
+    /// file read, hash or decode on the GTK thread.
     pub(crate) fn install_async_opened(
         &self,
         tab: &Rc<Tab>,
         opened: rustpad_storage::async_open::OpenedFile,
         explicit_encoding: bool,
     ) {
-        let path = opened.path;
-        self.install_opened_document(
-            tab,
-            &path,
-            crate::encoding::OpenedDocument {
-                state: opened.state,
-                text: opened.text,
-                encoding: opened.encoding,
-                bytes: Some(opened.bytes),
-            },
+        let rustpad_storage::async_open::OpenedFile {
+            path,
+            state,
+            text,
+            encoding,
+            bytes,
+            version,
+            read_only,
+            ..
+        } = opened;
+        let opened_bytes = bytes.len() as u64;
+        let disk_format = state.format();
+        tab.load_file_from_worker(state, &text, bytes, version, read_only);
+        tab.set_document_encoding_with_origin(
+            crate::encoding::DocumentEncoding::new(encoding),
             explicit_encoding,
         );
+        let _ = self.conflicts.borrow_mut().track_decoded(
+            tab.id(),
+            crate::conflicts::DiskVersion {
+                path: path.clone(),
+                text: text.clone(),
+                format: disk_format,
+            },
+        );
+        // The worker just opened this regular file; no extra stat needed.
+        self.finish_opened_install(tab, &path, &text, encoding, opened_bytes, true);
     }
 
     fn install_opened_document(
@@ -608,18 +1047,11 @@ impl Shell {
         explicit_encoding: bool,
     ) {
         let encoding = opened.encoding;
-        tab.load_file(opened.state, &opened.text);
+        tab.load_file_with_bytes(opened.state, &opened.text, opened.bytes.as_deref());
         tab.set_document_encoding_with_origin(
             crate::encoding::DocumentEncoding::new(encoding),
             explicit_encoding,
         );
-        // Use the bytes decoded by the open to preserve the same watcher and
-        // save baseline even if the file changed on disk during the call.
-        if let Some(bytes) = opened.bytes.as_deref() {
-            tab.adopt_loaded_bytes(path, bytes);
-        }
-        let language = self.detect_language(path, &opened.text);
-        tab.apply_language_choice(&rustpad_session::state::LanguageChoice::Auto, language);
         let _ = self.conflicts.borrow_mut().track_loaded_with_encoding(
             tab.id(),
             self.store.as_ref(),
@@ -627,15 +1059,32 @@ impl Shell {
             opened.bytes.as_deref(),
             Some(encoding),
         );
-        if let Some(recents) = self.recents.borrow().as_ref() {
-            if path.exists() || self.direct_disk {
-                recents.note_opened_with_encoding(path, Some(encoding));
-            }
-        }
         let opened_bytes = opened
             .bytes
             .as_ref()
             .map_or(opened.text.len() as u64, |bytes| bytes.len() as u64);
+        let exists = path.exists();
+        self.finish_opened_install(tab, path, &opened.text, encoding, opened_bytes, exists);
+    }
+
+    /// Language, recent files, large-file policy and status shared by the
+    /// synchronous and asynchronous open paths.
+    fn finish_opened_install(
+        &self,
+        tab: &Rc<Tab>,
+        path: &Path,
+        text: &str,
+        encoding: crate::encoding::Encoding,
+        opened_bytes: u64,
+        exists: bool,
+    ) {
+        let language = self.detect_language(path, text);
+        tab.apply_language_choice(&rustpad_session::state::LanguageChoice::Auto, language);
+        if let Some(recents) = self.recents.borrow().as_ref() {
+            if exists || self.direct_disk {
+                recents.note_opened_with_encoding(path, Some(encoding));
+            }
+        }
         if let Some(performance) = self.performance() {
             performance.apply_large_file_policy(tab, path, opened_bytes);
         }
@@ -723,6 +1172,27 @@ impl Shell {
                 }
             },
         };
+        // Check the current size even before a watcher tick has reported
+        // growth. Keep the local edit and let the user save it elsewhere.
+        let same_as_current = tab.path().as_deref() == Some(target.as_path());
+        let oversized = if self.direct_disk && same_as_current {
+            self.large_view_applicable(&target)
+        } else {
+            None
+        };
+        if let Some(len) = oversized {
+            if !matches!(expectation, Some(WriteExpectation::Unconditional)) {
+                self.show_status(
+                    StatusKind::Error,
+                    format!(
+                        "Could not save {}: the file on disk changed to {len} bytes, above the large-file viewer limit, and was not read; the write was blocked. Use Save As to keep your text in another file",
+                        target.display()
+                    ),
+                );
+                self.focus_editor();
+                return false;
+            }
+        }
         let text = tab.engine().text();
         let bytes = match tab.encode_for_save() {
             Ok(bytes) => bytes,
@@ -743,11 +1213,12 @@ impl Shell {
             .borrow()
             .get(&tab.id())
             .cloned();
+        // Only the target's existence matters here; never read its content
+        // (it may have grown into a multi-gigabyte file since the failure).
         let retry_recreate = failed_path.as_deref() == Some(target.as_path())
             && matches!(
-                rustpad_storage::files::read_exact(&target),
-                Err(crate::ports::StorageError::Io(ref error))
-                    if error.kind() == std::io::ErrorKind::NotFound
+                std::fs::metadata(&target),
+                Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
             );
         if retry_recreate {
             self.retry_after_failed_save.borrow_mut().remove(&tab.id());
@@ -756,7 +1227,6 @@ impl Shell {
         // opened or saved. This also applies when Save As selects the tab's
         // existing path: a pending conflict or external change must still
         // block the write instead of being absorbed by a fresh baseline.
-        let same_as_current = tab.path().as_deref() == Some(target.as_path());
         let raw_verified = if self.direct_disk
             && same_as_current
             && !retry_recreate
@@ -764,8 +1234,11 @@ impl Shell {
         {
             match tab.raw_baseline() {
                 Some(baseline) => {
-                    let check = match rustpad_storage::files::read_exact(&target) {
-                        Ok(current) if current == baseline => Ok(()),
+                    // Bound the comparison at the expected length on the
+                    // descriptor itself. Reading a later, larger version
+                    // cannot be necessary to establish that it changed.
+                    let check = match read_exact_bounded(&target, baseline.len() as u64) {
+                        Ok(BoundedRead::Bytes(current)) if current == baseline => Ok(()),
                         Ok(_) => Err("the file changed on disk; the write was blocked".to_owned()),
                         Err(crate::ports::StorageError::Io(error))
                             if error.kind() == std::io::ErrorKind::NotFound =>
@@ -813,47 +1286,44 @@ impl Shell {
                         None => WriteExpectation::Absent,
                     }
                 }
-                None => WriteExpectation::capture(store.as_ref(), &target)
-                    .unwrap_or(WriteExpectation::Unconditional),
+                None => match WriteExpectation::capture_with_limit(
+                    store.as_ref(),
+                    &target,
+                    self.large_view_threshold(),
+                ) {
+                    Ok(expectation) => expectation,
+                    Err(error) => {
+                        self.show_status(
+                            StatusKind::Error,
+                            format!("Could not inspect the Save As destination: {error}"),
+                        );
+                        return false;
+                    }
+                },
             }
         };
         let revision = tab.engine().version().revision.0;
         let result: Result<WriteResult, crate::ports::StorageError> =
             if let Some(format) = legacy_format {
-                if same_as_current {
-                    self.conflicts.borrow_mut().save_with_expectation(
-                        tab.id(),
-                        store.as_ref(),
-                        &target,
-                        &text,
-                        format,
-                        expectation.clone(),
-                    )
-                } else {
-                    // A Save As target is not the document's file: a blocked write
-                    // must not become the document's own pending conflict.
-                    self.conflicts.borrow_mut().save_as_with_expectation(
-                        tab.id(),
-                        store.as_ref(),
-                        &target,
-                        &text,
-                        format,
-                        expectation.clone(),
-                    )
-                }
+                save_with_recheck(
+                    tab.id(),
+                    store.as_ref(),
+                    &target,
+                    &text,
+                    format,
+                    &expectation,
+                )
             } else if self.direct_disk
                 || target
                     .parent()
                     .is_some_and(|parent| !parent.as_os_str().is_empty() && parent.is_dir())
             {
-                let precondition = crate::conflicts::check_expectation(
+                let precondition = crate::conflicts::check_local_expectation(
                     tab.id(),
                     &target,
                     &text,
                     &expectation,
-                    rustpad_storage::files::read_exact,
-                    |path| store.load(path),
-                    crate::conflicts::AbsentProbe::RawBytes,
+                    self.large_view_threshold(),
                 );
                 match precondition {
                     Ok(()) => match rustpad_storage::files::write_exact(&target, &bytes) {
@@ -867,17 +1337,7 @@ impl Shell {
                         })),
                         Err(error) => Err(error),
                     },
-                    Err(conflict) => {
-                        // Route custom-codec writes through the same conflict
-                        // manager and common presentation branch as the legacy
-                        // encoding path. Own-file conflicts keep priority over a
-                        // blocked Save As target via `record_blocked_save`.
-                        let conflict = *conflict;
-                        self.conflicts
-                            .borrow_mut()
-                            .record_blocked_save(conflict.clone(), !same_as_current);
-                        Ok(WriteResult::Conflict(conflict))
-                    }
+                    Err(conflict) => Ok(WriteResult::Conflict(*conflict)),
                 }
             } else {
                 self.show_status(
@@ -891,7 +1351,27 @@ impl Shell {
             Ok(WriteResult::Written(disk)) => {
                 self.retry_after_failed_save.borrow_mut().remove(&tab.id());
                 let fallback_format = legacy_format.unwrap_or(disk.format);
-                tab.commit_saved(&target, &text, encoding, fallback_format, &bytes);
+                if !tab.commit_saved(
+                    &target,
+                    &text,
+                    encoding,
+                    fallback_format,
+                    &bytes,
+                    self.direct_disk,
+                ) {
+                    if let Some(runtime) = self.session.borrow().as_ref() {
+                        runtime.submit_journal(tab);
+                    }
+                    self.show_status(
+                        StatusKind::Error,
+                        format!(
+                            "{} changed again during the save. Your editing buffer was kept",
+                            target.display()
+                        ),
+                    );
+                    self.focus_editor();
+                    return false;
+                }
                 self.conflicts.borrow_mut().note_saved(tab.id(), disk);
                 if let Some(modes) = self.file_modes() {
                     modes.clear_conflict(tab.id());
@@ -911,6 +1391,9 @@ impl Shell {
                 true
             }
             Ok(WriteResult::Conflict(conflict)) => {
+                self.conflicts
+                    .borrow_mut()
+                    .record_blocked_save(conflict.clone(), !same_as_current);
                 if same_as_current && matches!(conflict.change, ExternalChange::Unreadable) {
                     self.retry_after_failed_save
                         .borrow_mut()
@@ -1126,8 +1609,9 @@ impl Shell {
                 shell
                     .window
                     .set_title(Some(&format!("{} - {APP_NAME}", tab.display_title())));
-                let tab = tab.clone();
-                glib::idle_add_local_once(move || tab.focus_editor());
+                if !shell.restoring_with_panel_focus.get() {
+                    glib::idle_add_local_once(move || tab.focus_editor());
+                }
             }
         });
 
@@ -1142,6 +1626,9 @@ impl Shell {
                     return;
                 };
                 let document = tab.id();
+                if let Some(view) = tab.large_view() {
+                    view.cancel_background_work();
+                }
                 shell.with_conflicts(|manager| manager.forget_document(document));
                 shell.retry_after_failed_save.borrow_mut().remove(&document);
                 if let Some(modes) = shell.file_modes() {
@@ -1337,7 +1824,19 @@ impl Shell {
             ),
             (
                 "copy",
-                self.with_buffer(|_, view| view.buffer().copy_clipboard(&view.clipboard())),
+                self.handler(|shell| {
+                    if let Some(tab) = shell.current() {
+                        if let Some(view) = tab.large_view() {
+                            crate::wiring::performance::large::run_viewer_command(
+                                shell, &view, "copy",
+                            );
+                            return;
+                        }
+                        let view = tab.engine().view();
+                        view.buffer().copy_clipboard(&view.clipboard());
+                    }
+                    shell.focus_editor();
+                }),
             ),
             (
                 "paste",
@@ -1352,10 +1851,25 @@ impl Shell {
             ),
             (
                 "select-all",
-                self.with_buffer(|_, view| {
-                    let buffer = view.buffer();
-                    buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+                self.handler(|shell| {
+                    if let Some(tab) = shell.current() {
+                        if let Some(view) = tab.large_view() {
+                            crate::wiring::performance::large::run_viewer_command(
+                                shell,
+                                &view,
+                                "select-all",
+                            );
+                            return;
+                        }
+                        let buffer = tab.engine().view().buffer();
+                        buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+                    }
+                    shell.focus_editor();
                 }),
+            ),
+            (
+                "goto-line",
+                self.handler(crate::wiring::performance::large::show_go_to_line),
             ),
             // -- Indentation and commenting --
             (
@@ -1539,14 +2053,7 @@ impl Shell {
             if response == gtk::ResponseType::Accept {
                 match chooser.file().and_then(|file| file.path()) {
                     Some(path) => {
-                        // The production filesystem shell loads in the
-                        // background so Open never blocks the GTK thread;
-                        // injected stores keep their existing synchronous path.
-                        if shell.uses_direct_disk() && shell.performance().is_some() {
-                            let _ = shell.open_path_async_with_encoding(&path, encoding);
-                        } else {
-                            let _ = shell.open_path_with_encoding(&path, encoding);
-                        }
+                        let _ = shell.open_path_routed(&path, encoding);
                     }
                     None => shell.show_status(StatusKind::Error, "Only local files can be opened"),
                 }
@@ -1590,12 +2097,18 @@ impl Shell {
         // external change or newly appeared file while choosing is blocked.
         let observed: Rc<RefCell<Option<(std::path::PathBuf, WriteExpectation)>>> =
             Rc::new(RefCell::new(None));
+        let capture_limit = self.large_view_threshold();
         {
             let weak = Rc::downgrade(self);
             let observed = observed.clone();
             let _ = chooser.connect_notify_local(Some("file"), move |chooser, _| {
                 if let Some(shell) = weak.upgrade() {
-                    observe_chooser_path(shell.store().as_ref(), chooser, &observed);
+                    observe_chooser_path(
+                        shell.store().as_ref(),
+                        shell.large_view_threshold(),
+                        chooser,
+                        &observed,
+                    );
                 }
             });
         }
@@ -1609,7 +2122,7 @@ impl Shell {
                 if !alive.get() {
                     return glib::ControlFlow::Break;
                 }
-                observe_chooser_path(store.as_ref(), &chooser, &observed);
+                observe_chooser_path(store.as_ref(), capture_limit, &chooser, &observed);
                 glib::ControlFlow::Continue
             });
         }
@@ -1651,8 +2164,12 @@ impl Shell {
                                     // cannot be read at all stays `Absent`,
                                     // which blocks the write.
                                     Some(
-                                        WriteExpectation::capture(shell.store().as_ref(), &path)
-                                            .unwrap_or(WriteExpectation::Absent),
+                                        WriteExpectation::capture_with_limit(
+                                            shell.store().as_ref(),
+                                            &path,
+                                            shell.large_view_threshold(),
+                                        )
+                                        .unwrap_or(WriteExpectation::Absent),
                                     )
                                 }
                             }
@@ -1704,6 +2221,7 @@ impl Shell {
 /// while the chooser is still open.
 fn observe_chooser_path(
     store: &dyn FileStore,
+    limit: u64,
     chooser: &gtk::FileChooserNative,
     observed: &Rc<RefCell<Option<(std::path::PathBuf, WriteExpectation)>>>,
 ) {
@@ -1717,10 +2235,12 @@ fn observe_chooser_path(
     {
         return;
     }
-    // `capture` records undecodable targets (for example Windows-1254 files)
-    // by their exact bytes, so an existing non-UTF-8 target can be replaced
-    // after the user confirms it in the chooser.
-    if let Ok(expectation) = WriteExpectation::capture(store, &path) {
+    // `capture_with_limit` reads bounded descriptor data for ordinary files
+    // and records only metadata for oversized targets. Undecodable targets
+    // (for example Windows-1254 files) are recorded by their exact bytes, so
+    // an existing non-UTF-8 target can be replaced after confirmation without
+    // an unbounded read on the GTK thread.
+    if let Ok(expectation) = WriteExpectation::capture_with_limit(store, &path, limit) {
         *observed.borrow_mut() = Some((path, expectation));
     }
 }

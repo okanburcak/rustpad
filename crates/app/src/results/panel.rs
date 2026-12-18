@@ -215,12 +215,18 @@ impl ResultsPanel {
             Some(hit) => jump(id, &hit, activator.as_ref()),
             None => Err(ActivationError::UnknownRow),
         };
-        self.inner.model.borrow_mut().record_activation(&result);
-        self.refresh_row_state(id);
-        if let Some(callback) = self.inner.on_activated.borrow().as_ref() {
-            callback(&result);
+        if !matches!(result, Err(ActivationError::Pending)) {
+            self.finish_activation(id, &result);
         }
         result
+    }
+
+    pub(crate) fn finish_activation(&self, id: RowId, result: &Result<Activated, ActivationError>) {
+        self.inner.model.borrow_mut().record_activation(result);
+        self.refresh_row_state(id);
+        if let Some(callback) = self.inner.on_activated.borrow().as_ref() {
+            callback(result);
+        }
     }
 
     /// Visible group labels in display order (as shown, with counts).

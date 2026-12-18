@@ -1,0 +1,3028 @@
+{
+  "schema_version": 2,
+  "generator": "benchmarks/runner/compare.py",
+  "hardware": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "os_version": "24.04",
+    "kernel": "6.8.0-151-generic",
+    "architecture": "x86_64",
+    "cpu_model": "AMD EPYC Processor (with IBPB)",
+    "cpu_count": 6,
+    "memory_total_kib": 12247524
+  },
+  "display": {
+    "backend": "x11",
+    "server_vendor": "The X.Org Foundation",
+    "screen_width": 1280,
+    "screen_height": 800,
+    "input_backend": "XTest",
+    "session_type": "",
+    "environment": {
+      "GDK_BACKEND": "x11",
+      "GSK_RENDERER": "cairo",
+      "GSETTINGS_BACKEND": "memory",
+      "GTK_THEME": "Adwaita",
+      "NO_AT_BRIDGE": "1",
+      "LANG": "C.UTF-8",
+      "LC_ALL": "C.UTF-8"
+    }
+  },
+  "settings": {
+    "samples": 10,
+    "warmup": 1,
+    "ui_iterations": 10,
+    "search_iterations": 5,
+    "idle_ms": 250,
+    "settle_ms": 80,
+    "poll_ms": 5,
+    "timeout_ms": 15000,
+    "query": "needle",
+    "window_title": "RustPad",
+    "environment": {
+      "GDK_BACKEND": "x11",
+      "GSK_RENDERER": "cairo",
+      "GSETTINGS_BACKEND": "memory",
+      "GTK_THEME": "Adwaita",
+      "NO_AT_BRIDGE": "1",
+      "LANG": "C.UTF-8",
+      "LC_ALL": "C.UTF-8"
+    }
+  },
+  "measurement_method": {
+    "metrics": {
+      "launch_to_first_input_ms": "Wall clock from spawning the rustpad process (document already loaded and window presented) until the frame after the first injected 'a' key differs from the pre-input frame by at least 2 sampled pixel cells.",
+      "time_to_first_editable_frame_ms": "Wall clock from spawning the rustpad process until the mapped window, titled with the fixture name, first shows drawn document text: the document area (window chrome, tab strip, status bar and scrollbar excluded) differs from a settled empty-editor reference frame of the same binary and window size on at least 12 sampled rows. The configured settle period then elapses before idle/input measurements.",
+      "idle_rss_kib": "Process VmRSS from /proc/<pid>/status after the first editable frame, the configured settle period and the configured idle period.",
+      "ui_latency_ms": "Per iteration: time from injecting an editor 'a' key until the first changed sampled frame; the key is then removed with BackSpace and the frame settled before the next iteration. Fixtures above the default 8 MiB viewer threshold instead inject Page_Down in the read-only large-file viewer (or a baseline editor viewport) and restore with Page_Up. Samples from all launches in the mode are aggregated.",
+      "search_speed_ms": "With the search query verified in the Find input, time from F3 (Find Next) to a changed document frame with a selected match. The editor reports the match through X11 PRIMARY; the read-only viewer confirms it after GTK paints the selection. Samples from all launches in the mode are aggregated.",
+      "peak_rss_kib": "Kernel-reported process peak resident set size VmHWM from /proc/<pid>/status after the workload (input latency and search)."
+    },
+    "statistics": {
+      "median": "statistics.median of all samples for the mode",
+      "p95": "nearest-rank: sorted[ceil(0.95 * count) - 1]",
+      "count": "metric.count; ui and search aggregate every iteration from every launch in the mode"
+    },
+    "frame_change": "sampled 128x96 pixel grid from XGetImage; a visual change requires at least 2 changed cells; cursor blink and animations are disabled in the private profile",
+    "document_check": {
+      "reference": "settled empty-editor frame of the same binary, launched untimed with no file and unchanged for 250 ms",
+      "region": {
+        "top": 0.3,
+        "bottom": 0.88,
+        "left": 0.02,
+        "right": 0.9
+      },
+      "document_rule": "at least 12 sampled rows of the document region each have at least 3 cells that differ from the reference, the changed cells carry at least 3 distinct pixel values (drawn text, not a plain background change), at the reference window size",
+      "empty_rule": "the bare startup entry ends when the document region matches the reference (within 4 cells)"
+    },
+    "search_check": {
+      "setup": "Ctrl+F retries within the recipe timeout if the editor Find panel has not appeared; the viewer's Find bar is already mounted. Ctrl+A and an exact X11 PRIMARY read confirm the entered query. End clears that selection.",
+      "activation": "non-editing F3 (Find Next)",
+      "match_rule": "the editor repaints at least 2 sampled document cells and its X11 PRIMARY selection matches the query. The viewer has a changed result frame and confirms the selected match from GTK's after-paint phase.",
+      "editor_region": {
+        "top": 0.11,
+        "bottom": 0.67,
+        "left": 0.02,
+        "right": 0.94
+      }
+    },
+    "input": "XTestFakeKeyEvent when libXtst is available, otherwise XSendEvent key events; recorded in display.input_backend"
+  },
+  "standard_fixture": {
+    "fixture_name": "standard",
+    "source": "recipe:standard",
+    "sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+    "size_bytes": 1048576,
+    "lines": 16384,
+    "query": "needle",
+    "query_matches": 16384,
+    "ui_interaction": "edit_key",
+    "definition": {
+      "description": "1 MiB / 16384-line comparison fixture for the v0.6 baseline.",
+      "size_bytes": 1048576,
+      "lines": 16384
+    }
+  },
+  "large_fixtures": [
+    {
+      "recipe": "short_lines",
+      "title": "Many short lines",
+      "kind": "short_lines",
+      "filename": "short_lines.txt",
+      "bytes": 10000000,
+      "expected_hits": 19532,
+      "queries": [
+        {
+          "case_sensitive": true,
+          "expected_hits": 19532,
+          "literal": true,
+          "name": "token",
+          "text": "T084_NEEDLE"
+        }
+      ],
+      "files": [
+        {
+          "path": "short_lines.txt",
+          "bytes": 10000000,
+          "expected_hits": 19532,
+          "sha256": "44892a882bbbdb55faabf75ae11893a0a475b483b2e3edca89416da0b421d765"
+        }
+      ]
+    },
+    {
+      "recipe": "short_lines",
+      "title": "Many short lines",
+      "kind": "short_lines",
+      "filename": "short_lines.txt",
+      "bytes": 100000000,
+      "expected_hits": 195313,
+      "queries": [
+        {
+          "case_sensitive": true,
+          "expected_hits": 195313,
+          "literal": true,
+          "name": "token",
+          "text": "T084_NEEDLE"
+        }
+      ],
+      "files": [
+        {
+          "path": "short_lines.txt",
+          "bytes": 100000000,
+          "expected_hits": 195313,
+          "sha256": "b9ec829e848fe10c3114490aa233e508dadae6dd77179987f676f356528d6fa9"
+        }
+      ]
+    },
+    {
+      "recipe": "short_lines",
+      "title": "Many short lines",
+      "kind": "short_lines",
+      "filename": "short_lines.txt",
+      "bytes": 1000000000,
+      "expected_hits": 1953125,
+      "queries": [
+        {
+          "case_sensitive": true,
+          "expected_hits": 1953125,
+          "literal": true,
+          "name": "token",
+          "text": "T084_NEEDLE"
+        }
+      ],
+      "files": [
+        {
+          "path": "short_lines.txt",
+          "bytes": 1000000000,
+          "expected_hits": 1953125,
+          "sha256": "055be9081261631fb5339dea3a9c8a2ed9c903a1262bc1796b7036c4339187d3"
+        }
+      ]
+    }
+  ],
+  "release_targets": [
+    {
+      "name": "cold_start",
+      "label": "Cold startup",
+      "mode": "cold",
+      "source": "candidate.cold.metrics.time_to_first_editable_frame_ms.p95",
+      "value": 2770.738,
+      "unit": "ms",
+      "target": 500,
+      "met": false
+    },
+    {
+      "name": "idle_rss",
+      "label": "Idle memory",
+      "mode": "cold",
+      "source": "candidate.cold.metrics.idle_rss_kib.p95",
+      "value": 135436,
+      "unit": "KiB",
+      "target": 81920,
+      "met": false
+    },
+    {
+      "name": "idle_rss",
+      "label": "Idle memory",
+      "mode": "warm",
+      "source": "candidate.warm.metrics.idle_rss_kib.p95",
+      "value": 135512,
+      "unit": "KiB",
+      "target": 81920,
+      "met": false
+    },
+    {
+      "name": "empty_startup_paint",
+      "label": "Empty startup paint (separate probe)",
+      "mode": "cold",
+      "bytes": 0,
+      "candidate_path": "empty startup window",
+      "source": "file_open.cold.candidate.results[bytes=0].p95_ms",
+      "value": 1681.992,
+      "unit": "ms",
+      "target": 500,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    },
+    {
+      "name": "medium_open",
+      "label": "1 MiB medium open",
+      "mode": "cold",
+      "bytes": 1048576,
+      "candidate_path": "asynchronous editable",
+      "source": "file_open.cold.candidate.results[bytes=1048576].p95_ms",
+      "value": 1576.748,
+      "unit": "ms",
+      "target": 500,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    },
+    {
+      "name": "open_10mb",
+      "label": "10 MB open",
+      "mode": "cold",
+      "bytes": 10000000,
+      "candidate_path": "read-only viewer",
+      "source": "file_open.cold.candidate.results[bytes=10000000].p95_ms",
+      "value": 2153.223,
+      "unit": "ms",
+      "target": 500,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    },
+    {
+      "name": "open_100mb",
+      "label": "100 MB open",
+      "mode": "cold",
+      "bytes": 100000000,
+      "candidate_path": "read-only viewer",
+      "source": "file_open.cold.candidate.results[bytes=100000000].p95_ms",
+      "value": 2982.656,
+      "unit": "ms",
+      "target": 2000,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    },
+    {
+      "name": "empty_startup_paint",
+      "label": "Empty startup paint (separate probe)",
+      "mode": "warm",
+      "bytes": 0,
+      "candidate_path": "empty startup window",
+      "source": "file_open.warm.candidate.results[bytes=0].p95_ms",
+      "value": 2609.872,
+      "unit": "ms",
+      "target": 500,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    },
+    {
+      "name": "medium_open",
+      "label": "1 MiB medium open",
+      "mode": "warm",
+      "bytes": 1048576,
+      "candidate_path": "asynchronous editable",
+      "source": "file_open.warm.candidate.results[bytes=1048576].p95_ms",
+      "value": 2369.685,
+      "unit": "ms",
+      "target": 500,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    },
+    {
+      "name": "open_10mb",
+      "label": "10 MB open",
+      "mode": "warm",
+      "bytes": 10000000,
+      "candidate_path": "read-only viewer",
+      "source": "file_open.warm.candidate.results[bytes=10000000].p95_ms",
+      "value": 3912.326,
+      "unit": "ms",
+      "target": 500,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    },
+    {
+      "name": "open_100mb",
+      "label": "100 MB open",
+      "mode": "warm",
+      "bytes": 100000000,
+      "candidate_path": "read-only viewer",
+      "source": "file_open.warm.candidate.results[bytes=100000000].p95_ms",
+      "value": 3579.644,
+      "unit": "ms",
+      "target": 2000,
+      "failed_samples": 0,
+      "status": "Missed target",
+      "met": false
+    }
+  ],
+  "baseline": {
+    "build": {
+      "sha256": "0e7c7b2e483b0626ecf63dab150309976f2e8dc6a8bd958e656555f7f0db1549",
+      "size_bytes": 4558088,
+      "build_mode": "baseline"
+    },
+    "cold": {
+      "mode": "cold",
+      "cache_state": {
+        "eviction": "fresh profile and fixture copy per sample; fsync then posix_fadvise(POSIX_FADV_DONTNEED) on binary and fixture copy before each launch",
+        "fresh_fixture_copy_per_sample": true,
+        "binary_fadvise_supported": true,
+        "fixture_fadvise_supported": true,
+        "shared_libraries": "not evicted (unprivileged)"
+      },
+      "metrics": {
+        "launch_to_first_input_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 3787.036,
+          "p95": 5093.948,
+          "min": 2343.557,
+          "max": 5093.948,
+          "samples": [
+            4138.619,
+            2343.557,
+            3436.94,
+            3367.035,
+            5072.407,
+            3343.408,
+            5093.948,
+            4137.132,
+            4584.637,
+            3134.389
+          ],
+          "target": 2500.0,
+          "meets_target": false
+        },
+        "time_to_first_editable_frame_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 3218.103,
+          "p95": 4497.506,
+          "min": 1806.316,
+          "max": 4497.506,
+          "samples": [
+            3670.053,
+            1806.316,
+            2916.749,
+            2805.904,
+            4497.506,
+            2760.23,
+            4396.684,
+            3519.457,
+            4095.172,
+            2542.466
+          ],
+          "target": 2000.0,
+          "meets_target": false
+        },
+        "idle_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 134580,
+          "p95": 134780,
+          "min": 134104,
+          "max": 134780,
+          "samples": [
+            134104,
+            134780,
+            134692,
+            134392,
+            134588,
+            134572,
+            134660,
+            134596,
+            134496,
+            134448
+          ],
+          "target": 262144,
+          "meets_target": true
+        },
+        "ui_latency_ms": {
+          "unit": "ms",
+          "count": 100,
+          "median": 131.04,
+          "p95": 309.55,
+          "min": 54.131,
+          "max": 905.964,
+          "samples": [
+            99.759,
+            104.661,
+            59.577,
+            105.059,
+            88.575,
+            91.061,
+            67.148,
+            136.701,
+            55.114,
+            515.013,
+            142.91,
+            114.273,
+            116.193,
+            64.032,
+            142.401,
+            130.817,
+            74.573,
+            129.679,
+            95.142,
+            58.681,
+            156.891,
+            67.501,
+            189.522,
+            61.208,
+            74.751,
+            108.552,
+            79.824,
+            124.241,
+            130.913,
+            68.571,
+            123.457,
+            77.03,
+            71.68,
+            151.554,
+            309.55,
+            105.816,
+            125.5,
+            108.258,
+            150.814,
+            905.964,
+            156.959,
+            124.567,
+            197.541,
+            206.362,
+            274.763,
+            277.83,
+            281.303,
+            144.084,
+            401.038,
+            793.764,
+            210.982,
+            109.365,
+            107.439,
+            73.891,
+            164.782,
+            224.066,
+            108.698,
+            64.892,
+            99.669,
+            202.536,
+            290.031,
+            200.447,
+            135.635,
+            76.341,
+            147.543,
+            254.864,
+            212.013,
+            238.182,
+            179.549,
+            137.028,
+            211.072,
+            152.686,
+            123.822,
+            258.916,
+            252.004,
+            78.546,
+            189.888,
+            151.057,
+            275.175,
+            194.129,
+            111.236,
+            140.835,
+            59.005,
+            143.484,
+            77.245,
+            138.062,
+            131.166,
+            122.227,
+            151.757,
+            135.339,
+            133.931,
+            108.327,
+            55.798,
+            174.793,
+            67.236,
+            111.93,
+            228.713,
+            54.131,
+            357.637,
+            86.964
+          ],
+          "target": 60.0,
+          "meets_target": false
+        },
+        "search_speed_ms": {
+          "unit": "ms",
+          "count": 50,
+          "median": 350.211,
+          "p95": 709.537,
+          "min": 214.556,
+          "max": 908.573,
+          "samples": [
+            285.141,
+            286.691,
+            358.567,
+            214.556,
+            267.211,
+            329.023,
+            311.849,
+            475.945,
+            319.681,
+            265.037,
+            358.94,
+            277.712,
+            440.73,
+            323.376,
+            248.45,
+            409.402,
+            472.353,
+            558.468,
+            908.573,
+            356.154,
+            404.049,
+            606.778,
+            351.093,
+            725.399,
+            412.984,
+            307.545,
+            590.183,
+            362.887,
+            255.974,
+            292.893,
+            537.873,
+            245.967,
+            511.354,
+            392.549,
+            424.089,
+            335.731,
+            379.231,
+            359.351,
+            349.329,
+            295.682,
+            709.537,
+            383.918,
+            293.334,
+            275.308,
+            265.65,
+            337.126,
+            287.973,
+            476.182,
+            264.654,
+            314.302
+          ],
+          "target": 250.0,
+          "meets_target": false
+        },
+        "peak_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 151672,
+          "p95": 153188,
+          "min": 150636,
+          "max": 153188,
+          "samples": [
+            150796,
+            153188,
+            150880,
+            152852,
+            152376,
+            150968,
+            150860,
+            152948,
+            152924,
+            150636
+          ],
+          "target": 524288,
+          "meets_target": true
+        }
+      },
+      "runs": [
+        {
+          "launch_to_first_input_ms": 4138.619089033455,
+          "time_to_first_editable_frame_ms": 3670.0532329268754,
+          "idle_rss_kib": 134104,
+          "peak_rss_kib": 150796,
+          "ui_latency_ms": [
+            99.75854819640517,
+            104.66147633269429,
+            59.577195439487696,
+            105.05859879776835,
+            88.57458597049117,
+            91.06142213568091,
+            67.147565074265,
+            136.70064182952046,
+            55.113818030804396,
+            515.0130013935268
+          ],
+          "search_speed_ms": [
+            285.14116210862994,
+            286.69146867468953,
+            358.56663808226585,
+            214.55556200817227,
+            267.2113049775362
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2343.556526117027,
+          "time_to_first_editable_frame_ms": 1806.3157079741359,
+          "idle_rss_kib": 134780,
+          "peak_rss_kib": 153188,
+          "ui_latency_ms": [
+            142.90970098227262,
+            114.2726899124682,
+            116.19270779192448,
+            64.03152970597148,
+            142.40123610943556,
+            130.81736210733652,
+            74.57299064844847,
+            129.67903912067413,
+            95.14182712882757,
+            58.68092691525817
+          ],
+          "search_speed_ms": [
+            329.02330812066793,
+            311.84924533590674,
+            475.94521194696426,
+            319.681114051491,
+            265.03672916442156
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3436.9404297322035,
+          "time_to_first_editable_frame_ms": 2916.7486620135605,
+          "idle_rss_kib": 134692,
+          "peak_rss_kib": 150880,
+          "ui_latency_ms": [
+            156.89125703647733,
+            67.50064482912421,
+            189.52159024775028,
+            61.20777316391468,
+            74.75091563537717,
+            108.55176486074924,
+            79.82383109629154,
+            124.2411620914936,
+            130.91317610815167,
+            68.57111817225814
+          ],
+          "search_speed_ms": [
+            358.9399689808488,
+            277.71244617179036,
+            440.7299803569913,
+            323.37631611153483,
+            248.44963615760207
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3367.03500431031,
+          "time_to_first_editable_frame_ms": 2805.904327891767,
+          "idle_rss_kib": 134392,
+          "peak_rss_kib": 152852,
+          "ui_latency_ms": [
+            123.45708906650543,
+            77.02961470931768,
+            71.67968200519681,
+            151.5535949729383,
+            309.549736790359,
+            105.81600200384855,
+            125.49965176731348,
+            108.25809696689248,
+            150.81383287906647,
+            905.9638469479978
+          ],
+          "search_speed_ms": [
+            409.4020058400929,
+            472.3526230081916,
+            558.4677150472999,
+            908.5728847421706,
+            356.15445487201214
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 5072.406876832247,
+          "time_to_first_editable_frame_ms": 4497.505659703165,
+          "idle_rss_kib": 134588,
+          "peak_rss_kib": 152376,
+          "ui_latency_ms": [
+            156.95912018418312,
+            124.5670928619802,
+            197.5408853031695,
+            206.36249287053943,
+            274.76254664361477,
+            277.83029014244676,
+            281.30252519622445,
+            144.0841369330883,
+            401.0383109562099,
+            793.7641399912536
+          ],
+          "search_speed_ms": [
+            404.048734344542,
+            606.7784461192787,
+            351.0925807058811,
+            725.398538634181,
+            412.98369597643614
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3343.4083410538733,
+          "time_to_first_editable_frame_ms": 2760.2303130552173,
+          "idle_rss_kib": 134572,
+          "peak_rss_kib": 150968,
+          "ui_latency_ms": [
+            210.98231431096792,
+            109.3653398565948,
+            107.43901086971164,
+            73.89121921733022,
+            164.7822679951787,
+            224.0662039257586,
+            108.6975410580635,
+            64.89229574799538,
+            99.6691850014031,
+            202.53592683002353
+          ],
+          "search_speed_ms": [
+            307.54468496888876,
+            590.1831411756575,
+            362.88652988150716,
+            255.9742657467723,
+            292.893229983747
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 5093.948451336473,
+          "time_to_first_editable_frame_ms": 4396.683608181775,
+          "idle_rss_kib": 134660,
+          "peak_rss_kib": 150860,
+          "ui_latency_ms": [
+            290.0308012031019,
+            200.44688461348414,
+            135.63538994640112,
+            76.34082389995456,
+            147.54292322322726,
+            254.86416090279818,
+            212.01274590566754,
+            238.1815230473876,
+            179.54909708350897,
+            137.02793326228857
+          ],
+          "search_speed_ms": [
+            537.8732499666512,
+            245.96736999228597,
+            511.35364221408963,
+            392.5493946298957,
+            424.08882500603795
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 4137.131989002228,
+          "time_to_first_editable_frame_ms": 3519.4573388434947,
+          "idle_rss_kib": 134596,
+          "peak_rss_kib": 152948,
+          "ui_latency_ms": [
+            211.07221813872457,
+            152.68618008121848,
+            123.82150068879128,
+            258.9160758070648,
+            252.0037041977048,
+            78.5455722361803,
+            189.88818302750587,
+            151.0571800172329,
+            275.1747611910105,
+            194.12884209305048
+          ],
+          "search_speed_ms": [
+            335.73061414062977,
+            379.23063011839986,
+            359.35099329799414,
+            349.32914888486266,
+            295.68151477724314
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 4584.636739920825,
+          "time_to_first_editable_frame_ms": 4095.1722250320017,
+          "idle_rss_kib": 134496,
+          "peak_rss_kib": 152924,
+          "ui_latency_ms": [
+            111.23580671846867,
+            140.83473989740014,
+            59.00482553988695,
+            143.48436938598752,
+            77.24531413987279,
+            138.06198490783572,
+            131.16614427417517,
+            122.22691299393773,
+            151.75652084872127,
+            135.33917209133506
+          ],
+          "search_speed_ms": [
+            709.5370781607926,
+            383.9181917719543,
+            293.3336030691862,
+            275.3084637224674,
+            265.6500800512731
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3134.3885362148285,
+          "time_to_first_editable_frame_ms": 2542.46556898579,
+          "idle_rss_kib": 134448,
+          "peak_rss_kib": 150636,
+          "ui_latency_ms": [
+            133.93139792606235,
+            108.32690028473735,
+            55.79775990918279,
+            174.79329323396087,
+            67.23616784438491,
+            111.92969884723425,
+            228.71257597580552,
+            54.131168872117996,
+            357.63690108433366,
+            86.96384774520993
+          ],
+          "search_speed_ms": [
+            337.12647669017315,
+            287.9730500280857,
+            476.1822917498648,
+            264.65443102642894,
+            314.30193316191435
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        }
+      ]
+    },
+    "warm": {
+      "mode": "warm",
+      "cache_state": {
+        "eviction": "none; warmup launch populates page cache first",
+        "fresh_fixture_copy_per_sample": false,
+        "warmup_launches": 1,
+        "fixture": "private temporary copy reused across warm samples"
+      },
+      "metrics": {
+        "launch_to_first_input_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 3198.325,
+          "p95": 5365.585,
+          "min": 2482.902,
+          "max": 5365.585,
+          "samples": [
+            2482.902,
+            2868.741,
+            5213.809,
+            5234.632,
+            3244.648,
+            2730.229,
+            5365.585,
+            3034.423,
+            3152.001,
+            3726.241
+          ],
+          "target": 1800.0,
+          "meets_target": false
+        },
+        "time_to_first_editable_frame_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 2648.168,
+          "p95": 4618.834,
+          "min": 2056.655,
+          "max": 4618.834,
+          "samples": [
+            2056.655,
+            2390.079,
+            3814.441,
+            4618.834,
+            2692.964,
+            2135.926,
+            4605.378,
+            2408.932,
+            2603.372,
+            3154.877
+          ],
+          "target": 1500.0,
+          "meets_target": false
+        },
+        "idle_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 134560,
+          "p95": 134940,
+          "min": 134296,
+          "max": 134940,
+          "samples": [
+            134940,
+            134708,
+            134576,
+            134296,
+            134396,
+            134680,
+            134656,
+            134336,
+            134492,
+            134544
+          ],
+          "target": 262144,
+          "meets_target": true
+        },
+        "ui_latency_ms": {
+          "unit": "ms",
+          "count": 100,
+          "median": 141.875,
+          "p95": 453.833,
+          "min": 50.135,
+          "max": 1312.787,
+          "samples": [
+            50.135,
+            90.003,
+            78.154,
+            151.731,
+            167.339,
+            478.338,
+            88.163,
+            157.406,
+            111.767,
+            65.307,
+            110.479,
+            82.069,
+            221.467,
+            178.502,
+            218.603,
+            83.434,
+            68.153,
+            186.912,
+            141.943,
+            176.23,
+            453.833,
+            297.0,
+            113.326,
+            182.489,
+            67.604,
+            203.065,
+            125.599,
+            128.815,
+            1002.636,
+            292.504,
+            228.811,
+            65.147,
+            79.828,
+            208.321,
+            58.184,
+            127.072,
+            138.55,
+            70.014,
+            161.91,
+            109.269,
+            142.74,
+            137.59,
+            64.931,
+            73.588,
+            371.53,
+            91.156,
+            177.71,
+            245.708,
+            131.838,
+            120.277,
+            141.807,
+            84.556,
+            138.488,
+            168.685,
+            223.51,
+            142.476,
+            130.205,
+            117.827,
+            61.847,
+            79.329,
+            339.776,
+            167.7,
+            106.153,
+            271.953,
+            106.889,
+            163.667,
+            163.874,
+            202.458,
+            114.17,
+            359.021,
+            220.783,
+            173.767,
+            106.474,
+            119.391,
+            135.197,
+            1312.787,
+            311.599,
+            74.197,
+            472.539,
+            167.426,
+            112.749,
+            225.179,
+            228.488,
+            137.867,
+            146.228,
+            478.787,
+            177.52,
+            132.094,
+            107.049,
+            56.758,
+            148.154,
+            284.953,
+            80.085,
+            205.446,
+            59.502,
+            144.414,
+            72.217,
+            104.858,
+            148.26,
+            188.372
+          ],
+          "target": 60.0,
+          "meets_target": false
+        },
+        "search_speed_ms": {
+          "unit": "ms",
+          "count": 50,
+          "median": 393.704,
+          "p95": 883.499,
+          "min": 207.77,
+          "max": 1629.02,
+          "samples": [
+            408.946,
+            222.009,
+            215.277,
+            388.85,
+            276.474,
+            1028.564,
+            408.508,
+            1629.02,
+            863.803,
+            527.903,
+            270.112,
+            614.458,
+            736.686,
+            251.772,
+            207.77,
+            361.616,
+            302.663,
+            528.673,
+            330.77,
+            300.881,
+            311.181,
+            287.384,
+            277.045,
+            524.268,
+            411.009,
+            590.079,
+            529.557,
+            398.557,
+            322.268,
+            450.976,
+            409.236,
+            303.083,
+            430.129,
+            306.674,
+            374.505,
+            612.075,
+            543.955,
+            526.397,
+            337.59,
+            530.471,
+            477.763,
+            254.057,
+            280.57,
+            232.0,
+            292.442,
+            478.376,
+            247.901,
+            309.618,
+            883.499,
+            497.615
+          ],
+          "target": 250.0,
+          "meets_target": false
+        },
+        "peak_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 150828,
+          "p95": 152976,
+          "min": 150340,
+          "max": 152976,
+          "samples": [
+            151240,
+            150856,
+            150728,
+            150780,
+            150584,
+            150800,
+            152976,
+            150340,
+            152844,
+            152264
+          ],
+          "target": 524288,
+          "meets_target": true
+        }
+      },
+      "runs": [
+        {
+          "launch_to_first_input_ms": 2482.9016188159585,
+          "time_to_first_editable_frame_ms": 2056.65474710986,
+          "idle_rss_kib": 134940,
+          "peak_rss_kib": 151240,
+          "ui_latency_ms": [
+            50.134987104684114,
+            90.00280080363154,
+            78.15446006134152,
+            151.73096116632223,
+            167.33908466994762,
+            478.3375789411366,
+            88.16302614286542,
+            157.4063142761588,
+            111.76657304167747,
+            65.30709797516465
+          ],
+          "search_speed_ms": [
+            408.94554601982236,
+            222.00933005660772,
+            215.27682896703482,
+            388.8504314236343,
+            276.4742518775165
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2868.7409637495875,
+          "time_to_first_editable_frame_ms": 2390.078553929925,
+          "idle_rss_kib": 134708,
+          "peak_rss_kib": 150856,
+          "ui_latency_ms": [
+            110.47902889549732,
+            82.06860302016139,
+            221.46735386922956,
+            178.50210517644882,
+            218.6027248390019,
+            83.434056956321,
+            68.15321277827024,
+            186.91192287951708,
+            141.94267615675926,
+            176.22968601062894
+          ],
+          "search_speed_ms": [
+            1028.5639907233417,
+            408.50792406126857,
+            1629.0198657661676,
+            863.8025471009314,
+            527.9033207334578
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 5213.808958884329,
+          "time_to_first_editable_frame_ms": 3814.440508838743,
+          "idle_rss_kib": 134576,
+          "peak_rss_kib": 150728,
+          "ui_latency_ms": [
+            453.83277302607894,
+            297.00010642409325,
+            113.32615278661251,
+            182.4887222610414,
+            67.60373478755355,
+            203.06535391137004,
+            125.59914076700807,
+            128.81498178467155,
+            1002.6362370699644,
+            292.50429291278124
+          ],
+          "search_speed_ms": [
+            270.11158084496856,
+            614.4580524414778,
+            736.6864499635994,
+            251.77243165671825,
+            207.77023723348975
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 5234.632099047303,
+          "time_to_first_editable_frame_ms": 4618.834038730711,
+          "idle_rss_kib": 134296,
+          "peak_rss_kib": 150780,
+          "ui_latency_ms": [
+            228.8112072274089,
+            65.14748511835933,
+            79.82836570590734,
+            208.32148473709822,
+            58.184276800602674,
+            127.07238085567951,
+            138.54960119351745,
+            70.01420110464096,
+            161.9101888500154,
+            109.26930094137788
+          ],
+          "search_speed_ms": [
+            361.6164429113269,
+            302.66345106065273,
+            528.672912158072,
+            330.7701777666807,
+            300.88110733777285
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3244.648233987391,
+          "time_to_first_editable_frame_ms": 2692.963829729706,
+          "idle_rss_kib": 134396,
+          "peak_rss_kib": 150584,
+          "ui_latency_ms": [
+            142.7402482368052,
+            137.59049121290445,
+            64.93083434179425,
+            73.58827022835612,
+            371.5298748575151,
+            91.15623729303479,
+            177.71037574857473,
+            245.70809304714203,
+            131.83772191405296,
+            120.27715798467398
+          ],
+          "search_speed_ms": [
+            311.1807578243315,
+            287.3839670792222,
+            277.04530395567417,
+            524.2675710469484,
+            411.0091240145266
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2730.228691827506,
+          "time_to_first_editable_frame_ms": 2135.9260389581323,
+          "idle_rss_kib": 134680,
+          "peak_rss_kib": 150800,
+          "ui_latency_ms": [
+            141.8069750070572,
+            84.55551788210869,
+            138.4884319268167,
+            168.68512891232967,
+            223.50959293544292,
+            142.47618708759546,
+            130.20499795675278,
+            117.82704712823033,
+            61.84698408469558,
+            79.3287381529808
+          ],
+          "search_speed_ms": [
+            590.0789587758482,
+            529.5572970062494,
+            398.5572652891278,
+            322.26799009367824,
+            450.97562205046415
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 5365.585435181856,
+          "time_to_first_editable_frame_ms": 4605.378090869635,
+          "idle_rss_kib": 134656,
+          "peak_rss_kib": 152976,
+          "ui_latency_ms": [
+            339.7764633409679,
+            167.69997077062726,
+            106.1531831510365,
+            271.9527380540967,
+            106.88898712396622,
+            163.66716334596276,
+            163.87387877330184,
+            202.45770690962672,
+            114.16976293548942,
+            359.02072628960013
+          ],
+          "search_speed_ms": [
+            409.23582296818495,
+            303.0827511101961,
+            430.12887705117464,
+            306.6743016242981,
+            374.5054597966373
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3034.422934986651,
+          "time_to_first_editable_frame_ms": 2408.932263031602,
+          "idle_rss_kib": 134336,
+          "peak_rss_kib": 150340,
+          "ui_latency_ms": [
+            220.78291699290276,
+            173.76729333773255,
+            106.47358512505889,
+            119.39065204933286,
+            135.19710721448064,
+            1312.787069939077,
+            311.5987991914153,
+            74.1973309777677,
+            472.53908682614565,
+            167.42649301886559
+          ],
+          "search_speed_ms": [
+            612.0746489614248,
+            543.9553032629192,
+            526.396606117487,
+            337.5896723009646,
+            530.4709011688828
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3152.001030743122,
+          "time_to_first_editable_frame_ms": 2603.3720187842846,
+          "idle_rss_kib": 134492,
+          "peak_rss_kib": 152844,
+          "ui_latency_ms": [
+            112.74854792281985,
+            225.17924616113305,
+            228.4878958016634,
+            137.8671657294035,
+            146.22767828404903,
+            478.78658678382635,
+            177.51957289874554,
+            132.0940009318292,
+            107.04940417781472,
+            56.75794603303075
+          ],
+          "search_speed_ms": [
+            477.7633720077574,
+            254.05684299767017,
+            280.56983556598425,
+            232.00039705261588,
+            292.4416451714933
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3726.2408630922437,
+          "time_to_first_editable_frame_ms": 3154.8773287795484,
+          "idle_rss_kib": 134544,
+          "peak_rss_kib": 152264,
+          "ui_latency_ms": [
+            148.15416419878602,
+            284.9534470587969,
+            80.08548012003303,
+            205.4463541135192,
+            59.50228590518236,
+            144.41397693008184,
+            72.21650378778577,
+            104.85788388177752,
+            148.26043508946896,
+            188.37152002379298
+          ],
+          "search_speed_ms": [
+            478.3763908781111,
+            247.9009977541864,
+            309.618285857141,
+            883.49898904562,
+            497.6151827722788
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        }
+      ]
+    }
+  },
+  "candidate": {
+    "build": {
+      "sha256": "af5b1f95975c657280629287affbe957f45e17634ab753f5c53691cec230124f",
+      "size_bytes": 5401320,
+      "build_mode": "release"
+    },
+    "cold": {
+      "mode": "cold",
+      "cache_state": {
+        "eviction": "fresh profile and fixture copy per sample; fsync then posix_fadvise(POSIX_FADV_DONTNEED) on binary and fixture copy before each launch",
+        "fresh_fixture_copy_per_sample": true,
+        "binary_fadvise_supported": true,
+        "fixture_fadvise_supported": true,
+        "shared_libraries": "not evicted (unprivileged)"
+      },
+      "metrics": {
+        "launch_to_first_input_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 2447.768,
+          "p95": 3353.482,
+          "min": 1948.847,
+          "max": 3353.482,
+          "samples": [
+            2608.072,
+            2936.0,
+            2550.363,
+            2086.263,
+            3353.482,
+            2757.726,
+            2325.428,
+            2345.174,
+            2014.5,
+            1948.847
+          ],
+          "target": 2500.0,
+          "meets_target": false
+        },
+        "time_to_first_editable_frame_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 1874.868,
+          "p95": 2770.738,
+          "min": 1433.788,
+          "max": 2770.738,
+          "samples": [
+            1918.479,
+            2500.014,
+            2035.543,
+            1433.788,
+            2770.738,
+            2185.899,
+            1831.256,
+            1729.253,
+            1580.272,
+            1440.048
+          ],
+          "target": 2000.0,
+          "meets_target": false
+        },
+        "idle_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 135216,
+          "p95": 135436,
+          "min": 135040,
+          "max": 135436,
+          "samples": [
+            135208,
+            135232,
+            135424,
+            135388,
+            135040,
+            135196,
+            135128,
+            135060,
+            135224,
+            135436
+          ],
+          "target": 262144,
+          "meets_target": true
+        },
+        "ui_latency_ms": {
+          "unit": "ms",
+          "count": 100,
+          "median": 124.708,
+          "p95": 367.868,
+          "min": 49.691,
+          "max": 1132.529,
+          "samples": [
+            300.624,
+            90.96,
+            329.252,
+            951.569,
+            167.316,
+            106.411,
+            330.473,
+            332.474,
+            67.866,
+            122.223,
+            80.568,
+            245.106,
+            103.232,
+            93.117,
+            192.748,
+            106.844,
+            273.623,
+            67.836,
+            168.368,
+            157.242,
+            157.937,
+            197.061,
+            144.996,
+            99.437,
+            122.555,
+            64.377,
+            101.642,
+            69.268,
+            156.198,
+            71.148,
+            220.5,
+            160.158,
+            174.01,
+            113.732,
+            68.938,
+            132.038,
+            76.27,
+            154.19,
+            153.27,
+            124.601,
+            174.168,
+            236.157,
+            116.22,
+            1132.529,
+            184.141,
+            117.67,
+            300.699,
+            304.002,
+            367.868,
+            420.306,
+            170.846,
+            89.156,
+            82.719,
+            121.675,
+            121.507,
+            161.232,
+            372.352,
+            143.883,
+            76.328,
+            99.838,
+            139.193,
+            228.294,
+            119.742,
+            58.486,
+            125.128,
+            76.172,
+            130.736,
+            58.868,
+            149.802,
+            92.648,
+            198.122,
+            99.626,
+            124.815,
+            85.539,
+            91.082,
+            164.939,
+            54.842,
+            78.538,
+            183.893,
+            66.129,
+            77.47,
+            118.516,
+            72.161,
+            49.691,
+            61.283,
+            68.552,
+            120.883,
+            68.762,
+            482.202,
+            213.008,
+            138.099,
+            129.664,
+            175.435,
+            214.254,
+            105.455,
+            151.26,
+            85.471,
+            195.218,
+            115.019,
+            102.246
+          ],
+          "target": 60.0,
+          "meets_target": false
+        },
+        "search_speed_ms": {
+          "unit": "ms",
+          "count": 50,
+          "median": 392.585,
+          "p95": 666.574,
+          "min": 69.612,
+          "max": 1041.446,
+          "samples": [
+            441.686,
+            401.01,
+            504.922,
+            306.714,
+            328.997,
+            444.7,
+            373.59,
+            326.541,
+            321.211,
+            507.359,
+            406.43,
+            666.574,
+            495.449,
+            324.67,
+            348.376,
+            408.59,
+            388.157,
+            439.489,
+            397.19,
+            397.012,
+            556.903,
+            232.873,
+            542.59,
+            358.633,
+            575.224,
+            307.789,
+            593.044,
+            471.499,
+            353.663,
+            288.466,
+            482.202,
+            370.93,
+            446.421,
+            449.759,
+            444.722,
+            253.788,
+            267.262,
+            236.083,
+            228.501,
+            69.612,
+            362.018,
+            378.227,
+            334.364,
+            384.318,
+            599.43,
+            356.993,
+            965.994,
+            409.623,
+            290.406,
+            1041.446
+          ],
+          "target": 250.0,
+          "meets_target": false
+        },
+        "peak_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 147546,
+          "p95": 149568,
+          "min": 145360,
+          "max": 149568,
+          "samples": [
+            147464,
+            147628,
+            147924,
+            145628,
+            145360,
+            145968,
+            148272,
+            147340,
+            149568,
+            148004
+          ],
+          "target": 524288,
+          "meets_target": true
+        }
+      },
+      "runs": [
+        {
+          "launch_to_first_input_ms": 2608.0716531723738,
+          "time_to_first_editable_frame_ms": 1918.4788083657622,
+          "idle_rss_kib": 135208,
+          "peak_rss_kib": 147464,
+          "ui_latency_ms": [
+            300.62375077977777,
+            90.96043929457664,
+            329.2518318630755,
+            951.5686077065766,
+            167.3155720345676,
+            106.41111573204398,
+            330.4734188131988,
+            332.4739607051015,
+            67.866250872612,
+            122.22259491682053
+          ],
+          "search_speed_ms": [
+            441.6864332742989,
+            401.0097370482981,
+            504.9224440008402,
+            306.7144206725061,
+            328.99732794612646
+          ],
+          "search_setup_attempts": 10,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2936.000428162515,
+          "time_to_first_editable_frame_ms": 2500.014156103134,
+          "idle_rss_kib": 135232,
+          "peak_rss_kib": 147628,
+          "ui_latency_ms": [
+            80.56766213849187,
+            245.10565772652626,
+            103.23174158111215,
+            93.11694093048573,
+            192.74754310026765,
+            106.84406105428934,
+            273.6231619492173,
+            67.83604295924306,
+            168.36828319355845,
+            157.24232885986567
+          ],
+          "search_speed_ms": [
+            444.69953794032335,
+            373.5896269790828,
+            326.540881767869,
+            321.2114120833576,
+            507.3588923551142
+          ],
+          "search_setup_attempts": 9,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2550.3628188744187,
+          "time_to_first_editable_frame_ms": 2035.542855039239,
+          "idle_rss_kib": 135424,
+          "peak_rss_kib": 147924,
+          "ui_latency_ms": [
+            157.93697396293283,
+            197.060891892761,
+            144.99589102342725,
+            99.43671710789204,
+            122.55457974970341,
+            64.37698286026716,
+            101.64177929982543,
+            69.268015678972,
+            156.19792183861136,
+            71.14775804802775
+          ],
+          "search_speed_ms": [
+            406.42980905249715,
+            666.5735053829849,
+            495.4487211070955,
+            324.66990500688553,
+            348.3764170669019
+          ],
+          "search_setup_attempts": 9,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2086.263108998537,
+          "time_to_first_editable_frame_ms": 1433.7878720834851,
+          "idle_rss_kib": 135388,
+          "peak_rss_kib": 145628,
+          "ui_latency_ms": [
+            220.49995278939605,
+            160.15750681981444,
+            174.0101082250476,
+            113.73193608596921,
+            68.93806112930179,
+            132.03755719587207,
+            76.2697160243988,
+            154.1896960698068,
+            153.2698548398912,
+            124.60146937519312
+          ],
+          "search_speed_ms": [
+            408.5896881297231,
+            388.1574170663953,
+            439.4893371500075,
+            397.1899850293994,
+            397.012447938323
+          ],
+          "search_setup_attempts": 7,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3353.482224047184,
+          "time_to_first_editable_frame_ms": 2770.7383139058948,
+          "idle_rss_kib": 135040,
+          "peak_rss_kib": 145360,
+          "ui_latency_ms": [
+            174.16755389422178,
+            236.15746898576617,
+            116.21963186189532,
+            1132.5293728150427,
+            184.1410850174725,
+            117.669559083879,
+            300.6993350572884,
+            304.00233482941985,
+            367.86783998832107,
+            420.3059449791908
+          ],
+          "search_speed_ms": [
+            556.9031536579132,
+            232.8729690052569,
+            542.5901557318866,
+            358.6333622224629,
+            575.2241401933134
+          ],
+          "search_setup_attempts": 5,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2757.726483978331,
+          "time_to_first_editable_frame_ms": 2185.8986071310937,
+          "idle_rss_kib": 135196,
+          "peak_rss_kib": 145968,
+          "ui_latency_ms": [
+            170.84596073254943,
+            89.15611496195197,
+            82.71871088072658,
+            121.67521519586444,
+            121.50697130709887,
+            161.2321399152279,
+            372.3517879843712,
+            143.88291211798787,
+            76.32762659341097,
+            99.83789781108499
+          ],
+          "search_speed_ms": [
+            307.7892060391605,
+            593.0442688986659,
+            471.4992889203131,
+            353.66293508559465,
+            288.4660791605711
+          ],
+          "search_setup_attempts": 9,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2325.428130105138,
+          "time_to_first_editable_frame_ms": 1831.2563528306782,
+          "idle_rss_kib": 135128,
+          "peak_rss_kib": 148272,
+          "ui_latency_ms": [
+            139.19283216819167,
+            228.29448897391558,
+            119.74173504859209,
+            58.48567094653845,
+            125.12777326628566,
+            76.17214787751436,
+            130.73633890599012,
+            58.86788386851549,
+            149.80230201035738,
+            92.64808520674706
+          ],
+          "search_speed_ms": [
+            482.20150312408805,
+            370.93015294522047,
+            446.42062904313207,
+            449.75861394777894,
+            444.7220559231937
+          ],
+          "search_setup_attempts": 6,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2345.17351584509,
+          "time_to_first_editable_frame_ms": 1729.252559132874,
+          "idle_rss_kib": 135060,
+          "peak_rss_kib": 147340,
+          "ui_latency_ms": [
+            198.1221167370677,
+            99.62569177150726,
+            124.81465796008706,
+            85.53853398188949,
+            91.08181903138757,
+            164.93908502161503,
+            54.84203761443496,
+            78.53771233931184,
+            183.89251315966249,
+            66.12942228093743
+          ],
+          "search_speed_ms": [
+            253.78760742023587,
+            267.2615721821785,
+            236.0834088176489,
+            228.50110800936818,
+            69.61236614733934
+          ],
+          "search_setup_attempts": 4,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2014.4997644238174,
+          "time_to_first_editable_frame_ms": 1580.2721083164215,
+          "idle_rss_kib": 135224,
+          "peak_rss_kib": 149568,
+          "ui_latency_ms": [
+            77.46991515159607,
+            118.51582443341613,
+            72.16056901961565,
+            49.69078488647938,
+            61.28328898921609,
+            68.55177879333496,
+            120.88280217722058,
+            68.76205699518323,
+            482.20172990113497,
+            213.00769923254848
+          ],
+          "search_speed_ms": [
+            362.01782897114754,
+            378.2268837094307,
+            334.36408219859004,
+            384.31816501542926,
+            599.4301401078701
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 1948.8469171337783,
+          "time_to_first_editable_frame_ms": 1440.047929994762,
+          "idle_rss_kib": 135436,
+          "peak_rss_kib": 148004,
+          "ui_latency_ms": [
+            138.09882616624236,
+            129.66366671025753,
+            175.4349796101451,
+            214.25439417362213,
+            105.45461578294635,
+            151.25967003405094,
+            85.47091530635953,
+            195.2182031236589,
+            115.01918220892549,
+            102.24647913128138
+          ],
+          "search_speed_ms": [
+            356.9925087504089,
+            965.9944321028888,
+            409.62326573207974,
+            290.4055593535304,
+            1041.4456017315388
+          ],
+          "search_setup_attempts": 12,
+          "search_completion": "editor_frame"
+        }
+      ]
+    },
+    "warm": {
+      "mode": "warm",
+      "cache_state": {
+        "eviction": "none; warmup launch populates page cache first",
+        "fresh_fixture_copy_per_sample": false,
+        "warmup_launches": 1,
+        "fixture": "private temporary copy reused across warm samples"
+      },
+      "metrics": {
+        "launch_to_first_input_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 2433.727,
+          "p95": 3612.468,
+          "min": 2029.055,
+          "max": 3612.468,
+          "samples": [
+            2368.497,
+            2770.636,
+            2281.488,
+            2287.0,
+            2371.107,
+            2901.329,
+            2029.055,
+            3612.468,
+            2496.347,
+            2786.904
+          ],
+          "target": 1800.0,
+          "meets_target": false
+        },
+        "time_to_first_editable_frame_ms": {
+          "unit": "ms",
+          "count": 10,
+          "median": 1873.803,
+          "p95": 3064.363,
+          "min": 1356.467,
+          "max": 3064.363,
+          "samples": [
+            1852.863,
+            2273.805,
+            1559.164,
+            1737.093,
+            1836.234,
+            2360.447,
+            1356.467,
+            3064.363,
+            1894.743,
+            2351.076
+          ],
+          "target": 1500.0,
+          "meets_target": false
+        },
+        "idle_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 135270,
+          "p95": 135512,
+          "min": 134932,
+          "max": 135512,
+          "samples": [
+            135232,
+            134932,
+            135308,
+            135384,
+            135112,
+            135204,
+            135324,
+            135512,
+            135108,
+            135428
+          ],
+          "target": 262144,
+          "meets_target": true
+        },
+        "ui_latency_ms": {
+          "unit": "ms",
+          "count": 100,
+          "median": 121.888,
+          "p95": 336.49,
+          "min": 55.002,
+          "max": 457.397,
+          "samples": [
+            128.044,
+            80.357,
+            62.379,
+            70.637,
+            76.176,
+            80.93,
+            55.923,
+            130.005,
+            248.247,
+            56.506,
+            110.242,
+            98.936,
+            124.196,
+            78.087,
+            73.265,
+            94.782,
+            201.875,
+            312.434,
+            55.848,
+            175.667,
+            336.685,
+            69.318,
+            83.645,
+            82.112,
+            68.809,
+            88.298,
+            86.202,
+            142.752,
+            103.817,
+            206.874,
+            159.648,
+            76.044,
+            121.362,
+            112.93,
+            174.751,
+            145.048,
+            98.925,
+            239.296,
+            166.694,
+            325.951,
+            122.415,
+            114.445,
+            217.205,
+            79.07,
+            181.398,
+            114.959,
+            112.019,
+            352.467,
+            207.102,
+            176.898,
+            147.079,
+            340.046,
+            88.196,
+            175.057,
+            84.143,
+            121.174,
+            119.838,
+            102.717,
+            170.035,
+            323.046,
+            309.296,
+            59.478,
+            312.393,
+            75.511,
+            234.051,
+            336.49,
+            118.125,
+            151.275,
+            120.907,
+            131.305,
+            118.672,
+            164.748,
+            126.219,
+            120.593,
+            457.397,
+            255.539,
+            380.742,
+            209.679,
+            172.34,
+            200.586,
+            218.011,
+            124.133,
+            113.656,
+            150.585,
+            132.778,
+            176.072,
+            145.55,
+            169.564,
+            225.203,
+            85.911,
+            77.904,
+            127.079,
+            106.186,
+            82.27,
+            77.067,
+            61.795,
+            61.781,
+            55.002,
+            70.564,
+            98.544
+          ],
+          "target": 60.0,
+          "meets_target": false
+        },
+        "search_speed_ms": {
+          "unit": "ms",
+          "count": 50,
+          "median": 396.264,
+          "p95": 664.623,
+          "min": 52.055,
+          "max": 699.872,
+          "samples": [
+            228.405,
+            266.704,
+            255.335,
+            395.105,
+            397.423,
+            332.484,
+            232.908,
+            267.749,
+            52.055,
+            290.007,
+            563.996,
+            552.114,
+            343.952,
+            250.383,
+            305.194,
+            466.099,
+            502.642,
+            551.186,
+            657.057,
+            481.756,
+            299.165,
+            339.364,
+            558.083,
+            442.599,
+            514.49,
+            315.147,
+            557.955,
+            470.812,
+            566.24,
+            542.797,
+            479.014,
+            546.53,
+            431.896,
+            669.752,
+            699.872,
+            544.078,
+            664.623,
+            361.583,
+            287.297,
+            218.229,
+            465.453,
+            292.863,
+            327.112,
+            311.516,
+            618.106,
+            397.482,
+            330.022,
+            348.733,
+            330.127,
+            290.355
+          ],
+          "target": 250.0,
+          "meets_target": false
+        },
+        "peak_rss_kib": {
+          "unit": "KiB",
+          "count": 10,
+          "median": 147998,
+          "p95": 148684,
+          "min": 145360,
+          "max": 148684,
+          "samples": [
+            145360,
+            148684,
+            148128,
+            145620,
+            147548,
+            148060,
+            148644,
+            147948,
+            147788,
+            148048
+          ],
+          "target": 524288,
+          "meets_target": true
+        }
+      },
+      "runs": [
+        {
+          "launch_to_first_input_ms": 2368.4967742301524,
+          "time_to_first_editable_frame_ms": 1852.862517349422,
+          "idle_rss_kib": 135232,
+          "peak_rss_kib": 145360,
+          "ui_latency_ms": [
+            128.04374005645514,
+            80.35655878484249,
+            62.37932667136192,
+            70.63719816505909,
+            76.17569109424949,
+            80.92989725992084,
+            55.92282162979245,
+            130.00512402504683,
+            248.24721086770296,
+            56.506271939724684
+          ],
+          "search_speed_ms": [
+            228.4054053016007,
+            266.7036768980324,
+            255.33484993502498,
+            395.10527485981584,
+            397.4230093881488
+          ],
+          "search_setup_attempts": 4,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2770.6356327980757,
+          "time_to_first_editable_frame_ms": 2273.804885800928,
+          "idle_rss_kib": 134932,
+          "peak_rss_kib": 148684,
+          "ui_latency_ms": [
+            110.24174885824323,
+            98.93633658066392,
+            124.19630913063884,
+            78.08735128492117,
+            73.26527079567313,
+            94.78235989809036,
+            201.874865218997,
+            312.43446189910173,
+            55.84848811849952,
+            175.66709080711007
+          ],
+          "search_speed_ms": [
+            332.48418010771275,
+            232.9076030291617,
+            267.7487591281533,
+            52.054802887141705,
+            290.0066706351936
+          ],
+          "search_setup_attempts": 1,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2281.4884311519563,
+          "time_to_first_editable_frame_ms": 1559.1642749495804,
+          "idle_rss_kib": 135308,
+          "peak_rss_kib": 148128,
+          "ui_latency_ms": [
+            336.6846232675016,
+            69.31815994903445,
+            83.64548115059733,
+            82.1120198816061,
+            68.8088028691709,
+            88.29784393310547,
+            86.201514583081,
+            142.75213377550244,
+            103.81662286818027,
+            206.8740911781788
+          ],
+          "search_speed_ms": [
+            563.9955219812691,
+            552.1138091571629,
+            343.95150002092123,
+            250.38290629163384,
+            305.19448639824986
+          ],
+          "search_setup_attempts": 7,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2286.9998649694026,
+          "time_to_first_editable_frame_ms": 1737.093414645642,
+          "idle_rss_kib": 135384,
+          "peak_rss_kib": 145620,
+          "ui_latency_ms": [
+            159.64807337149978,
+            76.04447705671191,
+            121.36211479082704,
+            112.929608207196,
+            174.75149780511856,
+            145.0478406623006,
+            98.92534837126732,
+            239.2963357269764,
+            166.69373167678714,
+            325.9507892653346
+          ],
+          "search_speed_ms": [
+            466.09897818416357,
+            502.6420271024108,
+            551.1855464428663,
+            657.0570948533714,
+            481.7562163807452
+          ],
+          "search_setup_attempts": 12,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2371.107122860849,
+          "time_to_first_editable_frame_ms": 1836.2338887527585,
+          "idle_rss_kib": 135112,
+          "peak_rss_kib": 147548,
+          "ui_latency_ms": [
+            122.41478404030204,
+            114.44524209946394,
+            217.2045991756022,
+            79.06970102339983,
+            181.39799498021603,
+            114.95935777202249,
+            112.01914073899388,
+            352.4671387858689,
+            207.10211480036378,
+            176.89811484888196
+          ],
+          "search_speed_ms": [
+            299.1647971794009,
+            339.3636322580278,
+            558.0832422710955,
+            442.59909028187394,
+            514.4896130077541
+          ],
+          "search_setup_attempts": 8,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2901.328679174185,
+          "time_to_first_editable_frame_ms": 2360.4468079283834,
+          "idle_rss_kib": 135204,
+          "peak_rss_kib": 148060,
+          "ui_latency_ms": [
+            147.07867288962007,
+            340.0464481674135,
+            88.19639589637518,
+            175.0573879107833,
+            84.1431226581335,
+            121.17394432425499,
+            119.83848083764315,
+            102.71728038787842,
+            170.03469076007605,
+            323.0461343191564
+          ],
+          "search_speed_ms": [
+            315.146922133863,
+            557.9550489783287,
+            470.8116096444428,
+            566.2397770211101,
+            542.7971901372075
+          ],
+          "search_setup_attempts": 6,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2029.0545262396336,
+          "time_to_first_editable_frame_ms": 1356.466708239168,
+          "idle_rss_kib": 135324,
+          "peak_rss_kib": 148644,
+          "ui_latency_ms": [
+            309.29551599547267,
+            59.477881994098425,
+            312.39347672089934,
+            75.51115658134222,
+            234.0506869368255,
+            336.48980781435966,
+            118.12520772218704,
+            151.2751211412251,
+            120.90681912377477,
+            131.30473904311657
+          ],
+          "search_speed_ms": [
+            479.0138159878552,
+            546.530029270798,
+            431.8957170471549,
+            669.7516599670053,
+            699.8719796538353
+          ],
+          "search_setup_attempts": 10,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 3612.467899918556,
+          "time_to_first_editable_frame_ms": 3064.3633506260812,
+          "idle_rss_kib": 135512,
+          "peak_rss_kib": 147948,
+          "ui_latency_ms": [
+            118.67201095446944,
+            164.74766423925757,
+            126.21860718354583,
+            120.59289310127497,
+            457.39667071029544,
+            255.53852319717407,
+            380.7421247474849,
+            209.67929577454925,
+            172.3403288051486,
+            200.58644888922572
+          ],
+          "search_speed_ms": [
+            544.078360311687,
+            664.6230760961771,
+            361.58305080607533,
+            287.29722974821925,
+            218.22898089885712
+          ],
+          "search_setup_attempts": 9,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2496.346749830991,
+          "time_to_first_editable_frame_ms": 1894.7425340302289,
+          "idle_rss_kib": 135108,
+          "peak_rss_kib": 147788,
+          "ui_latency_ms": [
+            218.01059087738395,
+            124.1325531154871,
+            113.65629220381379,
+            150.584623683244,
+            132.77793303132057,
+            176.07167409732938,
+            145.55040886625648,
+            169.56354677677155,
+            225.20330222323537,
+            85.91105695813894
+          ],
+          "search_speed_ms": [
+            465.4533169232309,
+            292.863080278039,
+            327.11164420470595,
+            311.516207177192,
+            618.1060611270368
+          ],
+          "search_setup_attempts": 10,
+          "search_completion": "editor_frame"
+        },
+        {
+          "launch_to_first_input_ms": 2786.9039070792496,
+          "time_to_first_editable_frame_ms": 2351.0764711536467,
+          "idle_rss_kib": 135428,
+          "peak_rss_kib": 148048,
+          "ui_latency_ms": [
+            77.90415268391371,
+            127.0792530849576,
+            106.18641274049878,
+            82.27030513808131,
+            77.06713629886508,
+            61.79521977901459,
+            61.78081873804331,
+            55.00195920467377,
+            70.56448375806212,
+            98.54422416538
+          ],
+          "search_speed_ms": [
+            397.4820803850889,
+            330.0219080410898,
+            348.7326358444989,
+            330.12695889919996,
+            290.35499691963196
+          ],
+          "search_setup_attempts": 6,
+          "search_completion": "editor_frame"
+        }
+      ]
+    }
+  },
+  "file_open": {
+    "cold": {
+      "baseline": {
+        "binary_sha256": "0e7c7b2e483b0626ecf63dab150309976f2e8dc6a8bd958e656555f7f0db1549",
+        "mode": "cold",
+        "warmup": 0,
+        "samples": 3,
+        "timeout_s": 12,
+        "cache_state": {
+          "eviction": "fsync then posix_fadvise(POSIX_FADV_DONTNEED) on binary and fixture before each launch",
+          "shared_libraries": "not evicted (unprivileged)"
+        },
+        "recipe_fixture": {
+          "name": "standard",
+          "size_bytes": 1048576,
+          "sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+          "definition": {
+            "description": "1 MiB / 16384-line comparison fixture for the v0.6 baseline.",
+            "size_bytes": 1048576,
+            "lines": 16384
+          },
+          "query": "needle"
+        },
+        "document_check": {
+          "reference": "settled empty-editor frame of the same binary, launched untimed with no file and unchanged for 250 ms",
+          "region": {
+            "top": 0.3,
+            "bottom": 0.88,
+            "left": 0.02,
+            "right": 0.9
+          },
+          "document_rule": "at least 12 sampled rows of the document region each have at least 3 cells that differ from the reference, the changed cells carry at least 3 distinct pixel values (drawn text, not a plain background change), at the reference window size",
+          "empty_rule": "the bare startup entry ends when the document region matches the reference (within 4 cells)"
+        },
+        "hardware": {
+          "os": "Ubuntu 24.04.5 LTS",
+          "os_version": "24.04",
+          "kernel": "6.8.0-151-generic",
+          "architecture": "x86_64",
+          "cpu_model": "AMD EPYC Processor (with IBPB)",
+          "cpu_count": 6,
+          "memory_total_kib": 12247524
+        },
+        "display": {
+          "backend": "x11",
+          "server_vendor": "The X.Org Foundation",
+          "screen_width": 1280,
+          "screen_height": 800,
+          "input_backend": "XTest",
+          "session_type": "",
+          "environment": {
+            "GDK_BACKEND": "x11",
+            "GSK_RENDERER": "cairo",
+            "GSETTINGS_BACKEND": "memory",
+            "GTK_THEME": "Adwaita",
+            "NO_AT_BRIDGE": "1",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8"
+          }
+        },
+        "results": [
+          {
+            "bytes": 0,
+            "name": null,
+            "fixture_sha256": null,
+            "samples_ms": [
+              2262.269,
+              2251.126,
+              3241.327
+            ],
+            "median_ms": 2262.269,
+            "p95_ms": 3241.327,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 1048576,
+            "name": "standard.txt",
+            "fixture_sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+            "samples_ms": [
+              4119.458,
+              2560.893,
+              2782.667
+            ],
+            "median_ms": 2782.667,
+            "p95_ms": 4119.458,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 10000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "44892a882bbbdb55faabf75ae11893a0a475b483b2e3edca89416da0b421d765",
+            "samples_ms": [
+              5581.782,
+              4818.404,
+              5169.518
+            ],
+            "median_ms": 5169.518,
+            "p95_ms": 5581.782,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 100000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "b9ec829e848fe10c3114490aa233e508dadae6dd77179987f676f356528d6fa9",
+            "samples_ms": [],
+            "median_ms": null,
+            "p95_ms": null,
+            "target_ms": 2000,
+            "meets_target": false,
+            "failed_samples": [
+              "timed out after 12.0 seconds waiting for drawn document text",
+              "timed out after 12.0 seconds waiting for drawn document text",
+              "timed out after 12.0 seconds waiting for drawn document text"
+            ]
+          }
+        ]
+      },
+      "candidate": {
+        "binary_sha256": "af5b1f95975c657280629287affbe957f45e17634ab753f5c53691cec230124f",
+        "mode": "cold",
+        "warmup": 0,
+        "samples": 3,
+        "timeout_s": 12,
+        "cache_state": {
+          "eviction": "fsync then posix_fadvise(POSIX_FADV_DONTNEED) on binary and fixture before each launch",
+          "shared_libraries": "not evicted (unprivileged)"
+        },
+        "recipe_fixture": {
+          "name": "standard",
+          "size_bytes": 1048576,
+          "sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+          "definition": {
+            "description": "1 MiB / 16384-line comparison fixture for the v0.6 baseline.",
+            "size_bytes": 1048576,
+            "lines": 16384
+          },
+          "query": "needle"
+        },
+        "document_check": {
+          "reference": "settled empty-editor frame of the same binary, launched untimed with no file and unchanged for 250 ms",
+          "region": {
+            "top": 0.3,
+            "bottom": 0.88,
+            "left": 0.02,
+            "right": 0.9
+          },
+          "document_rule": "at least 12 sampled rows of the document region each have at least 3 cells that differ from the reference, the changed cells carry at least 3 distinct pixel values (drawn text, not a plain background change), at the reference window size",
+          "empty_rule": "the bare startup entry ends when the document region matches the reference (within 4 cells)"
+        },
+        "hardware": {
+          "os": "Ubuntu 24.04.5 LTS",
+          "os_version": "24.04",
+          "kernel": "6.8.0-151-generic",
+          "architecture": "x86_64",
+          "cpu_model": "AMD EPYC Processor (with IBPB)",
+          "cpu_count": 6,
+          "memory_total_kib": 12247524
+        },
+        "display": {
+          "backend": "x11",
+          "server_vendor": "The X.Org Foundation",
+          "screen_width": 1280,
+          "screen_height": 800,
+          "input_backend": "XTest",
+          "session_type": "",
+          "environment": {
+            "GDK_BACKEND": "x11",
+            "GSK_RENDERER": "cairo",
+            "GSETTINGS_BACKEND": "memory",
+            "GTK_THEME": "Adwaita",
+            "NO_AT_BRIDGE": "1",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8"
+          }
+        },
+        "results": [
+          {
+            "bytes": 0,
+            "name": null,
+            "fixture_sha256": null,
+            "samples_ms": [
+              1681.992,
+              1621.025,
+              1143.208
+            ],
+            "median_ms": 1621.025,
+            "p95_ms": 1681.992,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 1048576,
+            "name": "standard.txt",
+            "fixture_sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+            "samples_ms": [
+              1394.924,
+              1576.748,
+              987.448
+            ],
+            "median_ms": 1394.924,
+            "p95_ms": 1576.748,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 10000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "44892a882bbbdb55faabf75ae11893a0a475b483b2e3edca89416da0b421d765",
+            "samples_ms": [
+              1633.702,
+              1816.578,
+              2153.223
+            ],
+            "median_ms": 1816.578,
+            "p95_ms": 2153.223,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 100000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "b9ec829e848fe10c3114490aa233e508dadae6dd77179987f676f356528d6fa9",
+            "samples_ms": [
+              1891.399,
+              1651.487,
+              2982.656
+            ],
+            "median_ms": 1891.399,
+            "p95_ms": 2982.656,
+            "target_ms": 2000,
+            "meets_target": false,
+            "failed_samples": []
+          }
+        ]
+      }
+    },
+    "warm": {
+      "baseline": {
+        "binary_sha256": "0e7c7b2e483b0626ecf63dab150309976f2e8dc6a8bd958e656555f7f0db1549",
+        "mode": "warm",
+        "warmup": 1,
+        "samples": 3,
+        "timeout_s": 12,
+        "cache_state": {
+          "eviction": "none; OS page cache retained",
+          "warmup_launches_per_path": 1
+        },
+        "recipe_fixture": {
+          "name": "standard",
+          "size_bytes": 1048576,
+          "sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+          "definition": {
+            "description": "1 MiB / 16384-line comparison fixture for the v0.6 baseline.",
+            "size_bytes": 1048576,
+            "lines": 16384
+          },
+          "query": "needle"
+        },
+        "document_check": {
+          "reference": "settled empty-editor frame of the same binary, launched untimed with no file and unchanged for 250 ms",
+          "region": {
+            "top": 0.3,
+            "bottom": 0.88,
+            "left": 0.02,
+            "right": 0.9
+          },
+          "document_rule": "at least 12 sampled rows of the document region each have at least 3 cells that differ from the reference, the changed cells carry at least 3 distinct pixel values (drawn text, not a plain background change), at the reference window size",
+          "empty_rule": "the bare startup entry ends when the document region matches the reference (within 4 cells)"
+        },
+        "hardware": {
+          "os": "Ubuntu 24.04.5 LTS",
+          "os_version": "24.04",
+          "kernel": "6.8.0-151-generic",
+          "architecture": "x86_64",
+          "cpu_model": "AMD EPYC Processor (with IBPB)",
+          "cpu_count": 6,
+          "memory_total_kib": 12247524
+        },
+        "display": {
+          "backend": "x11",
+          "server_vendor": "The X.Org Foundation",
+          "screen_width": 1280,
+          "screen_height": 800,
+          "input_backend": "XTest",
+          "session_type": "",
+          "environment": {
+            "GDK_BACKEND": "x11",
+            "GSK_RENDERER": "cairo",
+            "GSETTINGS_BACKEND": "memory",
+            "GTK_THEME": "Adwaita",
+            "NO_AT_BRIDGE": "1",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8"
+          }
+        },
+        "results": [
+          {
+            "bytes": 0,
+            "name": null,
+            "fixture_sha256": null,
+            "samples_ms": [
+              4520.472,
+              2482.004,
+              2593.518
+            ],
+            "median_ms": 2593.518,
+            "p95_ms": 4520.472,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 1048576,
+            "name": "standard.txt",
+            "fixture_sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+            "samples_ms": [
+              3671.601,
+              2333.074,
+              4357.781
+            ],
+            "median_ms": 3671.601,
+            "p95_ms": 4357.781,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 10000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "44892a882bbbdb55faabf75ae11893a0a475b483b2e3edca89416da0b421d765",
+            "samples_ms": [
+              4691.106,
+              3435.846,
+              3270.403
+            ],
+            "median_ms": 3435.846,
+            "p95_ms": 4691.106,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 100000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "b9ec829e848fe10c3114490aa233e508dadae6dd77179987f676f356528d6fa9",
+            "samples_ms": [],
+            "median_ms": null,
+            "p95_ms": null,
+            "target_ms": 2000,
+            "meets_target": false,
+            "failed_samples": [
+              "timed out after 12.0 seconds waiting for drawn document text",
+              "timed out after 12.0 seconds waiting for drawn document text",
+              "timed out after 12.0 seconds waiting for drawn document text"
+            ]
+          }
+        ]
+      },
+      "candidate": {
+        "binary_sha256": "af5b1f95975c657280629287affbe957f45e17634ab753f5c53691cec230124f",
+        "mode": "warm",
+        "warmup": 1,
+        "samples": 3,
+        "timeout_s": 12,
+        "cache_state": {
+          "eviction": "none; OS page cache retained",
+          "warmup_launches_per_path": 1
+        },
+        "recipe_fixture": {
+          "name": "standard",
+          "size_bytes": 1048576,
+          "sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+          "definition": {
+            "description": "1 MiB / 16384-line comparison fixture for the v0.6 baseline.",
+            "size_bytes": 1048576,
+            "lines": 16384
+          },
+          "query": "needle"
+        },
+        "document_check": {
+          "reference": "settled empty-editor frame of the same binary, launched untimed with no file and unchanged for 250 ms",
+          "region": {
+            "top": 0.3,
+            "bottom": 0.88,
+            "left": 0.02,
+            "right": 0.9
+          },
+          "document_rule": "at least 12 sampled rows of the document region each have at least 3 cells that differ from the reference, the changed cells carry at least 3 distinct pixel values (drawn text, not a plain background change), at the reference window size",
+          "empty_rule": "the bare startup entry ends when the document region matches the reference (within 4 cells)"
+        },
+        "hardware": {
+          "os": "Ubuntu 24.04.5 LTS",
+          "os_version": "24.04",
+          "kernel": "6.8.0-151-generic",
+          "architecture": "x86_64",
+          "cpu_model": "AMD EPYC Processor (with IBPB)",
+          "cpu_count": 6,
+          "memory_total_kib": 12247524
+        },
+        "display": {
+          "backend": "x11",
+          "server_vendor": "The X.Org Foundation",
+          "screen_width": 1280,
+          "screen_height": 800,
+          "input_backend": "XTest",
+          "session_type": "",
+          "environment": {
+            "GDK_BACKEND": "x11",
+            "GSK_RENDERER": "cairo",
+            "GSETTINGS_BACKEND": "memory",
+            "GTK_THEME": "Adwaita",
+            "NO_AT_BRIDGE": "1",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8"
+          }
+        },
+        "results": [
+          {
+            "bytes": 0,
+            "name": null,
+            "fixture_sha256": null,
+            "samples_ms": [
+              2570.764,
+              2609.872,
+              2212.467
+            ],
+            "median_ms": 2570.764,
+            "p95_ms": 2609.872,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 1048576,
+            "name": "standard.txt",
+            "fixture_sha256": "db9ff19b4d36194bed6b5d71c69905eae75f1ed3e701edbbbaef3a43d3cef16b",
+            "samples_ms": [
+              2369.685,
+              1788.969,
+              2240.084
+            ],
+            "median_ms": 2240.084,
+            "p95_ms": 2369.685,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 10000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "44892a882bbbdb55faabf75ae11893a0a475b483b2e3edca89416da0b421d765",
+            "samples_ms": [
+              3912.326,
+              2280.222,
+              2134.764
+            ],
+            "median_ms": 2280.222,
+            "p95_ms": 3912.326,
+            "target_ms": 500,
+            "meets_target": false,
+            "failed_samples": []
+          },
+          {
+            "bytes": 100000000,
+            "name": "short_lines.txt",
+            "fixture_sha256": "b9ec829e848fe10c3114490aa233e508dadae6dd77179987f676f356528d6fa9",
+            "samples_ms": [
+              2501.493,
+              2953.723,
+              3579.644
+            ],
+            "median_ms": 2953.723,
+            "p95_ms": 3579.644,
+            "target_ms": 2000,
+            "meets_target": false,
+            "failed_samples": []
+          }
+        ]
+      }
+    }
+  },
+  "desktop": {
+    "binary_sha256": "af5b1f95975c657280629287affbe957f45e17634ab753f5c53691cec230124f",
+    "fixture_sha256": "055be9081261631fb5339dea3a9c8a2ed9c903a1262bc1796b7036c4339187d3",
+    "bytes": 1000000000,
+    "passed_checks": [
+      "Read-only open, navigation and exact clipboard copy",
+      "Streamed search with exact match selection",
+      "Quit and reopen the same large-file tab",
+      "Open a small editable file and recover its unsaved draft",
+      "Deduplicate startup arguments while restoring the previous session",
+      "Keep medium and small launch arguments in separate tabs",
+      "Switch a growing log to the viewer and preserve open drafts",
+      "Render and copy original bytes and offsets from a NUL-padded log",
+      "Preserve NUL-containing files on ordinary open, background open and watched updates"
+    ]
+  }
+}

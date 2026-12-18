@@ -229,6 +229,12 @@ impl ConflictDialog {
             .set_text(&format!("{name} {}", conflict.change.label()));
 
         let detail = match (&conflict.change, &conflict.disk_error) {
+            _ if conflict.disk_too_large() => {
+                "The disk version is above the large-file viewer limit and was not loaded, so it cannot be compared or reloaded here. Keep Local keeps your text without reading it; Reload discards your edits and opens the file in the read-only large-file viewer. Nothing will be overwritten."
+            }
+            (_, Some(error)) if error.contains("NUL") => {
+                "The disk version contains a NUL character (U+0000) and cannot be shown in the editable editor. Nothing will be overwritten."
+            }
             (ExternalChange::Removed, _) => {
                 "The file was deleted on disk. Keep Local keeps the buffer; a later save recreates the file."
             }
@@ -251,7 +257,11 @@ impl ConflictDialog {
         };
         self.detail.set_text(detail);
 
-        self.reload_button.set_sensitive(conflict.can_reload());
+        // An oversized disk version "reloads" by switching the tab to the
+        // read-only viewer (handled by the file-mode wiring), never by
+        // loading the text into the editable buffer.
+        self.reload_button
+            .set_sensitive(conflict.can_reload() || conflict.disk_too_large());
         self.compare_area.set_visible(false);
         self.local_view.buffer().set_text(&conflict.local);
         self.external_view

@@ -32,7 +32,7 @@ use std::path::Path;
 use rustpad_contracts::{CommandError, Edit, Version};
 use rustpad_editor::EditorEngine;
 pub use rustpad_storage::codec::{
-    CodecError, DecodedText, Encoding, LineEnding, LineEndingSummary,
+    check_editable_text, CodecError, DecodedText, Encoding, LineEnding, LineEndingSummary,
 };
 
 use crate::ports::{StatusKind, StatusMessage};
@@ -61,6 +61,7 @@ pub fn remembered_encoding(encoding: Encoding) -> Option<Encoding> {
 }
 
 mod open;
+pub(crate) use open::open_document_bounded;
 pub use open::{legacy_format_for, open_document, parse_encoding_label, OpenedDocument};
 
 #[cfg(test)]
@@ -551,6 +552,7 @@ impl DocumentEncoding {
     /// Decode freshly read bytes (BOM detection, UTF-8 default).
     pub fn open(bytes: &[u8]) -> Result<(Self, String), EncodingCommandError> {
         let decoded = DecodedText::from_bytes(bytes)?;
+        check_editable_text(&decoded.text)?;
         Ok((Self::new(decoded.format.encoding), decoded.text))
     }
 
@@ -710,6 +712,7 @@ impl DocumentEncoding {
                 if read_disk(target.disk)? != bytes {
                     return Err(EncodingCommandError::Stale);
                 }
+                check_editable_text(&text)?;
                 target.engine.load(&text);
                 *self = Self::new(encoding);
                 Ok(Applied::Reopened {
@@ -774,7 +777,9 @@ fn decode_for_reopen(bytes: &[u8], encoding: Encoding) -> Result<String, Encodin
             }
         }
     }
-    Ok(encoding.decode(bytes)?)
+    let text = encoding.decode(bytes)?;
+    check_editable_text(&text)?;
+    Ok(text)
 }
 
 /// The smallest single edit turning `old` into `new`, on char boundaries.

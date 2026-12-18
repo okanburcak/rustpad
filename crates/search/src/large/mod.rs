@@ -414,7 +414,10 @@ impl LargeSearchResults {
     }
 }
 
-fn retained_hit_cost(hit: &LargeSearchHit) -> usize {
+/// Bytes charged against `max_retained_bytes` for one retained hit. Shared
+/// with the application's incremental viewer search so both accounting paths
+/// stay identical.
+pub fn retained_hit_cost(hit: &LargeSearchHit) -> usize {
     std::mem::size_of::<LargeSearchHit>()
         .saturating_add(hit.preview.len())
         .saturating_add(hit.path.as_os_str().len())
@@ -669,7 +672,7 @@ fn build_query_plan(
     }
 
     let compiled = CompiledRegex::compile(query).map_err(map_search_error)?;
-    let width = analyze_regex(&query.text)?;
+    let width = analyze_regex(&query.text, !query.case_sensitive)?;
     if width.min == 0 {
         return Err(LargeSearchError::UnsupportedQuery(
             "regular expressions that can match empty text are not supported in streaming large-file search".into(),
@@ -1229,11 +1232,12 @@ impl QueryWidth {
     }
 }
 
-fn analyze_regex(pattern: &str) -> Result<QueryWidth, LargeSearchError> {
+fn analyze_regex(pattern: &str, case_insensitive: bool) -> Result<QueryWidth, LargeSearchError> {
     let mut parser = RegexModelParser {
         pattern,
         pos: 0,
         depth: 0,
+        case_insensitive,
     };
     let width = parser
         .parse_alternation(false)
@@ -1250,9 +1254,23 @@ struct RegexModelParser<'a> {
     pattern: &'a str,
     pos: usize,
     depth: usize,
+    /// Whether literal atoms currently match caselessly (`SearchQuery::
+    /// case_sensitive == false`, or an inline `(?i)` flag). A caseless Unicode
+    /// literal can match a different scalar than its own encoding (for example
+    /// `k` matches U+212A KELVIN SIGN, three bytes), so its worst-case width is
+    /// one Unicode scalar (up to four bytes) rather than its own byte length.
+    case_insensitive: bool,
 }
 
 impl<'a> RegexModelParser<'a> {
+    fn literal_width(&self, ch: char) -> QueryWidth {
+        if self.case_insensitive {
+            QueryWidth { min: 1, max: 4 }
+        } else {
+            QueryWidth::exact(ch.len_utf8() as u64)
+        }
+    }
+
     fn peek_char(&self) -> Option<char> {
         self.pattern[self.pos..].chars().next()
     }
@@ -1324,8 +1342,8 @@ impl<'a> RegexModelParser<'a> {
             '\\' => self.parse_escape(),
             '*' | '+' | '?' => Err(format!("dangling quantifier '{ch}' in regular expression")),
             _ => {
-                self.bump_char();
-                Ok(QueryWidth::exact(ch.len_utf8() as u64))
+                let ch = self.bump_char().unwrap();
+                Ok(self.literal_width(ch))
             }
         }
     }
@@ -1339,14 +1357,13 @@ impl<'a> RegexModelParser<'a> {
             );
         }
         if self.peek_char() != Some('?') {
-            let width = self.parse_alternation(true)?;
-            return Ok(width);
+            return self.parse_scoped_alternation();
         }
         self.bump_char(); // ?
         match self.peek_char() {
             Some(':') => {
                 self.bump_char();
-                self.parse_alternation(true)
+                self.parse_scoped_alternation()
             }
             Some('<') => {
                 self.bump_char();
@@ -1357,7 +1374,7 @@ impl<'a> RegexModelParser<'a> {
                     ),
                     _ => {
                         self.skip_until('>', "named capture group")?;
-                        self.parse_alternation(true)
+                        self.parse_scoped_alternation()
                     }
                 }
             }
@@ -1367,7 +1384,7 @@ impl<'a> RegexModelParser<'a> {
                     Some('<') => {
                         self.bump_char();
                         self.skip_until('>', "named capture group")?;
-                        self.parse_alternation(true)
+                        self.parse_scoped_alternation()
                     }
                     Some('=') => Err(
                         "backreferences are not supported in streaming large-file search".into(),
@@ -1401,14 +1418,29 @@ impl<'a> RegexModelParser<'a> {
             ),
             Some('i') | Some('m') | Some('s') | Some('-') => {
                 let start = self.pos;
+                let mut case_insensitive = self.case_insensitive;
+                let mut negate = false;
                 while let Some(c) = self.peek_char() {
                     if c == ')' || c == ':' {
                         break;
                     }
-                    if !matches!(c, 'i' | 'm' | 's' | '-') {
-                        return Err(format!(
-                            "inline regex flag '{c}' is not supported in streaming large-file search (supported flags: i, m, s)"
-                        ));
+                    match c {
+                        '-' => {
+                            if negate {
+                                return Err(
+                                    "unsupported inline regex flag syntax in streaming large-file search"
+                                        .into(),
+                                );
+                            }
+                            negate = true;
+                        }
+                        'i' => case_insensitive = !negate,
+                        'm' | 's' => {}
+                        _ => {
+                            return Err(format!(
+                                "inline regex flag '{c}' is not supported in streaming large-file search (supported flags: i, m, s)"
+                            ));
+                        }
                     }
                     self.bump_char();
                 }
@@ -1416,8 +1448,20 @@ impl<'a> RegexModelParser<'a> {
                     return Err("unsupported inline regex flag syntax".into());
                 }
                 match self.bump_char() {
-                    Some(')') => Ok(QueryWidth::exact(0)),
-                    Some(':') => self.parse_alternation(true),
+                    // `(?i)` changes the enclosing scope for the rest of the
+                    // pattern/group; its state must survive this zero-width atom.
+                    Some(')') => {
+                        self.case_insensitive = case_insensitive;
+                        Ok(QueryWidth::exact(0))
+                    }
+                    // `(?i:...)` scopes its flag to the group just opened.
+                    Some(':') => {
+                        let outer = self.case_insensitive;
+                        self.case_insensitive = case_insensitive;
+                        let width = self.parse_alternation(true);
+                        self.case_insensitive = outer;
+                        width
+                    }
                     _ => Err("malformed inline flag group in regular expression".into()),
                 }
             }
@@ -1426,6 +1470,16 @@ impl<'a> RegexModelParser<'a> {
             )),
             None => Err("unexpected end of group in regular expression".into()),
         }
+    }
+
+    /// Parse a parenthesized group body, then restore the enclosing
+    /// case-insensitivity because inline flags inside a real group (`(...)`,
+    /// `(?:...)`, `(?<name>...)`) do not leak past its closing `)`.
+    fn parse_scoped_alternation(&mut self) -> Result<QueryWidth, String> {
+        let outer = self.case_insensitive;
+        let width = self.parse_alternation(true);
+        self.case_insensitive = outer;
+        width
     }
 
     fn skip_until(&mut self, end: char, what: &str) -> Result<(), String> {
@@ -1561,7 +1615,7 @@ impl<'a> RegexModelParser<'a> {
                     }
                     match self.bump_char() {
                         Some(literal) => {
-                            width = width.concat(QueryWidth::exact(literal.len_utf8() as u64));
+                            width = width.concat(self.literal_width(literal));
                         }
                         None => break,
                     }
@@ -1572,7 +1626,7 @@ impl<'a> RegexModelParser<'a> {
             c if c.is_ascii_alphanumeric() => Err(format!(
                 "escape '\\{c}' is not supported in streaming large-file search"
             )),
-            c => Ok(QueryWidth::exact(c.len_utf8() as u64)),
+            c => Ok(self.literal_width(c)),
         }
     }
 

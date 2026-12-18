@@ -49,6 +49,13 @@ def _json_bytes(value) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
+def _write_bytes_synced(path: Path, payload: bytes) -> None:
+    with path.open("wb") as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -318,6 +325,9 @@ class Sink:
     def close(self):
         if not self.file.closed:
             self.file.flush()
+            # Write back dirty pages so a later cold probe can evict the
+            # generated fixture with POSIX_FADV_DONTNEED immediately.
+            os.fsync(self.file.fileno())
             self.file.close()
 
     def __enter__(self):
@@ -675,8 +685,7 @@ def _write_plan_to_stage(plan, stage_dir: Path):
         if plan_bytes is None:
             raise FixtureError("internal error: missing live plan payload")
         plan_path = stage_dir / plan_file["path"]
-        with plan_path.open("wb") as handle:
-            handle.write(plan_bytes)
+        _write_bytes_synced(plan_path, plan_bytes)
         if len(plan_bytes) != int(plan_file["bytes"]):
             raise FixtureError("internal live plan size mismatch")
         records[plan_file["path"]] = {
@@ -890,7 +899,7 @@ def command_generate(args, specs):
             file_records.update(_write_plan_to_stage(plan, staging))
         manifest = _manifest_payload(size_name, target_bytes, plans, file_records)
         manifest_bytes = _json_bytes(manifest)
-        (staging / MANIFEST_NAME).write_bytes(manifest_bytes)
+        _write_bytes_synced(staging / MANIFEST_NAME, manifest_bytes)
 
         if not out_dir.exists():
             _mkdir_tracked(out_dir, created_dirs)
@@ -943,7 +952,7 @@ def command_generate(args, specs):
 def _replace_bytes(path: Path, payload: bytes):
     temp_path = path.with_name(f".{path.name}.rustpad-tmp-{os.getpid()}")
     try:
-        temp_path.write_bytes(payload)
+        _write_bytes_synced(temp_path, payload)
         os.replace(temp_path, path)
     finally:
         if temp_path.exists():
@@ -966,6 +975,8 @@ def _append_line_fixture(path: Path, recipe, chunk_bytes: int):
             remaining -= count
         if tail:
             handle.write(tail)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def command_live_step(args, specs):

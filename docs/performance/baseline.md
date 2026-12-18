@@ -65,8 +65,8 @@ reported by `/proc/<pid>/status`. Every metric in a mode reports `count`,
 | `launch_to_first_input_ms` | Cold/warm launch to first input: wall clock from spawning the `rustpad` process with the fixture path until the frame after the first injected editor `a` key differs from the pre-input frame by at least 2 sampled pixel cells. |
 | `time_to_first_editable_frame_ms` | Wall clock from spawning the process until the mapped `RustPad` window first presents a painted, non-uniform frame. A configured settle period follows before idle/input measurements. |
 | `idle_rss_kib` | Idle RSS (`VmRSS`) after the first editable frame, settle period and idle wait. |
-| `ui_latency_ms` | UI latency from injecting an editor `a` key until the first changed sampled frame; the character is removed with BackSpace and the frame settles before the next iteration. Iterations from all launches in the mode are aggregated. |
-| `search_speed_ms` | Search speed through the real `Ctrl+F` find panel: with the query typed, time from `Return` (Find Next) until the first changed sampled frame as the next match is selected/scrolled into view. Iterations from all launches in the mode are aggregated. |
+| `ui_latency_ms` | UI latency from injecting an editor `a` key until the first changed sampled frame; the character is removed with BackSpace and the frame settles before the next iteration. Fixtures larger than the default 8 MiB read-only large-file viewer threshold (including the recipe `large` fixture) instead inject `Page_Down` in the viewer/baseline viewport and restore with `Page_Up`, because the viewer has no edit surface. Iterations from all launches in the mode are aggregated. |
+| `search_speed_ms` | Search speed through the real `Ctrl+F` find panel (ordinary documents) or the large-file viewer's `Ctrl+F` search bar (fixtures above the 8 MiB threshold). The query is typed and positively verified in the focused Find input through the X11 `PRIMARY` selection (with bounded setup retry if the first `Ctrl+F` predates deferred startup); then time runs from non-editing `F3` (Find Next) until the painted document region changes and `PRIMARY` reads back the selected query match. Editor typing, chrome/status frames and setup sleeps never satisfy the measurement. The large-file viewer additionally requires its private after-paint completion status. Iterations from all launches in the mode are aggregated. |
 | `peak_rss_kib` | Peak memory from kernel `VmHWM` after the input-latency and search workload. |
 
 Frame changes are observed by sampling the mapped window's root-window region
@@ -74,7 +74,11 @@ with `XGetImage` as a 128x96 pixel grid of native pixel cells. Input is
 injected with `XTestFakeKeyEvent` when `libXtst` is available, with
 `XSendEvent` as the stdlib-only fallback; the chosen backend is recorded in the
 report. The runner uses the real RustPad window, editor, shortcuts and Find
-dialog; it does not substitute a mock editor.
+dialog; it does not substitute a mock editor. Search setup and match checks
+read bounded X11 `PRIMARY` text through the same already-loaded `libX11`
+(`XConvertSelection`/`XGetWindowProperty`); this works for both v0.5.1 and the
+v0.6 release without release-only instrumentation, and the only additional
+runtime dependency is the existing X11 display connection.
 
 ## Statistics and sample counts
 

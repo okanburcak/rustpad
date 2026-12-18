@@ -10,11 +10,15 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::glib;
 use gtk::prelude::*;
-use rustpad_contracts::{byte_to_char, char_to_byte};
+use rustpad_contracts::{byte_to_char, char_to_byte, Version};
+use rustpad_document::cache::{
+    CacheError, DocumentCache, MemoryStats, SharedBytes, SharedText, TextSnapshot,
+};
+use rustpad_document::{DocumentId as CacheDocumentId, Revision as CacheRevision};
 use rustpad_editor::follow::FollowMode;
 use rustpad_editor::split::{
     EditorPane, SharedDocument, SplitOrientation as EditorSplit, SplitWorkspace,
@@ -22,12 +26,101 @@ use rustpad_editor::split::{
 use rustpad_session::journal::{BaseFingerprint, DraftId};
 use rustpad_session::state::{LanguageChoice, TabKey, ViewState};
 use rustpad_storage::files::{is_read_only, read_exact, FileState};
-use rustpad_storage::watch::FileWatcher;
+use rustpad_storage::watch::{FileVersion, FileWatcher};
 use rustpad_storage::{Encoding as LegacyEncoding, FileFormat, LineEnding};
 
 use crate::encoding::{is_auto_detected_encoding, DocumentEncoding, Encoding, EncodingStatus};
 use crate::ports::{DocumentId, EditorEngine, FileStore, Language, SourceEngine, StorageError};
 use crate::readonly::EditPermissions;
+
+/// Minimum time without a snapshot request before idle trimming.
+const MEMORY_IDLE_TRIM_SECONDS: u32 = 5;
+
+fn cache_document(id: DocumentId) -> CacheDocumentId {
+    CacheDocumentId::from_raw(id.0)
+}
+
+fn cache_revision(version: Version) -> CacheRevision {
+    CacheRevision {
+        document: cache_document(version.document),
+        number: version.revision.0,
+    }
+}
+
+/// Per-window T086 memory cache shared by every open tab. Snapshots are
+/// materialized only when a real consumer (search, tools) asks for one and are
+/// released on edit, close and idle/explicit trim. The editor buffer and its
+/// GTK undo/recovery data are never duplicated here.
+struct EditorMemory {
+    cache: RefCell<DocumentCache>,
+    last_request: Cell<Option<Instant>>,
+}
+
+impl EditorMemory {
+    fn new() -> Self {
+        Self {
+            cache: RefCell::new(DocumentCache::new()),
+            last_request: Cell::new(None),
+        }
+    }
+
+    fn open(&self, document: DocumentId) {
+        let _ = self.cache.borrow_mut().open(cache_document(document));
+    }
+
+    fn snapshot(
+        &self,
+        version: Version,
+        load: impl FnOnce() -> String,
+    ) -> Result<TextSnapshot, CacheError> {
+        let document = cache_document(version.document);
+        let revision = cache_revision(version);
+        let snapshot = self.cache.borrow_mut().snapshot(document, revision, load)?;
+        self.last_request.set(Some(Instant::now()));
+        Ok(snapshot)
+    }
+
+    fn invalidate(&self, document: DocumentId) -> Option<TextSnapshot> {
+        self.cache.borrow_mut().invalidate(cache_document(document))
+    }
+
+    fn close(&self, document: DocumentId) {
+        let _ = self
+            .cache
+            .borrow_mut()
+            .close(cache_document(document), None);
+    }
+
+    fn trim_idle(&self) -> usize {
+        self.last_request.set(None);
+        self.cache.borrow_mut().trim_idle()
+    }
+
+    fn trim_if_idle(&self, now: Instant) {
+        let delay = Duration::from_secs(u64::from(MEMORY_IDLE_TRIM_SECONDS));
+        if self
+            .last_request
+            .get()
+            .is_some_and(|last| now.duration_since(last) >= delay)
+        {
+            self.trim_idle();
+        }
+    }
+
+    fn trim_snapshots_to(&self, max_bytes: usize) -> usize {
+        self.cache.borrow_mut().trim_snapshots_to(max_bytes)
+    }
+
+    fn stats(&self) -> MemoryStats {
+        self.cache.borrow().stats()
+    }
+
+    fn cached_snapshot(&self, document: DocumentId) -> Option<TextSnapshot> {
+        self.cache
+            .borrow()
+            .cached_snapshot(cache_document(document))
+    }
+}
 
 struct SplitView {
     workspace: SplitWorkspace,
@@ -94,7 +187,11 @@ pub struct Tab {
     /// `Some(Some(lang))` = forced language.
     language_override: RefCell<Option<Option<Language>>>,
     watcher: RefCell<Option<FileWatcher>>,
-    raw_baseline: RefCell<Option<Vec<u8>>>,
+    /// Exact bytes the buffer was decoded from or last saved as, shared by
+    /// reference-counted handles so baseline checks never copy the file again.
+    raw_baseline: RefCell<Option<SharedBytes>>,
+    /// T086 per-window bounded cache of derived text snapshots.
+    memory: Rc<EditorMemory>,
     draft_id: Cell<Option<DraftId>>,
     base: RefCell<Option<BaseFingerprint>>,
     split: RefCell<Option<SplitView>>,
@@ -118,6 +215,9 @@ pub struct Tab {
     /// file replaces the tab's content. This is separate from the user's
     /// explicit read-only mode and filesystem restrictions.
     large_file_mode: Cell<bool>,
+    /// T091 virtualized read-only large-file viewer for files above the
+    /// viewer threshold. Its GTK buffers hold only the visible viewport.
+    large_view: RefCell<Option<crate::wiring::performance::large::LargeFileTab>>,
 }
 
 fn codec_encoding_from_legacy(encoding: LegacyEncoding) -> Encoding {
@@ -176,6 +276,16 @@ fn restore_scroll_adjustment(adjustment: gtk::Adjustment, target: i32) {
             glib::ControlFlow::Continue
         }
     });
+}
+
+fn recovery_fingerprint(version: &FileVersion) -> Option<BaseFingerprint> {
+    version.modified.map(|modified| BaseFingerprint {
+        len: version.len,
+        modified_ns: modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0),
+    })
 }
 
 impl Tab {
@@ -301,6 +411,84 @@ impl Tab {
     /// Whether this tab is currently in the read-only large-file policy mode.
     pub fn is_large_file_mode(&self) -> bool {
         self.large_file_mode.get()
+    }
+
+    /// The active virtualized read-only large-file viewer, when this tab
+    /// opened a file above the large-viewer threshold.
+    pub fn large_view(&self) -> Option<crate::wiring::performance::large::LargeFileTab> {
+        self.large_view.borrow().clone()
+    }
+
+    /// True when this tab is backed by the virtualized large-file viewer.
+    pub fn is_large_view(&self) -> bool {
+        self.large_view.borrow().is_some()
+    }
+
+    /// True when this tab owns a real editable editor document. The large-file
+    /// viewer tab keeps an empty hidden editor placeholder and no editor
+    /// document, so encoding, formatting and tool commands must be refused
+    /// instead of silently acting on that placeholder.
+    pub fn has_editor_document(&self) -> bool {
+        self.large_view.borrow().is_none()
+    }
+
+    /// Install a virtualized read-only viewer for `path` without loading the
+    /// file into a GtkTextBuffer or a recovery-journal draft.
+    pub(crate) fn install_large_view(
+        &self,
+        path: &Path,
+        view: crate::wiring::performance::large::LargeFileTab,
+    ) {
+        self.detach_large_view();
+        self.detach_split();
+        self.reset_document_state();
+        self.recovered.set(false);
+        self.large_file_mode.set(true);
+        self.set_draft_id(None);
+        *self.language_override.borrow_mut() = None;
+        *self.watcher.borrow_mut() = None;
+        *self.raw_baseline.borrow_mut() = None;
+        *self.base.borrow_mut() = None;
+        let mut permissions = self.permissions.get();
+        permissions.clear();
+        self.permissions.set(permissions);
+        let mut state = FileState::untitled();
+        state.adopt_saved(
+            Some(path),
+            "",
+            FileFormat {
+                encoding: LegacyEncoding::Utf8,
+                line_ending: LineEnding::Lf,
+            },
+        );
+        *self.file.borrow_mut() = state;
+        *self.encoding.borrow_mut() = DocumentEncoding::new(Encoding::Utf8);
+        self.encoding_explicit.set(false);
+        self.engine.load("");
+        self.engine.view().set_editable(false);
+        if self.primary_scrolled.parent().is_some() {
+            self.page.remove(&self.primary_scrolled);
+        }
+        self.page.append(view.widget());
+        *self.large_view.borrow_mut() = Some(view);
+        self.apply_edit_permissions();
+        self.refresh();
+    }
+
+    /// Remove a large viewer before the tab is reused for ordinary editable
+    /// content or replaced by another large file.
+    fn detach_large_view(&self) {
+        let Some(view) = self.large_view.borrow_mut().take() else {
+            return;
+        };
+        // A detached viewer must not keep searching or indexing.
+        view.cancel_background_work();
+        if view.widget().parent().is_some() {
+            self.page.remove(view.widget());
+        }
+        if self.primary_scrolled.parent().is_none() {
+            self.page.append(&self.primary_scrolled);
+        }
     }
 
     /// Set or clear the large-file policy mode and apply the edit guard to
@@ -586,12 +774,53 @@ impl Tab {
         self.file.borrow()
     }
 
-    pub fn raw_baseline(&self) -> Option<Vec<u8>> {
+    /// The exact saved/loaded raw bytes as a shared handle (no copy).
+    pub fn raw_baseline(&self) -> Option<SharedBytes> {
         self.raw_baseline.borrow().clone()
     }
 
     pub fn set_raw_baseline(&self, bytes: Option<Vec<u8>>) {
-        *self.raw_baseline.borrow_mut() = bytes;
+        *self.raw_baseline.borrow_mut() = bytes.map(SharedBytes::new);
+    }
+
+    /// Return a revision-checked shared snapshot of the current buffer text.
+    ///
+    /// The first request at a revision materializes the text once; repeated
+    /// requests at the same revision share that allocation. The window cache
+    /// keeps at most one current snapshot per open document, bounded globally
+    /// and per entry, and releases it on edit/close/idle trim.
+    pub fn text_snapshot_with_version(&self) -> (Version, TextSnapshot) {
+        let version = self.engine.version();
+        let snapshot = match self.memory.snapshot(version, || self.engine.text()) {
+            Ok(snapshot) => snapshot,
+            Err(_) => TextSnapshot::new(
+                cache_document(version.document),
+                cache_revision(version),
+                self.engine.text(),
+            ),
+        };
+        (version, snapshot)
+    }
+
+    /// Shared revision-checked text snapshot for consumers that only need the
+    /// immutable text and revision.
+    pub fn text_snapshot(&self) -> TextSnapshot {
+        self.text_snapshot_with_version().1
+    }
+
+    /// Shared text handle for the current revision.
+    pub fn shared_text(&self) -> SharedText {
+        self.text_snapshot().shared()
+    }
+
+    /// The cached snapshot for this tab, if the current revision is resident.
+    pub fn cached_text_snapshot(&self) -> Option<TextSnapshot> {
+        self.memory.cached_snapshot(self.id())
+    }
+
+    /// Release this tab's cached derived text (edit/load invalidation).
+    pub fn release_cached_text(&self) -> Option<TextSnapshot> {
+        self.memory.invalidate(self.id())
     }
 
     pub fn watcher(&self) -> Option<FileWatcher> {
@@ -605,29 +834,26 @@ impl Tab {
     /// the change on its next poll and the pre-save check blocks the write.
     /// Returns whether the disk still holds exactly `bytes`.
     pub fn adopt_loaded_bytes(&self, path: &Path, bytes: &[u8]) -> bool {
-        let existing = self
-            .watcher
+        let watcher = self.watcher_for_loaded_bytes(path, bytes);
+        let version = watcher.rebase_to_matching_bytes(bytes);
+        *self.watcher.borrow_mut() = Some(watcher);
+        *self.raw_baseline.borrow_mut() = Some(SharedBytes::new(bytes.to_vec()));
+        *self.base.borrow_mut() = version.as_ref().and_then(recovery_fingerprint);
+        version.is_some()
+    }
+
+    fn watcher_for_loaded_bytes(&self, path: &Path, bytes: &[u8]) -> FileWatcher {
+        self.watcher
             .borrow()
             .as_ref()
             .filter(|watcher| watcher.path().as_path() == path)
-            .cloned();
-        let watcher = match existing {
-            Some(watcher) => watcher,
-            None => {
-                let watcher = FileWatcher::new(path);
-                *self.watcher.borrow_mut() = Some(watcher.clone());
-                watcher
-            }
-        };
-        let matches = watcher.rebase_to_bytes(bytes);
-        *self.raw_baseline.borrow_mut() = Some(bytes.to_vec());
-        // Only record a recovery base for the version the buffer came from.
-        *self.base.borrow_mut() = if matches {
-            BaseFingerprint::of(path).ok()
-        } else {
-            None
-        };
-        matches
+            .cloned()
+            .unwrap_or_else(|| {
+                FileWatcher::with_loaded_version(
+                    path,
+                    FileVersion::of_loaded_bytes(bytes, None, None),
+                )
+            })
     }
 
     /// Canonical bytes of `text` in the codec encoding that was actually used
@@ -669,7 +895,7 @@ impl Tab {
                 if !existing {
                     *self.watcher.borrow_mut() = Some(FileWatcher::new(path));
                 }
-                *self.raw_baseline.borrow_mut() = read_exact(path).ok();
+                *self.raw_baseline.borrow_mut() = read_exact(path).ok().map(SharedBytes::new);
                 *self.base.borrow_mut() = BaseFingerprint::of(path).ok();
                 // Only the filesystem restriction follows the path; the
                 // user's explicit mode and an active follow guard stay.
@@ -692,6 +918,66 @@ impl Tab {
 
     /// Replace the content with a loaded file, outside the undo history.
     pub fn load_file(&self, state: FileState, text: &str) {
+        self.load_file_with_bytes(state, text, None);
+    }
+
+    pub(crate) fn load_file_with_bytes(&self, state: FileState, text: &str, bytes: Option<&[u8]>) {
+        let path = self.load_file_content(state, text);
+        self.sync_loaded_metadata(path.as_deref(), bytes);
+        self.refresh();
+    }
+
+    fn sync_loaded_metadata(&self, path: Option<&Path>, bytes: Option<&[u8]>) {
+        if let (Some(path), Some(bytes)) = (path, bytes) {
+            self.adopt_loaded_bytes(path, bytes);
+            self.set_filesystem_read_only(is_read_only(path));
+        } else {
+            self.sync_document_metadata_from_path(path);
+        }
+    }
+
+    /// Like [`Self::load_file`] for a document that a background worker
+    /// already read: the raw save baseline, watcher baseline, recovery base
+    /// fingerprint and filesystem read-only flag all come from the worker's
+    /// `bytes`, `version` and descriptor metadata. Nothing is read, stat'ed
+    /// or hashed here, so installing an async open never blocks the GTK
+    /// thread on file I/O.
+    pub(crate) fn load_file_from_worker(
+        &self,
+        state: FileState,
+        text: &str,
+        bytes: Vec<u8>,
+        version: rustpad_storage::watch::FileVersion,
+        read_only: bool,
+    ) {
+        let Some(path) = self.load_file_content(state, text) else {
+            self.sync_document_metadata_from_path(None);
+            self.refresh();
+            return;
+        };
+        let base = recovery_fingerprint(&version);
+        // Keep a watcher shared with split panes for the same path.
+        let existing = self
+            .watcher
+            .borrow()
+            .as_ref()
+            .filter(|watcher| watcher.path() == path)
+            .cloned();
+        match existing {
+            Some(watcher) => watcher.rebase_to_version(version),
+            None => {
+                *self.watcher.borrow_mut() = Some(FileWatcher::with_loaded_version(&path, version));
+            }
+        }
+        *self.raw_baseline.borrow_mut() = Some(SharedBytes::new(bytes));
+        *self.base.borrow_mut() = base;
+        self.set_filesystem_read_only(read_only);
+        self.refresh();
+    }
+
+    /// Shared part of loading new file content; returns the file's path.
+    fn load_file_content(&self, state: FileState, text: &str) -> Option<PathBuf> {
+        self.detach_large_view();
         self.reset_document_state();
         let path = state.path().map(Path::to_path_buf);
         let encoding = codec_encoding_from_legacy(state.format().encoding);
@@ -706,14 +992,23 @@ impl Tab {
         self.encoding_explicit.set(false);
         self.set_draft_id(None);
         *self.language_override.borrow_mut() = None;
-        self.sync_document_metadata_from_path(path.as_deref());
-        self.refresh();
+        path
     }
 
     /// Set the file state and replace the buffer content. If the content
     /// differs from `file_state`'s saved text, the buffer is marked modified.
     /// This does NOT write anything to disk.
     pub fn set_file_state_and_text(&self, file_state: FileState, text: &str) {
+        self.set_file_state_with_bytes(file_state, text, None);
+    }
+
+    pub(crate) fn set_file_state_with_bytes(
+        &self,
+        file_state: FileState,
+        text: &str,
+        bytes: Option<&[u8]>,
+    ) {
+        self.detach_large_view();
         let path = file_state.path().map(Path::to_path_buf);
         let encoding = codec_encoding_from_legacy(file_state.format().encoding);
         let is_dirty = file_state.is_dirty(text);
@@ -726,7 +1021,7 @@ impl Tab {
         }
         *self.encoding.borrow_mut() = DocumentEncoding::new(encoding);
         self.encoding_explicit.set(false);
-        self.sync_document_metadata_from_path(path.as_deref());
+        self.sync_loaded_metadata(path.as_deref(), bytes);
         self.refresh();
     }
 
@@ -737,6 +1032,7 @@ impl Tab {
 
     /// Replace the content with a loaded file, outside the undo history.
     pub fn replace_loaded_text(&self, text: &str) {
+        self.detach_large_view();
         self.large_file_mode.set(false);
         self.engine.load(text);
         self.apply_edit_permissions();
@@ -985,6 +1281,9 @@ impl Tab {
     /// Split this document into two independent views sharing its buffer,
     /// watcher, encoding state, journal draft and undo history.
     pub fn split(&self, orientation: EditorSplit) -> Result<(), String> {
+        if self.large_view.borrow().is_some() {
+            return Err("The read-only large-file viewer cannot be split".to_owned());
+        }
         if self.split.borrow().is_some() {
             return Err("The view is already split".to_owned());
         }
@@ -1037,14 +1336,20 @@ impl Tab {
         Ok(())
     }
 
-    pub fn unsplit(&self) -> bool {
+    fn detach_split(&self) -> bool {
         let taken = self.split.borrow_mut().take();
         let Some(split) = taken else {
             return false;
         };
         self.page.remove(split.workspace.widget());
+        true
+    }
+
+    pub fn unsplit(&self) -> bool {
+        if !self.detach_split() {
+            return false;
+        }
         self.page.append(&self.primary_scrolled);
-        drop(split);
         let view = self.engine.view().clone();
         let _ = view.grab_focus();
         glib::idle_add_local_once(move || {
@@ -1087,6 +1392,10 @@ impl Tab {
     /// workspace's focused pane is used; the original `SourceEngine::view` is
     /// detached from the widget tree while split.
     pub fn focus_editor(&self) {
+        if let Some(view) = self.large_view() {
+            view.focus();
+            return;
+        }
         if let Some(workspace) = self.split_workspace() {
             if let Some(pane) = workspace.focused() {
                 pane.focus();
@@ -1098,6 +1407,9 @@ impl Tab {
 
     /// Whether any visible editor view of this tab currently has focus.
     pub fn has_editor_focus(&self) -> bool {
+        if let Some(view) = self.large_view() {
+            return view.viewer().text_view().is_focus();
+        }
         if let Some(workspace) = self.split_workspace() {
             workspace.panes().iter().any(|pane| pane.is_focused())
         } else {
@@ -1106,6 +1418,12 @@ impl Tab {
     }
 
     pub fn start_follow(&self) -> Result<(), String> {
+        if self.large_view.borrow().is_some() {
+            return Err(
+                "The large-file viewer is already a bounded read-only view; follow is unavailable"
+                    .to_owned(),
+            );
+        }
         let Some(path) = self.path() else {
             return Err("Save the document before following a log".to_owned());
         };
@@ -1255,8 +1573,9 @@ impl Tab {
         Self::bytes_for_codec_text(text, encoding)
     }
 
-    /// Commit metadata after an external save already succeeded. Updates the
-    /// file state, encoding, watcher baseline and dirty flag without writing.
+    /// Commit metadata only after the native disk still matches the completed
+    /// write. Keep local text dirty if another process replaced those bytes
+    /// before confirmation so the caller can keep its recovery record.
     pub fn commit_saved(
         &self,
         path: &Path,
@@ -1264,7 +1583,13 @@ impl Tab {
         encoding: Encoding,
         legacy_format: FileFormat,
         bytes: &[u8],
-    ) {
+        confirm_on_disk: bool,
+    ) -> bool {
+        let watcher = self.watcher_for_loaded_bytes(path, bytes);
+        let version = watcher.rebase_to_matching_bytes(bytes);
+        if confirm_on_disk && version.is_none() {
+            return false;
+        }
         self.file
             .borrow_mut()
             .adopt_saved(Some(path), text, legacy_format);
@@ -1274,26 +1599,15 @@ impl Tab {
             state.mark_saved();
         }
         self.engine.buffer().set_modified(false);
-        let existing_same = self
-            .watcher
-            .borrow()
-            .as_ref()
-            .is_some_and(|watcher| watcher.path().as_path() == path);
-        if !existing_same {
-            *self.watcher.borrow_mut() = Some(FileWatcher::new(path));
-        }
-        if let Some(watcher) = self.watcher.borrow().as_ref() {
-            if !watcher.note_self_save_bytes(bytes) {
-                watcher.refresh();
-            }
-        }
-        *self.raw_baseline.borrow_mut() = Some(bytes.to_vec());
-        *self.base.borrow_mut() = BaseFingerprint::of(path).ok();
+        *self.watcher.borrow_mut() = Some(watcher);
+        *self.raw_baseline.borrow_mut() = Some(SharedBytes::new(bytes.to_vec()));
+        *self.base.borrow_mut() = version.as_ref().and_then(recovery_fingerprint);
         // Recovery content is settled once it was written to a file.
         self.recovered.set(false);
         // Save As may target another file, and permissions may have changed.
         self.refresh_filesystem_read_only();
         self.refresh();
+        true
     }
 
     /// Commit a successful reopen from disk (decoded with a chosen encoding).
@@ -1384,8 +1698,6 @@ impl Tab {
     }
 
     fn rebind_renamed_draft_with(&self, path: &Path, acknowledged: Option<Vec<u8>>) {
-        // The explicit read-only mode is kept; the filesystem restriction is
-        // re-read for the new path by `sync_document_metadata_from_path`.
         let previous_base = self.base_fingerprint();
         {
             let mut file = self.file.borrow_mut();
@@ -1393,44 +1705,33 @@ impl Tab {
             let format = file.format();
             file.adopt_saved(Some(path), &saved, format);
         }
-        self.sync_document_metadata_from_path(Some(path));
         match acknowledged {
             Some(acknowledged) => {
-                if self.raw_baseline.borrow().as_deref() != Some(acknowledged.as_slice()) {
+                if !self.adopt_loaded_bytes(path, &acknowledged) {
                     *self.base.borrow_mut() = previous_base;
                 }
-                self.set_raw_baseline(Some(acknowledged));
             }
             None => {
+                *self.watcher.borrow_mut() = Some(FileWatcher::with_missing_version(path));
                 *self.raw_baseline.borrow_mut() = None;
                 *self.base.borrow_mut() = None;
             }
         }
-        if let Some(watcher) = self.watcher.borrow().as_ref() {
-            if watcher.path().as_path() == path {
-                let baseline = self.raw_baseline.borrow();
-                match baseline.as_deref() {
-                    Some(bytes) => {
-                        watcher.rebase_to_bytes(bytes);
-                    }
-                    None => watcher.refresh(),
-                }
-            }
-        }
+        self.set_filesystem_read_only(is_read_only(path));
         self.refresh();
     }
 
     /// Acknowledge that `path` is missing on disk after an explicit Keep Local
     /// on a deleted file. Existing files are never re-read here.
     pub fn acknowledge_missing_disk(&self, path: &Path) -> bool {
-        match read_exact(path) {
-            Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+        match std::fs::metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if self.path().as_deref() == Some(path) {
                     *self.raw_baseline.borrow_mut() = None;
                     *self.base.borrow_mut() = None;
                     if let Some(watcher) = self.watcher.borrow().as_ref() {
                         if watcher.path().as_path() == path {
-                            watcher.refresh();
+                            watcher.rebase_to_missing();
                         }
                     }
                 }
@@ -1448,7 +1749,7 @@ impl Tab {
             watcher.refresh();
         }
         if let Some(path) = self.path() {
-            *self.raw_baseline.borrow_mut() = read_exact(&path).ok();
+            *self.raw_baseline.borrow_mut() = read_exact(&path).ok().map(SharedBytes::new);
             *self.base.borrow_mut() = BaseFingerprint::of(&path).ok();
         }
     }
@@ -1542,6 +1843,12 @@ impl Tab {
     }
 }
 
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.memory.close(self.id());
+    }
+}
+
 type Listener = Rc<dyn Fn()>;
 type CloseListener = Rc<dyn Fn(&Tab)>;
 
@@ -1552,6 +1859,8 @@ pub struct TabHost {
     next_key: Cell<u64>,
     listener: RefCell<Option<Listener>>,
     close_listener: RefCell<Option<CloseListener>>,
+    /// Shared T086 port for every tab in this window.
+    memory: Rc<EditorMemory>,
 }
 
 impl TabHost {
@@ -1563,6 +1872,7 @@ impl TabHost {
             .hexpand(true)
             .vexpand(true)
             .build();
+        let memory = Rc::new(EditorMemory::new());
         let host = Rc::new(Self {
             notebook,
             tabs: RefCell::default(),
@@ -1570,6 +1880,18 @@ impl TabHost {
             next_key: Cell::new(0),
             listener: RefCell::default(),
             close_listener: RefCell::default(),
+            memory,
+        });
+        // Idle release: derived snapshots are only useful while a consumer is
+        // active. Keep the timer weak so it never extends a window's lifetime.
+        let weak_memory = Rc::downgrade(&host);
+        glib::timeout_add_seconds_local(MEMORY_IDLE_TRIM_SECONDS, move || {
+            if let Some(host) = weak_memory.upgrade() {
+                host.memory.trim_if_idle(Instant::now());
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
         });
         let weak = Rc::downgrade(&host);
         host.notebook.connect_page_reordered(move |_, page, index| {
@@ -1631,6 +1953,24 @@ impl TabHost {
         if let Some(listener) = listener {
             listener();
         }
+    }
+
+    /// Release all cached derived text snapshots immediately (explicit/idle
+    /// trim). Open identities, editor buffers, GTK undo history and recovery
+    /// drafts are untouched. Returns bytes released from cache ownership.
+    pub fn trim_memory_cache(&self) -> usize {
+        self.memory.trim_idle()
+    }
+
+    /// Trim cached snapshots to a lower ceiling without changing configured
+    /// budgets. Returns bytes released.
+    pub fn trim_memory_cache_to(&self, max_bytes: usize) -> usize {
+        self.memory.trim_snapshots_to(max_bytes)
+    }
+
+    /// Current and cumulative T086 cache statistics for diagnostics/tests.
+    pub fn memory_cache_stats(&self) -> MemoryStats {
+        self.memory.stats()
     }
 
     pub fn len(&self) -> usize {
@@ -1695,6 +2035,7 @@ impl TabHost {
             self.untitled.set(self.untitled.get().max(number));
         }
         let engine = SourceEngine::new();
+        self.memory.open(engine.version().document);
         engine.view().set_editable(true);
         let primary_scrolled = gtk::ScrolledWindow::builder()
             .child(engine.view())
@@ -1722,6 +2063,7 @@ impl TabHost {
             language_override: RefCell::new(None),
             watcher: RefCell::default(),
             raw_baseline: RefCell::default(),
+            memory: self.memory.clone(),
             draft_id: Cell::new(None),
             base: RefCell::default(),
             split: RefCell::default(),
@@ -1731,6 +2073,7 @@ impl TabHost {
             search_marks: RefCell::default(),
             render_budget: RefCell::default(),
             large_file_mode: Cell::new(false),
+            large_view: RefCell::default(),
         });
         // GtkTextView attaches PRIMARY in its realize handler; detach again
         // right after when the tab is not current.
@@ -1762,6 +2105,14 @@ impl TabHost {
                 host.notify();
             }
         });
+        // Any content change (edit, undo/redo, load, reload, format/replace)
+        // advances the revision and releases the old derived snapshot at once.
+        let weak_tab = Rc::downgrade(&tab);
+        tab.engine.buffer().connect_changed(move |_| {
+            if let Some(tab) = weak_tab.upgrade() {
+                let _ = tab.release_cached_text();
+            }
+        });
         self.tabs.borrow_mut().push(tab.clone());
         let index = self.notebook.append_page(&tab.page, Some(&tab.label));
         self.notebook.set_tab_reorderable(&tab.page, true);
@@ -1784,14 +2135,84 @@ impl TabHost {
         if let Some(listener) = self.close_listener.borrow().clone() {
             listener(&tab);
         }
+        self.memory.close(id);
         if let Some(index) = self.notebook.page_num(&tab.page) {
             self.notebook.remove_page(Some(index));
         }
         self.tabs.borrow_mut().retain(|t| t.id() != id);
+        // GtkSourceView 5.12 can retain a detached editor through its gutter.
+        // Clear its text and undo data after GTK removes the PRIMARY selection,
+        // then detach the original buffer from the view.
+        tab.engine.load("");
+        tab.engine.view().set_buffer(None::<&gtk::TextBuffer>);
+        // Close listeners have finished. Release the file bytes even if a
+        // deferred callback still holds the closed tab.
+        tab.set_raw_baseline(None);
         if self.is_empty() {
             self.add_untitled();
         }
         self.notify();
         true
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn t086_idle_trim_waits_for_recent_snapshot_requests() {
+        let memory = EditorMemory::new();
+        let version = Version {
+            document: DocumentId(7),
+            revision: rustpad_contracts::Revision(3),
+        };
+        memory.open(version.document);
+        memory.snapshot(version, || String::from("text")).unwrap();
+        let now = memory.last_request.get().unwrap();
+        let delay = Duration::from_secs(u64::from(MEMORY_IDLE_TRIM_SECONDS));
+
+        memory.trim_if_idle(now + delay - Duration::from_millis(1));
+        assert!(memory.cached_snapshot(version.document).is_some());
+        memory.trim_if_idle(now + delay);
+        assert!(memory.cached_snapshot(version.document).is_none());
+        memory.trim_if_idle(now + 2 * delay);
+        assert_eq!(memory.stats().idle_trims, 1);
+    }
+
+    #[test]
+    fn t086_close_releases_raw_baseline_while_tab_rc_is_retained() {
+        crate::ports::gtk_thread::run(|| {
+            let host = TabHost::new();
+            let tab = host.add_untitled();
+            tab.set_raw_baseline(Some(b"closed tab bytes".to_vec()));
+            let baseline = tab.raw_baseline().expect("raw baseline");
+            assert!(tab.raw_baseline().unwrap().shares_allocation(&baseline));
+
+            // The close listener still sees the baseline before removal.
+            let seen = Rc::new(Cell::new(false));
+            {
+                let seen = seen.clone();
+                let expected = baseline.clone();
+                host.set_close_listener(Rc::new(move |closing: &Tab| {
+                    seen.set(
+                        closing
+                            .raw_baseline()
+                            .is_some_and(|bytes| bytes.shares_allocation(&expected)),
+                    );
+                }));
+            }
+
+            // Simulate deferred work that still holds the tab after close.
+            let retained = tab.clone();
+            drop(tab);
+            assert!(host.close(retained.id()));
+            assert!(seen.get(), "close listener saw the raw baseline");
+            // Drop the listener's own handle before checking ownership.
+            *host.close_listener.borrow_mut() = None;
+            assert!(retained.raw_baseline().is_none());
+            assert_eq!(baseline.strong_count(), 1, "closed tab released baseline");
+            assert_eq!(host.len(), 1, "host keeps one blank document");
+        });
     }
 }

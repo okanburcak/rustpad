@@ -129,11 +129,19 @@ pub struct Conflict {
 
 pub type Handler = Rc<dyn Fn()>;
 
+/// Gate consulted before a handler runs; receives the action name and
+/// returns false to refuse it.
+pub type DispatchGate = Rc<dyn Fn(&str) -> bool>;
+
 #[derive(Default)]
 pub struct CommandRegistry {
     specs: Vec<CommandSpec>,
     handlers: RefCell<HashMap<&'static str, Handler>>,
     conflicts: Vec<Conflict>,
+    /// Optional gate consulted before a handler runs. Returning false refuses
+    /// the action without running its handler; `dispatch` still reports the
+    /// action as known because its handler exists.
+    gate: RefCell<Option<DispatchGate>>,
 }
 
 impl fmt::Debug for CommandRegistry {
@@ -215,6 +223,9 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("find-previous", "Find Pre_vious", Edit, 7, Shell("<Shift>F3"), None),
         spec("replace", "_Replace…", Edit, 7, Shell("<Control>h"), None),
         spec("find-in-files", "Find in F_iles…", Edit, 7, Shell("<Control><Shift>f"), None),
+        // T091: Go to Line works for ordinary documents and for the bounded
+        // large-file viewer (which never scans the whole file per event).
+        spec("goto-line", "_Go to Line…", Edit, 7, Shell("<Control>g"), None),
         // -- Search marks (T046) --
         spec("search-mark-all", "Mark All", Edit, 8, Binding::None, None),
         spec("search-bookmark-lines", "Bookmark Matching Lines", Edit, 8, Binding::None, None),
@@ -449,17 +460,27 @@ impl CommandRegistry {
         self.handlers.borrow().contains_key(action)
     }
 
+    /// Install a gate checked before every installed handler. A gate that
+    /// returns false refuses the action (for example an editor command on the
+    /// read-only large-file viewer tab); the handler is never invoked.
+    pub fn set_dispatch_gate(&self, gate: DispatchGate) {
+        *self.gate.borrow_mut() = Some(gate);
+    }
+
     /// Run the handler once. Returns false when the command has no handler.
-    /// The handler is cloned out first so it may itself use the registry.
+    /// The handler and gate are cloned out first so they may themselves use
+    /// the registry.
     pub fn dispatch(&self, action: &str) -> bool {
         let handler = self.handlers.borrow().get(action).cloned();
-        match handler {
-            Some(handler) => {
-                handler();
-                true
-            }
-            None => false,
+        let Some(handler) = handler else {
+            return false;
+        };
+        let gate = self.gate.borrow().clone();
+        if gate.is_some_and(|gate| !gate(action)) {
+            return true;
         }
+        handler();
+        true
     }
 }
 
@@ -654,6 +675,44 @@ mod tests {
             registry.set_handler("missing", Rc::new(|| {})),
             Err(RegistryError::UnknownAction(_))
         ));
+    }
+
+    #[test]
+    fn t091_dispatch_gate_refuses_without_running_handler() {
+        let registry = Rc::new(CommandRegistry::with_builtin());
+        let log = counting(&registry, &["save", "copy", "find"]);
+        // Without a gate every handled command runs exactly once.
+        assert!(registry.dispatch("save"));
+        assert_eq!(*log.borrow(), ["save"]);
+
+        // A gate that refuses document commands but allows viewer-safe ones,
+        // and that consults the registry itself (as the shell's gate does).
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let weak = Rc::downgrade(&registry);
+        let gate_seen = seen.clone();
+        let gate: DispatchGate = Rc::new(move |action: &str| {
+            gate_seen.borrow_mut().push(action.to_owned());
+            let registry = weak.upgrade().expect("registry alive");
+            registry.spec(action).is_some() && action != "save"
+        });
+        registry.set_dispatch_gate(gate);
+
+        // Refused: still reported as a known, handled action, handler not run.
+        assert!(registry.dispatch("save"));
+        assert_eq!(*log.borrow(), ["save"]);
+        // Allowed actions run once each through the same path.
+        assert!(registry.dispatch("copy"));
+        assert!(registry.dispatch("find"));
+        assert_eq!(*log.borrow(), ["save", "copy", "find"]);
+        // Unhandled actions never consult the gate and report false.
+        assert!(!registry.dispatch("save-as"));
+        assert!(!registry.dispatch("no-such-action"));
+        assert_eq!(*seen.borrow(), ["save", "copy", "find"]);
+
+        // Replacing the gate takes effect for the next dispatch.
+        registry.set_dispatch_gate(Rc::new(|_: &str| true));
+        assert!(registry.dispatch("save"));
+        assert_eq!(*log.borrow(), ["save", "copy", "find", "save"]);
     }
 
     #[test]

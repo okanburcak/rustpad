@@ -34,8 +34,12 @@ from ctypes import (
 __all__ = [
     "X11Client",
     "X11Error",
+    "document_change",
+    "document_painted",
     "frame_colors",
     "frame_diff",
+    "frame_region_diff",
+    "shows_empty_editor",
 ]
 
 ALL_PLANES = c_ulong(-1).value
@@ -140,6 +144,27 @@ class XKeyEvent(Structure):
     ]
 
 
+SELECTION_NOTIFY = 31
+
+
+class XSelectionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int),
+        ("serial", c_ulong),
+        ("send_event", c_int),
+        ("display", c_void_p),
+        ("requestor", c_ulong),
+        ("selection", c_ulong),
+        ("target", c_ulong),
+        ("property", c_ulong),
+        ("time", c_ulong),
+    ]
+
+
+class XSelectionNotify(ctypes.Union):
+    _fields_ = [("selection", XSelectionEvent), ("pad", c_long * 24)]
+
+
 def _load_library(names: list[str], required: bool = True):
     last_error = None
     candidates = list(names)
@@ -241,6 +266,27 @@ def _configure_xlib(lib) -> None:
     lib.XKeysymToKeycode.restype = c_uint
     lib.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, c_long, c_void_p]
     lib.XSendEvent.restype = c_int
+    lib.XCreateSimpleWindow.argtypes = [
+        c_void_p, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong
+    ]
+    lib.XCreateSimpleWindow.restype = c_ulong
+    lib.XDestroyWindow.argtypes = [c_void_p, c_ulong]
+    lib.XDestroyWindow.restype = c_int
+    lib.XGetSelectionOwner.argtypes = [c_void_p, c_ulong]
+    lib.XGetSelectionOwner.restype = c_ulong
+    lib.XCheckTypedWindowEvent.argtypes = [
+        c_void_p, c_ulong, c_int, POINTER(XSelectionNotify)
+    ]
+    lib.XCheckTypedWindowEvent.restype = c_int
+    lib.XConvertSelection.argtypes = [
+        c_void_p,
+        c_ulong,
+        c_ulong,
+        c_ulong,
+        c_ulong,
+        c_ulong,
+    ]
+    lib.XConvertSelection.restype = c_int
     lib.XDisplayWidth.argtypes = [c_void_p, c_int]
     lib.XDisplayWidth.restype = c_int
     lib.XDisplayHeight.argtypes = [c_void_p, c_int]
@@ -277,12 +323,156 @@ def frame_diff(first, second) -> int:
     return changed
 
 
+def frame_region_diff(
+    first,
+    second,
+    region,
+    columns: int = 128,
+) -> int:
+    """Number of changed sampled cells inside ``region``.
+
+    ``region`` is ``(top, bottom, left, right)`` as fractions of the captured
+    frame, matching ``DOCUMENT_REGION``. Unlike a whole-window diff, a title,
+    menu, status line or dialog-panel repaint outside the region cannot satisfy
+    a check that uses this helper.
+    """
+    if first is None or second is None:
+        return 0
+    grid_a, cell_a = first
+    grid_b, cell_b = second
+    if cell_a != cell_b or len(grid_a) != len(grid_b):
+        return 0
+    rows = _grid_shape(first, columns)
+    if rows is None or rows <= 0:
+        return 0
+    top, bottom, left, right = region
+    row_start = max(0, int(rows * top))
+    row_end = min(rows, max(row_start + 1, int(rows * bottom)))
+    column_start = max(0, int(columns * left))
+    column_end = min(columns, max(column_start + 1, int(columns * right)))
+    changed = 0
+    for row in range(row_start, row_end):
+        for column in range(column_start, column_end):
+            offset = (row * columns + column) * cell_a
+            if (
+                grid_a[offset : offset + cell_a]
+                != grid_b[offset : offset + cell_a]
+            ):
+                changed += 1
+    return changed
+
+
 def frame_colors(frame) -> int:
     """Distinct sampled pixel values in a captured frame."""
     if frame is None:
         return 0
     grid, cell = frame
     return len({grid[offset : offset + cell] for offset in range(0, len(grid), cell)})
+
+
+# --------------------------------------------------------------------------
+# Document-area checks
+#
+# Window chrome (menu bar, toolbar, tab strip, header bar, status bar) always
+# supplies several colours and changes with the window title, so neither
+# ``frame_colors`` nor a whole-window diff proves that a document was drawn.
+# These helpers compare only the document area of a captured frame against a
+# settled empty-editor reference frame from the same binary and window size.
+
+GRID_COLUMNS = 128
+GRID_ROWS = 96
+# Fractions of the window (top, bottom, left, right). The top 30 % holds the
+# header bar, menu bar, toolbar and tab strip (the tab label carries the file
+# name); the bottom 12 % holds the status bar and the viewer status line; the
+# right 10 % holds the vertical scrollbar, which appears with any long
+# document even before its text is drawn.
+DOCUMENT_REGION = (0.30, 0.88, 0.02, 0.90)
+# A grid row counts as drawn document content when at least this many sampled
+# cells in the region differ from the empty-editor reference (a scrollbar,
+# cursor or one-column widget edge cannot satisfy it).
+MIN_DOCUMENT_CELLS_PER_ROW = 3
+# The document is painted when at least this many region rows carry content:
+# several lines of text, not one status line or banner.
+MIN_DOCUMENT_ROWS = 12
+# Drawn text contributes ink and anti-aliased shades; a plain background
+# change contributes one value.
+MIN_DOCUMENT_COLORS = 3
+# A frame shows the settled empty editor when at most this many region cells
+# differ from the reference.
+EMPTY_EDITOR_TOLERANCE_CELLS = 4
+
+
+def _grid_shape(frame, columns: int):
+    grid, cell = frame
+    if cell <= 0 or columns <= 0 or len(grid) % cell:
+        return None
+    cells = len(grid) // cell
+    if cells % columns:
+        return None
+    return cells // columns
+
+
+def document_change(frame, reference, region=DOCUMENT_REGION, columns: int = GRID_COLUMNS):
+    """Compare the document area of ``frame`` with ``reference``.
+
+    Returns ``(changed_cells, content_rows, changed_colors)`` for the region
+    (``changed_colors`` is capped just above ``MIN_DOCUMENT_COLORS``), or
+    ``None`` when
+    the frames cannot be compared (missing frame, different pixel format or
+    grid shape).
+    """
+    if frame is None or reference is None:
+        return None
+    grid_a, cell_a = frame
+    grid_b, cell_b = reference
+    if cell_a != cell_b or len(grid_a) != len(grid_b):
+        return None
+    rows = _grid_shape(frame, columns)
+    if rows is None or rows <= 0:
+        return None
+    top, bottom, left, right = region
+    row_start = max(0, int(rows * top))
+    row_end = min(rows, max(row_start + 1, int(rows * bottom)))
+    column_start = max(0, int(columns * left))
+    column_end = min(columns, max(column_start + 1, int(columns * right)))
+    changed = 0
+    content_rows = 0
+    values = set()
+    for row in range(row_start, row_end):
+        row_changed = 0
+        for column in range(column_start, column_end):
+            offset = (row * columns + column) * cell_a
+            value = grid_a[offset : offset + cell_a]
+            if value != grid_b[offset : offset + cell_a]:
+                row_changed += 1
+                if len(values) <= MIN_DOCUMENT_COLORS:
+                    values.add(value)
+        changed += row_changed
+        if row_changed >= MIN_DOCUMENT_CELLS_PER_ROW:
+            content_rows += 1
+    return changed, content_rows, len(values)
+
+
+def document_painted(frame, reference, region=DOCUMENT_REGION, columns: int = GRID_COLUMNS) -> bool:
+    """True when the document area shows drawn content absent from the empty editor.
+
+    Requires changed cells on at least ``MIN_DOCUMENT_ROWS`` region rows and at
+    least ``MIN_DOCUMENT_COLORS`` distinct changed pixel values, so swapping
+    the editor widget for another one with a different plain background (one
+    colour) is not mistaken for drawn, anti-aliased text.
+    """
+    change = document_change(frame, reference, region, columns)
+    return (
+        change is not None
+        and change[1] >= MIN_DOCUMENT_ROWS
+        and change[2] >= MIN_DOCUMENT_COLORS
+    )
+
+
+def shows_empty_editor(frame, reference, region=DOCUMENT_REGION, columns: int = GRID_COLUMNS) -> bool:
+    """True when the document area matches the settled empty-editor reference."""
+    change = document_change(frame, reference, region, columns)
+    return change is not None and change[0] <= EMPTY_EDITOR_TOLERANCE_CELLS
 
 
 class X11Client:
@@ -310,6 +500,11 @@ class X11Client:
             )
         self.root = self.lib.XDefaultRootWindow(self.display)
         self.pid_atom = self.lib.XInternAtom(self.display, b"_NET_WM_PID", 0)
+        self.primary_atom = self.lib.XInternAtom(self.display, b"PRIMARY", 0)
+        self.utf8_atom = self.lib.XInternAtom(self.display, b"UTF8_STRING", 0)
+        self.transfer_atom = self.lib.XInternAtom(
+            self.display, b"RUSTPAD_BENCH_SELECTION", 0
+        )
         self.input_backend = "XSendEvent"
         if self.xtst is not None:
             event_base = c_int(0)
@@ -377,6 +572,13 @@ class X11Client:
             return None
         return attributes
 
+    def window_size(self, window: int):
+        """Return ``(width, height)`` of a viewable window, else ``None``."""
+        attributes = self.window_attributes(window)
+        if attributes is None or attributes.map_state != IS_VIEWABLE:
+            return None
+        return int(attributes.width), int(attributes.height)
+
     def _window_title(self, window: int) -> str:
         name = c_char_p()
         if self.lib.XFetchName(self.display, window, byref(name)) and name.value:
@@ -416,7 +618,14 @@ class X11Client:
             self.lib.XFree(ctypes.cast(prop, c_void_p))
 
     def find_window_now(self, pid: int, title_hint: str):
-        """Return the best mapped candidate window for ``pid`` or ``None``."""
+        """Return the best mapped window belonging to ``pid`` or ``None``.
+
+        Only viewable candidate windows whose ``_NET_WM_PID`` equals ``pid``
+        and (when ``title_hint`` is non-empty) whose title contains
+        ``title_hint`` qualify. A stale window from another process with the
+        same document title, and unrelated unscored mapped windows, are never
+        returned as candidates.
+        """
         candidates = []
 
         def consider(window: int, depth: int) -> None:
@@ -424,20 +633,20 @@ class X11Client:
             if attributes is not None and attributes.map_state == IS_VIEWABLE:
                 width = attributes.width
                 height = attributes.height
-                if width >= 80 and height >= 80:
+                if (
+                    width >= 80
+                    and height >= 80
+                    and self._window_pid(window) == pid
+                ):
                     title = self._window_title(window)
-                    window_pid = self._window_pid(window)
-                    score = 0
-                    if window_pid == pid:
-                        score += 2
-                    if title_hint and title_hint.lower() in title.lower():
-                        score += 2
-                    # Keep unscored mapped windows as a last-resort fallback for
-                    # X servers/toolkits that omit _NET_WM_PID and WM_NAME; the
-                    # score sorts matched RustPad windows ahead of them.
-                    candidates.append(
-                        (score, width * height, int(window), title)
+                    title_matches = bool(title_hint) and (
+                        title_hint.lower() in title.lower()
                     )
+                    if not title_hint or title_matches:
+                        score = 2 if title_matches else 0
+                        candidates.append(
+                            (score, width * height, int(window), title)
+                        )
             if depth <= 0:
                 return
             for child in self._children(window):
@@ -540,11 +749,76 @@ class X11Client:
 
     # -- input ------------------------------------------------------------
 
+    def _read_primary_property(self, requestor: int, max_bytes: int):
+        actual_type = c_ulong()
+        actual_format = c_int()
+        nitems = c_ulong()
+        bytes_after = c_ulong()
+        data = POINTER(c_ubyte)()
+        status = self.lib.XGetWindowProperty(
+            self.display, requestor, self.transfer_atom, 0,
+            (max_bytes + 3) // 4, 0, self.utf8_atom, byref(actual_type),
+            byref(actual_format), byref(nitems), byref(bytes_after), byref(data),
+        )
+        try:
+            if (
+                status != 0
+                or actual_type.value != self.utf8_atom
+                or actual_format.value != 8
+                or bytes_after.value
+                or nitems.value > max_bytes
+            ):
+                return None
+            try:
+                return ctypes.string_at(data, nitems.value).decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+        finally:
+            if data:
+                self.lib.XFree(ctypes.cast(data, c_void_p))
+
+    def read_primary_text(self, timeout_ms: int = 250, max_bytes: int = 4096):
+        """Read a bounded UTF-8 PRIMARY selection on a private X11 requestor.
+
+        Return None on a refused, timed out, or oversized conversion. Each
+        request gets its own unmapped window and never changes the owner.
+        """
+        lib, display = self.lib, self.display
+        if not display or not lib.XGetSelectionOwner(display, self.primary_atom):
+            return None
+        requestor = lib.XCreateSimpleWindow(display, self.root, 0, 0, 1, 1, 0, 0, 0)
+        try:
+            lib.XConvertSelection(
+                display, self.primary_atom, self.utf8_atom, self.transfer_atom, requestor, 0
+            )
+            lib.XFlush(display)
+            event = XSelectionNotify()
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while True:
+                if lib.XCheckTypedWindowEvent(display, requestor, SELECTION_NOTIFY, byref(event)):
+                    if event.selection.property != self.transfer_atom:
+                        return None
+                    return self._read_primary_property(requestor, max_bytes)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                time.sleep(min(0.005, remaining))
+        finally:
+            lib.XDestroyWindow(display, requestor)
+            lib.XFlush(display)
+
     def _keycode(self, keysym_name: str) -> int:
-        keysym = self.lib.XStringToKeysym(keysym_name.encode("ascii"))
-        if not keysym:
-            raise X11Error(f"unknown X11 keysym name {keysym_name!r}")
-        keycode = int(self.lib.XKeysymToKeycode(self.display, keysym))
+        aliases = {"Page_Down": "Next", "Page_Up": "Prior"}
+        names = [keysym_name]
+        if keysym_name in aliases:
+            names.append(aliases[keysym_name])
+        keycode = 0
+        for name in names:
+            keysym = self.lib.XStringToKeysym(name.encode("ascii"))
+            if keysym:
+                keycode = int(self.lib.XKeysymToKeycode(self.display, keysym))
+                if keycode:
+                    return keycode
         if not keycode:
             raise X11Error(f"no keycode for keysym {keysym_name!r}")
         return keycode

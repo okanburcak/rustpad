@@ -51,23 +51,7 @@ pub fn build_application_at(session_root: Option<PathBuf>) -> gtk::Application {
 
 /// Create a shell window and open the given files as tabs.
 fn open_files(app: &gtk::Application, files: &[gio::File], session_root: Option<&Path>) {
-    let window = gtk::Window::builder().application(app).build();
-    let shell = main_window_at(&window, session_root);
-    shell.keep_alive();
-    let mut messages = shell.session_messages();
-    if session_root.is_none() {
-        messages.push(
-            "Session restore needs an absolute XDG_STATE_HOME or HOME. \
-             Closing still asks before discarding edits."
-                .to_owned(),
-        );
-    }
-    let failures = open_into(&shell, files);
-    if !messages.is_empty() {
-        messages.extend(failures);
-        shell.show_status(StatusKind::Error, messages.join(" · "));
-    }
-    shell.present();
+    let _ = crate::startup::open_files_window(app, files, session_root);
 }
 
 /// Build an isolated shell for the self-test probe (never touches the real
@@ -77,43 +61,18 @@ fn main_window(window: &gtk::Window) -> Rc<Shell> {
 }
 
 /// Build a window with an explicit session profile. `None` is the isolated
-/// mode used by `--self-test`.
+/// mode used by `--self-test`. Delegates to the real T085 deferred startup
+/// path so launch, self-test and session suites share one implementation and
+/// session notices are preserved through the same deferred restore.
 pub fn main_window_at(window: &gtk::Window, session_root: Option<&Path>) -> Rc<Shell> {
-    let shell = Shell::new(window);
-    // A profile-scoped recent list is used when a session root is available.
-    // Without one (including `--self-test`), attach an in-memory list so the
-    // real user's recent-files store is never read or modified.
-    let recents = match session_root {
-        Some(root) => {
-            let recent_path = root.join(crate::recents::RECENT_FILE_NAME);
-            crate::recents::Recents::load(&recent_path).unwrap_or_default()
-        }
-        None => crate::recents::Recents::new(),
-    };
-    let recents = crate::recents::install_with(&shell, recents);
-    shell.attach_recents(recents);
-    crate::wiring::core::install_wiring(&shell);
-    let target = gtk::DropTarget::new(
-        gtk::gdk::FileList::static_type(),
-        gtk::gdk::DragAction::COPY,
-    );
-    let weak = Rc::downgrade(&shell);
-    target.connect_drop(move |_, value, _, _| {
-        let (Some(shell), Ok(list)) = (weak.upgrade(), value.get::<gtk::gdk::FileList>()) else {
-            return false;
-        };
-        open_into(&shell, &list.files());
-        true
-    });
-    shell.tabs().notebook().add_controller(target);
-    if session_root.is_some() {
-        crate::wiring::session::install_session(&shell, session_root);
-        shell.show_session_messages();
-    }
-    shell
+    crate::startup::main_window_at(window, session_root)
 }
 
-pub fn open_into(shell: &Shell, files: &[gio::File]) -> Vec<String> {
+/// Open launch arguments and dropped files through the shell's T091 policy
+/// (`Shell::open_path_routed`): large files go to the bounded viewer, small
+/// files open immediately and other ordinary files load in the background
+/// with progress and the shared Cancel button.
+pub fn open_into(shell: &Rc<Shell>, files: &[gio::File]) -> Vec<String> {
     let mut failures = Vec::new();
     for file in files {
         match file.path() {
@@ -125,7 +84,7 @@ pub fn open_into(shell: &Shell, files: &[gio::File]) -> Vec<String> {
                     shell.focus_editor();
                 }
                 None => {
-                    if let Err(message) = shell.open_path(&path) {
+                    if let Err(message) = shell.open_path_routed(&path, None) {
                         failures.push(message);
                     }
                 }
@@ -143,7 +102,7 @@ pub fn open_into(shell: &Shell, files: &[gio::File]) -> Vec<String> {
 /// canonicalized spellings).
 fn path_is_open(shell: &Shell, path: &Path) -> Option<Rc<Tab>> {
     shell.tabs().tabs().into_iter().find(|tab| {
-        let Some(open) = tab.path() else {
+        let Some(open) = shell.open_or_pending_path(tab) else {
             return false;
         };
         if open == path {
@@ -494,6 +453,47 @@ mod tests {
             assert_eq!(shell.tabs().len(), 1, "one untitled tab on activate");
 
             window.destroy();
+        });
+    }
+
+    /// Regression (T091 fix-33): the public `main_window_at` entry point now
+    /// delegates to the real deferred startup path, so a locked profile notice
+    /// returned by session install is shown instead of being discarded, and
+    /// the deferred wiring is installed after the first frame.
+    #[test]
+    fn t091_main_window_at_uses_deferred_startup_and_preserves_session_notices() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("main-window-locked");
+            let profile = scratch.path("profile");
+            let held = crate::session::acquire_lock(&profile)
+                .unwrap()
+                .expect("first instance holds the profile lease");
+            let window = gtk::Window::new();
+            let shell = main_window_at(&window, Some(&profile));
+            shell.present();
+            let context = gtk::glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !shell
+                .status_label()
+                .text()
+                .contains("Another RustPad instance")
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "locked profile notice missing, status: {}",
+                    shell.status_label().text()
+                );
+                while context.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(shell.session().is_none());
+            assert!(
+                shell.search().is_some(),
+                "deferred wiring must be installed by the real startup path"
+            );
+            drop(held);
+            window.destroy();
+            drop(shell);
         });
     }
 }

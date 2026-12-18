@@ -26,6 +26,8 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use rustpad_search::Cancellation;
+
 /// Default maximum number of entries returned for one directory.
 pub const DEFAULT_MAX_ENTRIES: usize = 1024;
 /// Default maximum number of raw directory records inspected per listing.
@@ -167,6 +169,7 @@ pub enum WorkspaceError {
     DepthLimit(PathBuf),
     OutsideRoot(PathBuf),
     NoActiveFile,
+    Cancelled,
     Io { path: PathBuf, message: String },
 }
 
@@ -193,6 +196,7 @@ impl fmt::Display for WorkspaceError {
                 )
             }
             Self::NoActiveFile => out.write_str("no active file to reveal"),
+            Self::Cancelled => out.write_str("folder listing cancelled"),
             Self::Io { path, message } => write!(out, "{}: {message}", path.display()),
         }
     }
@@ -298,8 +302,25 @@ pub fn list_directory(
     path: &Path,
     options: &EnumerationOptions,
 ) -> Result<DirectoryListing, WorkspaceError> {
+    list_directory_cancellable(path, options, &Cancellation::default())
+}
+
+/// List one directory level under the configured bounds, checking
+/// `cancellation` throughout iteration so a cancelled folder panel job stops
+/// promptly instead of finishing a large directory scan.
+pub fn list_directory_cancellable(
+    path: &Path,
+    options: &EnumerationOptions,
+    cancellation: &Cancellation,
+) -> Result<DirectoryListing, WorkspaceError> {
+    if cancellation.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
+    }
     let path = normalize_absolute(path);
     verify_directory(&path)?;
+    if cancellation.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
+    }
     let reader = fs::read_dir(&path).map_err(|error| map_io(&path, error))?;
     let max_entries = options.max_entries.max(1);
     let max_scanned = options.max_scanned.max(max_entries);
@@ -311,6 +332,9 @@ pub fn list_directory(
     let mut truncated = false;
 
     for item in reader {
+        if cancellation.is_cancelled() {
+            return Err(WorkspaceError::Cancelled);
+        }
         if scanned >= max_scanned {
             truncated = true;
             break;
@@ -331,6 +355,9 @@ pub fn list_directory(
             continue;
         }
         let entry_path = entry.path();
+        if cancellation.is_cancelled() {
+            return Err(WorkspaceError::Cancelled);
+        }
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(error) => {
@@ -360,6 +387,9 @@ pub fn list_directory(
             hidden,
         });
     }
+    if cancellation.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
+    }
 
     entries.sort_by(|a, b| {
         let rank = |kind: EntryKind| match kind {
@@ -380,6 +410,9 @@ pub fn list_directory(
     if entries.len() > max_entries {
         entries.truncate(max_entries);
         truncated = true;
+    }
+    if cancellation.is_cancelled() {
+        return Err(WorkspaceError::Cancelled);
     }
 
     Ok(DirectoryListing {
@@ -728,12 +761,23 @@ impl FolderModel {
         }
     }
 
+    /// Clear a pending background load mark without applying any result.
+    pub fn clear_loading(&mut self, path: &Path) {
+        let path = normalize_absolute(path);
+        if let Some(node) = self.nodes.get_mut(&path) {
+            node.loading = false;
+        }
+    }
+
     pub fn collapse(&mut self, path: &Path) {
         let path = normalize_absolute(path);
         if path == self.root {
             return;
         }
         self.expanded.remove(&path);
+        if let Some(node) = self.nodes.get_mut(&path) {
+            node.loading = false;
+        }
     }
 
     /// Synchronously reload all currently expanded/loaded directories.

@@ -632,10 +632,11 @@ dependencies = [
 
 [[package]]
 name = "rustpad-app"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "gtk4",
  "rustpad-contracts",
+ "rustpad-document",
  "rustpad-editor",
  "rustpad-search",
  "rustpad-session",
@@ -646,15 +647,15 @@ dependencies = [
 
 [[package]]
 name = "rustpad-contracts"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "rustpad-document"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "rustpad-editor"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "gtk4",
  "rustpad-contracts",
@@ -666,15 +667,15 @@ dependencies = [
 
 [[package]]
 name = "rustpad-format-json"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "rustpad-format-xml"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "rustpad-search"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "pcre2-sys",
  "rustpad-contracts",
@@ -683,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "rustpad-session"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rustpad-contracts",
  "rustpad-storage",
@@ -691,11 +692,11 @@ dependencies = [
 
 [[package]]
 name = "rustpad-storage"
-version = "0.5.1"
+version = "0.6.0"
 
 [[package]]
 name = "rustpad-tools"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64",
  "crc32fast",

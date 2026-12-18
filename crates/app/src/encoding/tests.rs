@@ -825,6 +825,66 @@ fn t066_open_document_explicit_decodes_windows1254_without_guessing() {
     );
 }
 
+/// Regression (T091 fix-21): Reopen with Encoding checks decoded text for
+/// U+0000 and refuses to load it, preserving the buffer, state and file. Raw
+/// zero bytes in UTF-16 are not decoded U+0000 and reopen normally.
+#[test]
+fn t091_reopen_with_encoding_rejects_decoded_nul() {
+    let original: &[u8] = b"head\0tail\n";
+    let file = TempFile::new("nul.txt", original);
+    let disk = file.source();
+    let engine = MemoryEngine::new();
+    engine.load("keep me\n");
+    let version = engine.version();
+    let mut state = DocumentEncoding::new(Encoding::Utf8);
+    let error = state
+        .run(
+            EncodingCommand::ReopenWith(Encoding::Utf8),
+            &target(&engine, &disk, false),
+            |_| panic!("a decoded NUL must fail before any confirmation"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            EncodingCommandError::Codec(CodecError::NulCharacter { byte_offset: 4 })
+        ),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(engine.text(), "keep me\n");
+    assert_eq!(engine.version(), version);
+    assert_eq!(state, DocumentEncoding::new(Encoding::Utf8));
+    assert_eq!(file.bytes(), original);
+    assert!(matches!(
+        DocumentEncoding::open(original),
+        Err(EncodingCommandError::Codec(CodecError::NulCharacter { .. }))
+    ));
+
+    let text = "head tail\n";
+    let utf16_bytes = Encoding::Utf16LeBom.encode_checked(text).unwrap();
+    assert!(utf16_bytes.contains(&0u8));
+    let utf16 = TempFile::new("utf16.txt", &utf16_bytes);
+    let utf16_disk = utf16.source();
+    let utf16_engine = MemoryEngine::new();
+    utf16_engine.load("placeholder");
+    let mut utf16_state = DocumentEncoding::new(Encoding::Utf16LeBom);
+    let applied = utf16_state
+        .run(
+            EncodingCommand::ReopenWith(Encoding::Utf16LeBom),
+            &target(&utf16_engine, &utf16_disk, false),
+            |_| panic!("clean reopen needs no confirmation"),
+        )
+        .unwrap();
+    assert_eq!(
+        applied,
+        Applied::Reopened {
+            encoding: Encoding::Utf16LeBom,
+            discarded_edits: false,
+        }
+    );
+    assert_eq!(utf16_engine.text(), text);
+}
+
 #[test]
 fn t059_minimal_edit_reproduces_conversion_on_char_boundaries() {
     for (old, target) in [

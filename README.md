@@ -5,7 +5,7 @@
 <h1 align="center">RustPad</h1>
 
 <p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views and built-in developer tools.</strong></p>
-<p align="center">v0.5.1 · Rust · GTK 4 · GtkSourceView 5</p>
+<p align="center">v0.6.0 · Rust · GTK 4 · GtkSourceView 5</p>
 <p align="center">
   <a href="#what-you-can-do">Features</a> ·
   <a href="#build-and-install-on-ubuntu">Build and install</a> ·
@@ -18,15 +18,52 @@
   <img src="docs/images/rustpad-v0.1.png" width="960" alt="RustPad with settings.json and workspace.xml open in tabs, showing syntax-highlighted JSON with line numbers">
 </p>
 
-## What changed in v0.5.1
+## What changed in v0.6.0
 
-Diff source links select the requested line after GTK finishes switching tabs.
-RustPad checks the revision again before applying the selection.
-Text tools keep replacement text selected on X11, so you can run another tool
-on the result immediately.
+RustPad v0.6 adds a bounded performance path for large documents while keeping
+the existing editor path and all v0.1–v0.5 behavior for ordinary files. Files
+above the default 8 MiB viewer threshold (measured from metadata before a
+complete file read) open in a clearly labelled read-only virtualized viewer:
+only the visible lines live in the GTK buffer, line jumps and scrolling use
+bounded indexing work, Copy keeps exact original-file offsets across read
+windows (including CRLF and UTF-8 scalar boundaries), and large files are kept
+in the workspace/session state without ever entering the recovery journal.
+The viewer has a cancellable streaming search bar with a documented bounded
+query model; unsupported regex patterns are explained in the UI and never
+silently rewritten. Open, startup paths, file drops, recent files and folder-panel opens use the
+same file-size policy. Ordinary files over 256 KiB load in the background.
+The status area shows progress and the active budgets. The shared Cancel
+button stops background opens and searches and pauses viewer indexing. The v0.6 verification method,
+fixture definitions, targets/misses and recorded evidence are in
+[docs/performance/v0.6-verification.md](docs/performance/v0.6-verification.md).
+
+When a watched file crosses the viewer threshold, RustPad waits for its size to settle before switching a clean tab to the read-only viewer. A tab with unsaved edits keeps its text and shows the file-change dialog. Use **Reload** in the large-file viewer if the source changes after opening.
+
+The v0.5.1 fixes remain: diff source links select the requested line after GTK
+finishes switching tabs (rechecking the revision before applying the
+selection), and text tools keep replacement text selected on X11.
 
 ## What you can do
 
+- **Open very large files safely.** Files above the configurable viewer
+  threshold (8 MiB default) open read-only in a virtualized viewer that shows
+  only the visible viewport. Scroll, use **Edit > Go to Line…** (`Ctrl+G`) or
+  the bounded search bar; **Copy** returns exact original bytes across
+  read-window boundaries, and **Find/Find Next/Find Previous** route to the
+  viewer. Large-file search supports literal queries (match case optional) and
+  bounded regular expressions (literals, `.`, classes, groups, alternation,
+  anchors, `\b`, bounded `?`/`{m,n}` repeats); unbounded `*`, `+`, `{m,}`,
+  lookaround, backreferences, `\K`/`\R`/`\X`, verbs and empty-matching
+  patterns are rejected with a reason instead of being rewritten. Large-file tabs
+  are restored with the session. The viewer keeps a bounded GTK buffer for the
+  visible text and the recovery journal stores no viewer contents.
+  Ordinary small files open in the editable buffer.
+- **See background work and budgets.** The status area shows loading/search
+  progress, a single **Cancel** button that stops background opens, searches
+  and large-file work together, and the active worker/queue/open/search/window
+  budgets. Per-tab rendering budgets pause syntax highlighting, folding, word
+  wrap and match overlays on large or pathological content and restore them
+  automatically for the next small document.
 - **Work across files.** Open several files in tabs, drag to reorder them, and
   drop local files onto the tab bar. Line numbers, word wrap and zoom help with
   dense documents. Rectangular selections and multiple carets edit several
@@ -181,6 +218,20 @@ on the result immediately.
 
 ## Build and install on Ubuntu
 
+### Install the prebuilt executable
+
+On Ubuntu 24.04 LTS (amd64), download `rustpad_0.6.0_amd64` and `SHA256SUMS` into the same directory. [RustPad v0.6.0 downloads](https://github.com/okanburcak/rustpad/releases/tag/v0.6.0)
+
+```bash
+sudo apt update
+sudo apt install libgtk-4-1 libgtksourceview-5-0
+sha256sum -c SHA256SUMS && sudo install -Dm755 rustpad_0.6.0_amd64 /usr/local/bin/rustpad
+```
+
+Run `rustpad` to open the editor, or pass one or more file paths as arguments. The desktop entry and icon are available in the source archive.
+
+### Build from source
+
 These steps target **Ubuntu 24.04 LTS**. They work on a system where `cargo` is
 not installed yet.
 
@@ -188,7 +239,7 @@ not installed yet.
 
    ```bash
    sudo apt update
-   sudo apt install build-essential pkg-config libgtk-4-dev libgtksourceview-5-dev curl git
+   sudo apt install build-essential pkg-config libgtk-4-dev libgtksourceview-5-dev libxtst6 curl git
    ```
 
 2. Install the official stable Rust toolchain if `cargo` is missing. Follow the
@@ -208,7 +259,7 @@ not installed yet.
 3. Clone and build the release binary:
 
    ```bash
-   git clone --branch v0.5.1 https://github.com/okanburcak/rustpad.git
+   git clone --branch v0.6.0 https://github.com/okanburcak/rustpad.git
    cd rustpad
    cargo build --locked --release --bin rustpad
    ```
@@ -379,11 +430,52 @@ These commands are available from the menu bar using the same `win.*` actions
 | **File > Encoding > Byte Order Mark >** **With BOM** / **Without BOM** | `win.set-bom` (`on`/`off`) | Add or remove a Unicode BOM for the next save |
 | **File > Encoding > Line Endings >** **Unix (LF)** / **Windows (CRLF)** | `win.set-line-ending` (`lf`/`crlf`) | Convert line endings as one undoable edit |
 | **File > Read-Only Mode** | `win.toggle-read-only` | Toggle the read-only guard for all views of the document |
+| **Edit > Go to Line…** | `win.goto-line` (`Ctrl+G`) | Move to a line in an ordinary document, or bounded-scroll a large-file viewer into the requested line. A rejected entry (not a number, zero or past the end) is explained in the dialog and stays focused and fully selected, unchanged, for correction |
+| **Large-file viewer search bar** | buttons / `Ctrl+F`, `F3`, `Shift+F3` | Bounded literal or supported regex search over the read-only file, Next/Previous jump in original byte offsets, and Cancel stops the worker; Replace is refused in the read-only viewer |
 | **View > Split >** **Split Horizontally** / **Split Vertically** | `win.split-horizontal` / `win.split-vertical` | Open two independent views of the current document |
 | **View > Split >** **Close Split** / **Close Pane** | `win.close-split` / `win.close-pane` | Close the split or focused pane |
 | **Tools > Follow Log >** **Follow Log** / **Pause Following** / **Resume Following** / **Stop Following** / **Filter Log…** | `win.follow-log` / `win.follow-pause` / `win.follow-resume` / `win.follow-stop` / `win.filter-log` | Follow the current log file read-only, pause/resume/stop, or open the temporary read-only Filter Log preview from the followed snapshot; stopping on a partial or changed view leaves an untitled snapshot that needs Save As |
 
 ## Verification
+
+RustPad v0.6.0 keeps the v0.1–v0.5 release suites and adds the T091 live
+performance/large-file tests in [tests/releases/v06/mod.rs](tests/releases/v06/mod.rs),
+run through `crates/app/tests/release_v06.rs` and the library test target:
+
+- `t091_live_async_open_cancellation` — cancels an in-flight ordinary async
+  open with the shared Cancel and checks progress cleanup, counters and
+  placeholder removal; opens a small file with exact CRLF/UTF-8 content;
+  checks a decoder error preserves existing buffers; closes a tab while its
+  open is in flight without a late update.
+- `t091_live_large_view_navigation_and_copy` — drives launch/file-drop through
+  the policy before a complete read, verifies the read-only virtualized viewer
+  and bounded GTK buffer, uses Go to Line through the real action/dialog with
+  bounded indexing work, copies an exact cross-window CRLF/UTF-8 selection in
+  original offsets, routes Select All, and opens/restores a default-threshold
+  large session tab without journaling its contents.
+- `t091_live_large_search_jump_and_cancellation` — rejects and explains an
+  unsupported regex before reading, completes a literal streaming search over
+  small windows with original-offset hits, routes Find/Next/Previous to the
+  viewer, cancels through both viewer and shared Cancel buttons, and discards
+  stale hits after file replacement.
+- `t091_live_edit_budgets_restore_small_file` — checks paused rendering/edit
+  budgets and read-only refusal on an ordinary large file, verifies the next
+  small JSON file restores editable defaults, formatting and one-step Undo,
+  and verifies small-file defaults and search after large-viewer work with no
+  disk changes.
+
+Additional fix-21 regressions reject decoded U+0000 in the sync and async
+editable open paths, watched reload conflicts and their dialogs, Reopen with
+Encoding, and recovery reads without losing unsaved text or changing the
+original bytes; UTF-16 files whose raw bytes contain zero bytes still open
+because the check runs on decoded text.
+
+The [Ubuntu benchmark comparison](docs/performance/performance-comparison.md)
+records cold and warm timings, memory use, which candidate launches use the
+asynchronous editable path or the read-only viewer, and which targets the
+release met. The [verification notes](docs/performance/v0.6-verification.md)
+describe the fixtures, the `benchmarks/runner/compare.py` formatter and how to
+repeat the measurements.
 
 RustPad v0.5.1 keeps the v0.1–v0.4 release suites and adds the T078 live
 developer-tools tests in [tests/releases/v05/mod.rs](tests/releases/v05/mod.rs),
@@ -519,7 +611,7 @@ interval are in [docs/release-notes-v0.5.md](docs/release-notes-v0.5.md) and
 [docs/release-notes-v0.4.md](docs/release-notes-v0.4.md).
 
 ```bash
-sudo apt install xvfb xauth dbus-x11
+sudo apt install xvfb xauth dbus-x11 libxtst6
 bash scripts/ci/check.sh
 ```
 
@@ -529,6 +621,45 @@ dedicated GTK thread. They are not a physical desktop session.
 
 ## Current limitations
 
+- **Large-file viewer limits.** The viewer is strictly read-only: it has no
+  editing, undo, save, Replace, split, Follow Log, formatting or tool surface,
+  and large files are never journaled as recovery drafts. The default viewer
+  threshold is 8 MiB (configurable through `PerformancePolicy`); files at or
+  below it keep the ordinary editor path. Every File > Encoding command
+  (including Reopen with Encoding) is refused on a large-file viewer tab with a
+  clear error instead of reading the file into the hidden editor placeholder;
+  the viewer and its streaming search support UTF-8/UTF-8-BOM only, and
+  explicit single-byte or UTF-16 codecs are refused for large files. Displayed lines are
+  truncated at the render-line byte budget (32 KiB default) and Copy is bounded
+  by the copy budget (8 MiB default), so selecting the whole of a huge file
+  reports the limit instead of allocating it. Go to Line and scrolling into the
+  unindexed part of a very large file use bounded indexing work and paint the
+  target once incremental indexing reaches it; indexing a 1 GB log is
+  incremental, not instantaneous. Unsupported regex features (unbounded `*`,
+  `+`, `{m,}`, lookaround, backreferences, `\K`/`\R`/`\X`, verbs, empty-match
+  patterns) are shown as errors in the search bar and are never rewritten.
+  Large-file search retains a bounded subset of hits (count and byte budgets)
+  and reports when the retained list is truncated while still reporting the
+  true match count. The [Ubuntu comparison](docs/performance/performance-comparison.md)
+  identifies each missed startup, memory or file-open target.
+- **NUL (U+0000) in editable documents.** An editable GtkTextBuffer cannot
+  hold U+0000. Ordinary sync and async opens, watched external reloads,
+  conflict reloads and Reopen with Encoding reject decoded text containing NUL
+  with a clear status while leaving the original file and current tab intact;
+  raw zero bytes in UTF-16 data are decoded text and open normally. UTF-8 files
+  above the viewer threshold use the read-only viewer, which displays NUL as
+  `␀` and copies the original NUL bytes exactly.
+- **Files that grow past the viewer threshold while open.** The file watcher
+  checks the size before reading a changed file. If a clean editor tab's file
+  is appended to, rotated or replaced and ends up above the threshold, the tab
+  switches to the read-only viewer. If the tab has unsaved edits, your text is
+  kept. The conflict prompt then reports the size instead of showing the disk
+  text, because RustPad never reads that version to compare it. Keep Local
+  keeps your text without reading the file. A plain Save stays blocked while
+  the unread large file is on disk, so use Save As to keep your text in another
+  file. Reload from Disk discards your edits and opens the file in the viewer.
+  When the file shrinks back below the threshold, the ordinary reload and
+  conflict handling resumes.
 - Xvfb tests do not cover physical desktop pointer automation, compositor
   behaviour, native input-method (IME) preedit/commit interaction, or the
   native Save As file chooser. Those still need hands-on testing on a real
@@ -595,7 +726,9 @@ dedicated GTK thread. They are not a physical desktop session.
 - The session profile is single-writer. Launching a second instance shows a
   notice and continues without session recording for that window.
 
-See [docs/ubuntu.md](docs/ubuntu.md), [docs/release-notes-v0.5.md](docs/release-notes-v0.5.md),
+See [docs/ubuntu.md](docs/ubuntu.md),
+[docs/performance/v0.6-verification.md](docs/performance/v0.6-verification.md),
+[docs/release-notes-v0.5.md](docs/release-notes-v0.5.md),
 [docs/release-notes-v0.4.md](docs/release-notes-v0.4.md),
 [docs/selection.md](docs/selection.md),
 [fixtures/search/README.md](fixtures/search/README.md) and

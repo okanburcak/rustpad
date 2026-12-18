@@ -211,23 +211,13 @@ lower-case `t085_` ticket prefix:
 - `t085_startup_profile_records_phases_and_target_shape` — phase ordering,
   delta sanity, JSON shape, 500 ms target field and target comparison.
 
-## Integration note and handoff risk
+## Integration note (completed by T091)
 
-This worker could not edit `crates/app/src/launch/mod.rs`. To activate the
-deferred path in the binary, the coordinator/T091 must delegate the launch
-entry point to this module, for example:
-
-```rust
-// crates/app/src/launch/mod.rs
-pub fn main_window_at(window: &gtk::Window, session_root: Option<&Path>) -> Rc<Shell> {
-    crate::startup::main_window_at(window, session_root)
-}
-```
-
-or replace `launch::open_files`'s window creation/present sequence with
-`crate::startup::open_files_window(app, files, session_root)`. Until that
-delegation is applied, the binary still uses the synchronous pre-T085 path
-even though the startup module and its tests are present. Existing tests that
-call `launch::main_window_at` and pump the GTK context remain compatible with
-the deferred stages because the stages run at idle priority and complete in
-the existing pump loops.
+T091 wired the real launch entry point to this module: `launch::main_window_at`
+delegates to `startup::main_window_at`, and `launch::open_files` delegates to
+`startup::open_files_window`. Startup paths, File > Open, file drops, recent
+files and folder-panel opens now pass through the large-file policy before a
+complete file read. T091's final cold/warm release samples are recorded in
+[the v0.6 verification record](v0.6-verification.md); any value above the
+proposed 500 ms startup or 80 MiB idle-RSS target is explicitly labelled as a
+miss there with its agreed exception.
