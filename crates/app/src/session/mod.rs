@@ -13,7 +13,7 @@
 //! * one shared watcher and one draft record per document, even when it is
 //!   shown in a split view.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -207,6 +207,7 @@ pub struct SessionRuntime {
     recovery: RefCell<Option<RecoveryOffer>>,
     parked: RefCell<Vec<ParkedTab>>,
     workspace_root: RefCell<Option<PathBuf>>,
+    folder_panel_hidden: Cell<Option<bool>>,
     last_error: RefCell<Option<String>>,
     /// Newest editor revision and metadata per draft confirmed durable by the
     /// writer. Metadata is part of the check because encoding/BOM, conflict
@@ -244,6 +245,7 @@ impl SessionRuntime {
             recovery: RefCell::new(None),
             parked: RefCell::new(Vec::new()),
             workspace_root: RefCell::new(None),
+            folder_panel_hidden: Cell::new(None),
             last_error: RefCell::new(None),
             confirmed: RefCell::default(),
             _lease: lease,
@@ -286,22 +288,31 @@ impl SessionRuntime {
         *self.workspace_root.borrow_mut() = root;
     }
 
-    /// Submit the current shell state to the background state writer.
-    pub fn submit_state(&self, host: &TabHost) {
+    pub(crate) fn folder_panel_hidden(&self) -> Option<bool> {
+        self.folder_panel_hidden.get()
+    }
+
+    pub(crate) fn set_folder_panel_hidden(&self, hidden: bool) {
+        self.folder_panel_hidden.set(Some(hidden));
+    }
+
+    fn snapshot(&self, host: &TabHost) -> WorkspaceState {
         let mut state = capture_workspace(host);
         state.parked = self.parked.borrow().clone();
         state.workspace_root = self.workspace_root.borrow().clone();
+        state.layout.folder_panel_hidden = self.folder_panel_hidden().unwrap_or_default();
         state.normalize();
-        self.state_writer.submit(state);
+        state
+    }
+
+    /// Submit the current shell state to the background state writer.
+    pub fn submit_state(&self, host: &TabHost) {
+        self.state_writer.submit(self.snapshot(host));
     }
 
     /// Persist the current workspace state only (no journal work).
     pub fn flush_state(&self, host: &TabHost) -> Result<(), String> {
-        let mut state = capture_workspace(host);
-        state.parked = self.parked.borrow().clone();
-        state.workspace_root = self.workspace_root.borrow().clone();
-        state.normalize();
-        self.state_writer.submit(state);
+        self.submit_state(host);
         self.state_writer
             .flush(Duration::from_secs(5))
             .inspect_err(|error| {
@@ -566,6 +577,7 @@ pub fn capture_workspace(host: &TabHost) -> WorkspaceState {
             None
         },
         focus_secondary,
+        folder_panel_hidden: false,
         window: None,
     };
     let tabs = tabs
@@ -834,6 +846,12 @@ pub fn restore_from(shell: &Rc<Shell>, runtime: &SessionRuntime) -> Vec<String> 
     let mut messages = Vec::new();
     let loaded = runtime.state_store.load();
     messages.extend(loaded.notices.clone());
+    let panel_hidden = loaded.state.layout.folder_panel_hidden;
+    if let Some(workspace) = shell.workspace() {
+        workspace.restore_panel_visibility(panel_hidden, runtime);
+    } else {
+        runtime.set_folder_panel_hidden(panel_hidden);
+    }
     runtime.set_workspace_root(loaded.state.workspace_root.clone());
     if let Some(root) = loaded.state.workspace_root.as_deref() {
         if let Some(workspace) = shell.workspace() {

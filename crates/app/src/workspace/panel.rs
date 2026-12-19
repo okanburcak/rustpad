@@ -69,12 +69,10 @@ struct Inner {
     collapse_button: gtk::Button,
     refresh_button: gtk::Button,
     hidden_button: gtk::CheckButton,
-    body_box: gtk::Box,
     body: gtk::ScrolledWindow,
     list: gtk::ListBox,
     status: gtk::Label,
     model: RefCell<FolderModel>,
-    collapsed: Cell<bool>,
     open: RefCell<Option<OpenCallback>>,
     rows: RefCell<Vec<(PathBuf, gtk::ListBoxRow)>>,
     generation: Cell<u64>,
@@ -137,7 +135,7 @@ impl WorkspacePanel {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         header.add_css_class("rustpad-workspace-header");
         let collapse_button = gtk::Button::with_label("◀");
-        collapse_button.set_tooltip_text(Some("Collapse folder panel"));
+        collapse_button.set_tooltip_text(Some("Hide folder panel"));
         collapse_button.add_css_class("flat");
         collapse_button.set_focus_on_click(false);
 
@@ -201,12 +199,10 @@ impl WorkspacePanel {
             collapse_button,
             refresh_button,
             hidden_button,
-            body_box,
             body,
             list,
             status,
             model: RefCell::new(model),
-            collapsed: Cell::new(false),
             open: RefCell::new(None),
             rows: RefCell::new(Vec::new()),
             generation: Cell::new(0),
@@ -286,7 +282,7 @@ impl WorkspacePanel {
     }
 
     pub fn is_body_visible(&self) -> bool {
-        self.inner.body_box.is_visible()
+        self.inner.root_widget.is_visible()
     }
 
     pub fn list_box(&self) -> &gtk::ListBox {
@@ -358,9 +354,10 @@ impl WorkspacePanel {
         self.inner
             .title
             .set_tooltip_text(Some(&root_path.display().to_string()));
-        let started = {
-            let mut model = self.inner.model.borrow_mut();
-            model.begin_load(&root_path).ok()
+        let started = if self.is_collapsed() {
+            None
+        } else {
+            self.inner.model.borrow_mut().begin_load(&root_path).ok()
         };
         self.render();
         if let Some(path) = started {
@@ -404,27 +401,26 @@ impl WorkspacePanel {
     }
 
     pub fn is_collapsed(&self) -> bool {
-        self.inner.collapsed.get()
+        !self.inner.root_widget.is_visible()
     }
 
     pub fn set_collapsed(&self, collapsed: bool) {
+        if self.is_collapsed() == collapsed {
+            return;
+        }
         if collapsed {
             // Hiding the panel cancels pending listings so late results cannot
             // silently rebuild the hidden tree or leave tracked work active.
             let _ = self.cancel_all();
         }
-        self.inner.collapsed.set(collapsed);
-        self.inner.body_box.set_visible(!collapsed);
-        self.inner
-            .collapse_button
-            .set_label(if collapsed { "▶" } else { "◀" });
-        self.inner
-            .collapse_button
-            .set_tooltip_text(Some(if collapsed {
-                "Show folder panel"
-            } else {
-                "Collapse folder panel"
-            }));
+        self.inner.root_widget.set_visible(!collapsed);
+        if !collapsed {
+            let root = self.root();
+            let needs_listing = self.with_model(|model| model.listing_for(&root).is_none());
+            if needs_listing {
+                let _ = self.expand_path(&root);
+            }
+        }
     }
 
     pub fn toggle_collapsed(&self) {

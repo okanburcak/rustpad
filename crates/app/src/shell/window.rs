@@ -1544,17 +1544,23 @@ impl Shell {
     }
 
     pub fn close_current(self: &Rc<Self>) {
+        if let Some(tab) = self.current() {
+            self.close_tab(tab.id());
+        }
+    }
+
+    fn close_tab(self: &Rc<Self>, id: DocumentId) {
         if self.busy() {
             return;
         }
-        if let Some(tab) = self.current() {
+        if let Some(tab) = self.tabs.tab(id) {
             if tab.is_dirty() {
                 self.confirm(
-                    AfterSave::Close(tab.id()),
+                    AfterSave::Close(id),
                     format!("Save changes to {}?", tab.title()),
                 );
             } else {
-                self.finish(AfterSave::Close(tab.id()));
+                self.finish(AfterSave::Close(id));
             }
         }
     }
@@ -1687,6 +1693,13 @@ impl Shell {
     }
 
     fn connect_signals(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.tabs.set_close_request(Rc::new(move |id| {
+            if let Some(shell) = weak.upgrade() {
+                shell.close_tab(id);
+            }
+        }));
+
         let weak = Rc::downgrade(self);
         self.tabs.set_listener(Rc::new(move || {
             if let Some(shell) = weak.upgrade() {

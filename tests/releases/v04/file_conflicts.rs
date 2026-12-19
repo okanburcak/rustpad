@@ -1025,6 +1025,8 @@ fn t066_live_folder_workspace_root_persists_and_has_menu() {
         wait_until("folder panel loads chosen root", || {
             wiring.panel().visible_paths().contains(&file)
         });
+        wiring.panel().collapse_button().emit_clicked();
+        assert!(!wiring.panel().widget().is_visible());
         let runtime = shell.session().expect("session runtime");
         runtime.flush(shell.tabs()).unwrap();
         drop(runtime);
@@ -1039,6 +1041,9 @@ fn t066_live_folder_workspace_root_persists_and_has_menu() {
             project,
             "saved folder workspace root is restored"
         );
+        assert!(!wiring2.panel().widget().is_visible(), "the entire panel stays hidden on restart");
+        window2.activate_action("win.workspace-toggle", None).unwrap();
+        assert!(wiring2.panel().widget().is_visible());
         wait_until("restored folder panel loads files", || {
             wiring2.panel().visible_paths().contains(&file)
         });

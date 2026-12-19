@@ -111,6 +111,9 @@ pub fn encode(state: &WorkspaceState) -> Vec<u8> {
         .map(|path| escape(path.as_os_str().as_bytes()))
         .unwrap_or_else(|| "-".to_owned());
     push_field(&mut out, "root", &root);
+    if layout.folder_panel_hidden {
+        push_field(&mut out, "folder_panel_hidden", "1");
+    }
     out.push('\n');
     records += 1;
 
@@ -505,6 +508,7 @@ fn parse_layout<'a>(
             ratio_permille,
             secondary,
             focus_secondary,
+            folder_panel_hidden: get("folder_panel_hidden") == Some("1"),
             window,
         },
         workspace_root,
@@ -942,6 +946,7 @@ mod tests {
                 ratio_permille: 620,
                 secondary: Some(TabKey(11)),
                 focus_secondary: true,
+                folder_panel_hidden: true,
                 window: Some(WindowGeometry {
                     width: 1280,
                     height: 800,

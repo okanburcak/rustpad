@@ -17,12 +17,13 @@ use gtk::gio;
 use gtk::prelude::*;
 
 use crate::ports::StatusKind;
+use crate::session::SessionRuntime;
 use crate::shell::Shell;
 
 use super::model::{EnumerationOptions, WorkspaceError};
 use super::panel::WorkspacePanel;
 
-/// Toggle the collapsible folder panel.
+/// Show or hide the entire folder panel.
 pub const TOGGLE_ACTION: &str = "workspace-toggle";
 /// Reload the root and expanded directories.
 pub const REFRESH_ACTION: &str = "workspace-refresh";
@@ -62,11 +63,18 @@ pub struct WorkspaceWiring {
     /// True for the default panel until the user or saved session picks a
     /// root; opening a file then roots the panel at that file's folder.
     auto_follow: Cell<bool>,
+    visibility_before_restore: Cell<Option<bool>>,
 }
 
 impl WorkspaceWiring {
     pub fn panel(&self) -> &WorkspacePanel {
         &self.panel
+    }
+
+    pub(crate) fn restore_panel_visibility(&self, hidden: bool, runtime: &SessionRuntime) {
+        let hidden = self.visibility_before_restore.take().unwrap_or(hidden);
+        runtime.set_folder_panel_hidden(hidden);
+        self.panel.set_collapsed(hidden);
     }
 
     pub fn set_open_handler(&self, handler: impl Fn(&Path) -> Result<(), String> + 'static) {
@@ -371,6 +379,35 @@ fn install_mode(
         panel,
         chooser: RefCell::default(),
         auto_follow: Cell::new(auto_follow),
+        visibility_before_restore: Cell::default(),
+    });
+    if let Some(hidden) = shell
+        .session()
+        .and_then(|runtime| runtime.folder_panel_hidden())
+    {
+        wiring.panel.set_collapsed(hidden);
+    }
+    let weak = Rc::downgrade(&wiring);
+    wiring.panel.widget().connect_visible_notify(move |widget| {
+        let Some(wiring) = weak.upgrade() else {
+            return;
+        };
+        let hidden = !widget.is_visible();
+        let Some(shell) = wiring.shell.upgrade() else {
+            return;
+        };
+        let Some((runtime, previous)) = shell.session().and_then(|runtime| {
+            runtime
+                .folder_panel_hidden()
+                .map(|previous| (runtime, previous))
+        }) else {
+            wiring.visibility_before_restore.set(Some(hidden));
+            return;
+        };
+        if previous != hidden {
+            runtime.set_folder_panel_hidden(hidden);
+            shell.schedule_state_after_change();
+        }
     });
     wiring.install_handlers(shell);
     shell.attach_workspace_panel(wiring.panel.widget());

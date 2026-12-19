@@ -1904,6 +1904,7 @@ impl Drop for Tab {
 
 type Listener = Rc<dyn Fn()>;
 type CloseListener = Rc<dyn Fn(&Tab)>;
+type CloseRequest = Rc<dyn Fn(DocumentId)>;
 
 pub struct TabHost {
     notebook: gtk::Notebook,
@@ -1913,6 +1914,7 @@ pub struct TabHost {
     next_key: Cell<u64>,
     listener: RefCell<Option<Listener>>,
     close_listener: RefCell<Option<CloseListener>>,
+    close_request: RefCell<Option<CloseRequest>>,
     /// Shared T086 port for every tab in this window.
     memory: Rc<EditorMemory>,
 }
@@ -1935,6 +1937,7 @@ impl TabHost {
             next_key: Cell::new(0),
             listener: RefCell::default(),
             close_listener: RefCell::default(),
+            close_request: RefCell::default(),
             memory,
         });
         // Idle release: derived snapshots are only useful while a consumer is
@@ -2001,6 +2004,10 @@ impl TabHost {
     /// Called just before a tab is removed from the host.
     pub fn set_close_listener(&self, listener: CloseListener) {
         *self.close_listener.borrow_mut() = Some(listener);
+    }
+
+    pub(crate) fn set_close_request(&self, request: CloseRequest) {
+        *self.close_request.borrow_mut() = Some(request);
     }
 
     fn notify(&self) {
@@ -2191,7 +2198,25 @@ impl TabHost {
             }
         });
         self.tabs.borrow_mut().push(tab.clone());
-        let index = self.notebook.append_page(&tab.page, Some(&tab.label));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.set_has_frame(false);
+        close.set_focus_on_click(false);
+        close.set_tooltip_text(Some("Close tab"));
+        close.update_property(&[gtk::accessible::Property::Label("Close tab")]);
+        let weak_host = Rc::downgrade(self);
+        let id = tab.id();
+        close.connect_clicked(move |_| {
+            if let Some(host) = weak_host.upgrade() {
+                let request = host.close_request.borrow().clone();
+                if let Some(request) = request {
+                    request(id);
+                }
+            }
+        });
+        header.append(&tab.label);
+        header.append(&close);
+        let index = self.notebook.append_page(&tab.page, Some(&header));
         self.notebook.set_tab_reorderable(&tab.page, true);
         self.notebook.set_current_page(Some(index));
         tab.refresh();

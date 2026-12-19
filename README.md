@@ -208,11 +208,12 @@ selection), and text tools keep replacement text selected on X11.
   reopens the most recently closed file, and **File > Open Recent** lists
   recent files with **Clear Recent Files** and **Remove Missing Recent Files**
   commands; the recent list persists in the private profile.
-- **Browse a folder workspace.** The collapsible **Folder Panel** shows a lazy,
+- **Browse a folder workspace.** The **Folder Panel** shows a lazy,
   bounded folder tree beside the tabs, with refresh, reveal-active-file,
   hidden-file toggle and open-in-tab actions. **View > Open Folder…** changes
-  the panel root through a native folder chooser; the chosen root is saved in
-  the session state and restored on the next launch.
+  the panel root through a native folder chooser. **View > Folder Panel**
+  hides or shows the whole sidebar. RustPad restores the folder and panel
+  visibility on the next launch.
 - **Recover your session.** RustPad keeps a private session profile
   (`$XDG_STATE_HOME/rustpad` or `~/.local/state/rustpad`) with a single-writer
   lease, atomic workspace state and a crash-safe draft journal. Background
@@ -500,7 +501,7 @@ These commands are available from the menu bar using the same `win.*` actions
 | **File > Open Recent >** file name | `win.recent-file-<n>` | Open the nth recent file and move it to the front of the list |
 | **File > Clear Recent Files** | `win.clear-recents` | Clear the persisted recent-file list |
 | **File > Remove Missing Recent Files** | `win.remove-missing-recents` | Forget recent entries whose files are unavailable |
-| **View > Folder Panel** | `win.workspace-toggle` | Collapse or expand the folder workspace panel |
+| **View > Folder Panel** | `win.workspace-toggle` | Hide or show the folder workspace panel |
 | **View > Open Folder…** | `win.workspace-open-folder` | Choose and persist a new root folder for the folder panel |
 | **View > Refresh Folder** / **Reveal Active File** / **Toggle Hidden Files** | `win.workspace-refresh` / `win.workspace-reveal-active` / `win.workspace-toggle-hidden` | Reload the tree, select the active tab's file, or show dot-files |
 | **File > Encoding > Open with Encoding >** encoding (`UTF-8`, `UTF-16 LE/BE`, `Windows-1254`, `Windows-1252`, `ISO-8859-9`, `ISO-8859-1`) | `win.open-with-encoding` (string encoding) | Choose and open a file with the selected codec |

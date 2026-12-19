@@ -283,6 +283,8 @@ pub struct ViewLayout {
     pub secondary: Option<TabKey>,
     /// Whether the second pane had focus.
     pub focus_secondary: bool,
+    /// Whether the folder panel was hidden.
+    pub folder_panel_hidden: bool,
     pub window: Option<WindowGeometry>,
 }
 
@@ -293,6 +295,7 @@ impl Default for ViewLayout {
             ratio_permille: DEFAULT_SPLIT_RATIO,
             secondary: None,
             focus_secondary: false,
+            folder_panel_hidden: false,
             window: None,
         }
     }

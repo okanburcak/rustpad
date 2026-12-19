@@ -377,6 +377,56 @@ mod tests {
     }
 
     #[test]
+    fn tab_close_button_targets_background_tab_and_honors_cancel_and_save() {
+        gtk_thread::run(|| {
+            let store = Rc::new(MemoryStore::default());
+            let path = PathBuf::from("/memory/notes.txt");
+            store
+                .files
+                .borrow_mut()
+                .insert(path.clone(), b"original".to_vec());
+            let window = gtk::Window::new();
+            let shell =
+                Shell::with_registry(&window, CommandRegistry::with_builtin(), store.clone());
+            let edited = shell.open_path(&path).unwrap();
+            let buffer = edited.engine().view().buffer();
+            user_edit(&buffer, |buffer| {
+                buffer.insert(&mut buffer.end_iter(), " changes")
+            });
+            let active = shell.tabs().add_untitled();
+            let close_button = |tab: &Tab| {
+                shell
+                    .tabs()
+                    .notebook()
+                    .tab_label(tab.page())
+                    .unwrap()
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::Button>()
+                    .unwrap()
+            };
+            close_button(&edited).emit_clicked();
+            let dialog = shell.prompt.borrow().clone().unwrap();
+            dialog.response(gtk::ResponseType::Cancel);
+            assert_eq!(shell.current().unwrap().id(), active.id());
+            assert_eq!(text(&edited), "original changes");
+            assert_eq!(store.saves.get(), 0);
+
+            close_button(&edited).emit_clicked();
+            let dialog = shell.prompt.borrow().clone().unwrap();
+            dialog.response(gtk::ResponseType::Accept);
+            assert!(shell.tabs().tab(edited.id()).is_none());
+            assert_eq!(shell.current().unwrap().id(), active.id());
+            assert_eq!(store.files.borrow()[&path], b"original changes");
+
+            close_button(&active).emit_clicked();
+            assert_eq!(shell.tabs().len(), 1);
+            assert_ne!(shell.current().unwrap().id(), active.id());
+            window.destroy();
+        });
+    }
+
+    #[test]
     fn t013_open_save_close_and_format_through_the_shell() {
         gtk_thread::run(|| {
             let store = Rc::new(MemoryStore::default());

@@ -12,6 +12,8 @@ built in and do not depend on extensions.
 - **New** (`Ctrl+N`), **Open…** (`Ctrl+O`), **Save** (`Ctrl+S`), **Save As…**
   (`Ctrl+Shift+S`), **Save All**, **Close Tab** (`Ctrl+W`), **Quit**
   (`Ctrl+Q`).
+- The **×** on each document tab closes that tab. Unsaved changes prompt you
+  to save, discard, or cancel.
 - **Reopen Closed File** (`Ctrl+Shift+T`), **Open Recent** (bounded to 10
   entries), **Clear Recent Files**, **Remove Missing Recent Files**.
 - **Encoding**:
@@ -49,8 +51,9 @@ and keeps their buffers dirty.
 - Folding: toggle fold, fold all, unfold all.
 - Bookmarks: toggle, next, previous, clear.
 - Word wrap, zoom in/out/reset.
-- **Folder Panel**, **Open Folder…**, refresh, reveal active file, toggle hidden
-  files.
+- **Folder Panel** hides or shows the full sidebar and remembers its visibility
+  after restart. **Open Folder…** chooses its root. The menu also offers refresh,
+  reveal active file, and toggle hidden files.
 - **Split**: split horizontally, split vertically, close split, close pane.
 
 Split panes share one buffer, undo history, watcher, encoding state and journal
