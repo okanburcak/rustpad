@@ -250,14 +250,14 @@ fn fenced_bash_commands(text: &str) -> Vec<String> {
     let mut pending = String::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
+        if let Some(language) = trimmed.strip_prefix("```") {
             if in_bash {
                 in_bash = false;
                 if !pending.trim().is_empty() {
                     commands.push(std::mem::take(&mut pending));
                 }
             } else {
-                in_bash = trimmed[3..].trim().eq_ignore_ascii_case("bash");
+                in_bash = language.trim().eq_ignore_ascii_case("bash");
             }
             continue;
         }

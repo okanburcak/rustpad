@@ -1,22 +1,22 @@
 # RustPad Ubuntu CI
 #
 # Builds the workspace, runs lint checks, executes all tests under Xvfb
-# (including the T066 v0.4 and T078 v0.5 live release suites), builds the
-# release binary and runs the --self-test probe.
+# (including the v0.4-v0.6 live release suites, the T102 release matrix and
+# the T103 v1.0 suite), builds the release binary and runs the --self-test probe.
 #
 # The same script is used locally via scripts/ci/check.sh.
 
 name: RustPad CI
 on:
   push:
-    branches: ["main", "v0.4.*", "v0.5.*", "v0.6.*"]
+    branches: ["main", "v0.4.*", "v0.5.*", "v0.6.*", "v1.0.*"]
   pull_request:
     branches: ["main"]
 
 jobs:
   ubuntu-ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       RUSTPAD_SKIP_SLOW: ${{ github.event_name == 'pull_request' && '1' || '' }}
     steps:
@@ -39,4 +39,4 @@ jobs:
         if: always()
         run: |
           python3 -c 'import tomllib; print("Workspace version", tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
-          echo "GTK coverage includes search, session recovery, developer tools, and large-file performance."
+          echo "GTK coverage includes search, session recovery, developer tools, large-file performance, v1.0 preferences, macros, user commands and optional extensions."

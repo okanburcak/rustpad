@@ -52,7 +52,9 @@ lowercase ASCII (`[a-z0-9._-]`, 1–128 chars), unique, must not use reserved
 ## Snapshots, edits and revision checks
 
 `DocumentSnapshot` contains document id, revision, text, language, optional
-selection and `read_only`. Offsets are zero-based half-open UTF-8 byte ranges
+selection and `read_only`. Commands with only `selection.read` receive the
+range separately from the document, without the selected text. Offsets are
+zero-based half-open UTF-8 byte ranges
 on scalar boundaries. Snapshots are bounded to the active document the command
 requires; read-only documents and large-file viewer placeholders carry
 `read_only: true`, and edits targeting them return `read_only_document`.
@@ -79,6 +81,24 @@ editor's revision-checked replace path as one Undo unit.
 - A process transport for real extensions terminates the process on
   timeout/cancel and frames the same JSON messages; the reference host enforces
   these checks around in-process backends too.
+
+## Using the extension host in the editor
+
+Installed extensions are discovered from `$XDG_DATA_HOME/rustpad/extensions`
+(or `~/.local/share/rustpad/extensions`) without starting any process or
+granting any capability. The **Tools > Extensions** menu and the window actions
+`win.extension-enable`, `win.extension-disable`, `win.extension-invoke` and
+`win.extension-cancel` explicitly opt in an extension with the selected grants,
+disable it, invoke a versioned command, or cancel an in-flight call. These
+window-wide controls remain reachable while a read-only large-file viewer tab
+is active; document commands still refuse the viewer's editor placeholder.
+The menu offers each capability set required by the extension's commands and
+a combined grant when commands need different capabilities. Choose
+`selection.read` alone when the extension only needs the selected byte range.
+Enabling, disabling, invoking and cancelling run on worker threads so a slow or
+failed extension never blocks the GTK thread. An extension edit is applied to
+the live document only after its document id and revision are rechecked and is
+one native Undo step.
 
 ## Example manifest
 

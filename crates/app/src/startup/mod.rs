@@ -38,10 +38,12 @@ use std::time::Instant;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
+use rustpad_settings::config::{self, LoadedSettings};
 
-use crate::ports::{DocumentId, StatusKind};
+use crate::ports::{DocumentId, EditorEngine, StatusKind};
 use crate::recents::Recents;
 use crate::shell::{Shell, Tab};
+use crate::wiring::performance::{install_performance_with, PerformancePolicy};
 
 /// Proposed cold-launch target (first editable frame, process spawn to paint).
 pub const COLD_LAUNCH_TARGET_MS: u64 = 500;
@@ -273,12 +275,54 @@ pub fn start_window_at(
     window: &gtk::Window,
     session_root: Option<&Path>,
 ) -> (Rc<Shell>, StartupHandle) {
+    start_with_profile(window, session_root, UserProfile::Isolated(None))
+}
+
+enum UserProfile {
+    Default,
+    Isolated(Option<PathBuf>),
+}
+
+/// Start a window with isolated extension discovery and an optional settings
+/// file. A missing settings path uses in-memory defaults.
+pub fn start_window_at_with_settings(
+    window: &gtk::Window,
+    session_root: Option<&Path>,
+    settings_path: Option<PathBuf>,
+) -> (Rc<Shell>, StartupHandle) {
+    start_with_profile(window, session_root, UserProfile::Isolated(settings_path))
+}
+
+fn start_with_profile(
+    window: &gtk::Window,
+    session_root: Option<&Path>,
+    user_profile: UserProfile,
+) -> (Rc<Shell>, StartupHandle) {
     let profile = Rc::new(RefCell::new(StartupProfile::new()));
     profile.borrow_mut().mark("start_window");
 
     let shell = Shell::new(window);
     crate::wiring::core::install_document_view_actions(&shell);
     profile.borrow_mut().mark("shell_ready");
+
+    // Load once so the launch paths use the same policy as later Open requests.
+    // Leave construction of the default worker pool and UI on the idle path.
+    let settings = match &user_profile {
+        UserProfile::Default => config::load_default(),
+        UserProfile::Isolated(Some(path)) => config::load_from_path(path),
+        UserProfile::Isolated(None) => LoadedSettings::fresh(),
+    };
+    let policy = PerformancePolicy::from_settings(&settings.settings().performance);
+    if policy != PerformancePolicy::default() {
+        install_performance_with(&shell, policy);
+    }
+    shell
+        .tabs()
+        .set_untitled_language(&settings.settings().editor.default_language);
+    if let Some(tab) = shell.current() {
+        shell.tabs().apply_untitled_language(&tab);
+        crate::wiring::core::update_language_state(&shell, tab.engine().language());
+    }
 
     // The recent-files list is a tiny bounded text file (at most ten records)
     // and loading never stats the listed files. Keeping it synchronous keeps
@@ -322,6 +366,8 @@ pub fn start_window_at(
     schedule_deferred_wiring(
         shell.clone(),
         session_root.map(Path::to_path_buf),
+        matches!(user_profile, UserProfile::Default),
+        settings,
         status,
         profile,
     );
@@ -342,7 +388,7 @@ pub fn open_files_window(
     session_root: Option<&Path>,
 ) -> (gtk::Window, Rc<Shell>, StartupHandle) {
     let window = gtk::Window::builder().application(app).build();
-    let (shell, handle) = start_window_at(&window, session_root);
+    let (shell, handle) = start_with_profile(&window, session_root, UserProfile::Default);
     shell.keep_alive();
 
     // A close on the first frame still needs to record the open paths and
@@ -404,6 +450,8 @@ pub fn open_files_window(
 fn schedule_deferred_wiring(
     shell: Rc<Shell>,
     session_root: Option<PathBuf>,
+    discover_extensions: bool,
+    settings: LoadedSettings,
     status: Rc<RefCell<StartupStatus>>,
     profile: Rc<RefCell<StartupProfile>>,
 ) {
@@ -418,6 +466,19 @@ fn schedule_deferred_wiring(
         };
         profile.borrow_mut().mark("first_frame");
         crate::wiring::core::install_wiring(&shell);
+        // v1.0 preferences and the optional extension host are part of the
+        // normal launch path. Preferences load read-only and only write on a
+        // deliberate Apply; the extension host discovers without enabling or
+        // granting anything until an explicit user action.
+        crate::wiring::preferences::install_with_loaded(&shell, settings);
+        if discover_extensions {
+            crate::extensions::install(&shell);
+        } else {
+            crate::extensions::install_with_config(
+                &shell,
+                rustpad_extensions::host::PluginHostConfig::new(),
+            );
+        }
         // A startup file was opened before the workspace panel existed. Apply
         // the same auto-follow the synchronous launch performs when no saved
         // workspace root overrides it during restore.
@@ -427,6 +488,8 @@ fn schedule_deferred_wiring(
             }
         }
         status.borrow_mut().wiring_installed = true;
+        profile.borrow_mut().mark("preferences_ready");
+        profile.borrow_mut().mark("extensions_ready");
         profile.borrow_mut().mark("wiring_ready");
         schedule_session_open(&shell, session_root, status, profile);
     });
@@ -536,6 +599,14 @@ fn schedule_session_restore(
             if runtime.workspace_root().is_none() {
                 if let Some(root) = shell.workspace_root() {
                     runtime.set_workspace_root(Some(root));
+                }
+            }
+            // The first frame is already editable while restoration is queued.
+            // Those edits could not reach the listeners that were installed
+            // above, so queue them now using the reconciled tab keys.
+            for tab in runtime.unprotected_tabs(shell.tabs()) {
+                if pre_existing_ids.contains(&tab.id()) {
+                    runtime.submit_journal(&tab);
                 }
             }
             runtime.submit_state(shell.tabs());
@@ -774,6 +845,52 @@ mod tests {
             .unwrap()
             .save(&state)
             .unwrap();
+    }
+
+    #[test]
+    fn configured_performance_routes_the_first_open_and_sets_worker_budgets() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("configured-performance");
+            let settings = scratch.path("settings.toml");
+            let path = scratch.path("rows.txt");
+            fs::write(&path, "a row\n".repeat(32)).unwrap();
+            fs::write(
+                &settings,
+                "[editor]\ndefault_language = \"rust\"\n[performance]\n\
+                 large_file_threshold_bytes = 128\nsearch_max_file_bytes = 512\n\
+                 window_bytes = 4096\nmax_workers = 2\nmax_pending_jobs = 8\n\
+                 max_queued_bytes = 65536\n",
+            )
+            .unwrap();
+            let window = gtk::Window::new();
+            let (shell, startup) = start_window_at_with_settings(&window, None, Some(settings));
+            assert_eq!(
+                shell.current().unwrap().engine().language(),
+                Some(Language::Rust)
+            );
+            assert_eq!(
+                shell
+                    .actions()
+                    .action_state("set-language")
+                    .and_then(|state| state.get::<String>()),
+                Some("rust".to_owned())
+            );
+            let tab = shell.open_path_routed(&path, None).unwrap();
+            assert!(tab.large_view().is_some(), "first open must use the viewer");
+            shell.present();
+            wait_until("deferred wiring", || startup.is_complete());
+            let performance = shell.performance().unwrap();
+            let policy = performance.policy();
+            assert_eq!(policy.large_view_bytes, 128);
+            assert_eq!(policy.async_open.large_view_bytes, 128);
+            assert_eq!(policy.search_max_file_bytes, 512);
+            assert_eq!(policy.window_bytes, 4096);
+            assert_eq!(policy.job_budget.max_workers, 2);
+            assert_eq!(policy.job_budget.max_pending_jobs, 8);
+            assert_eq!(policy.job_budget.max_queued_bytes, 65_536);
+            window.destroy();
+            pump();
+        });
     }
 
     #[test]
@@ -1123,6 +1240,22 @@ mod tests {
                 .expect("unrelated restored tab kept");
             assert_eq!(restored_other.engine().text(), "other body\n");
             assert_eq!(restored_other.key(), rustpad_session::state::TabKey(2));
+
+            // An edit made before the listeners exist must reach recovery
+            // without a second edit or a graceful quit.
+            let session = shell.session().expect("startup opened a session");
+            let draft_id = startup_tab.draft_id().expect("first-frame edit was queued");
+            wait_until("first-frame edit saved in the recovery journal", || {
+                session
+                    .journal()
+                    .recover()
+                    .unwrap()
+                    .draft(draft_id)
+                    .is_some_and(|draft| {
+                        draft.snapshot.text == "shared original\nunsaved while restoring"
+                    })
+            });
+            assert_eq!(fs::read_to_string(&shared).unwrap(), "shared original\n");
 
             // The corrected tab set and active tab are what the session persists.
             let captured = crate::session::capture_workspace(shell.tabs());

@@ -63,6 +63,17 @@ pub const DEFAULT_MAX_QUEUED_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum number of configured user commands accepted from one file.
 pub const MAX_USER_COMMANDS: usize = 64;
 
+/// Return the normalized font family accepted by the settings file.
+///
+/// The documented 128-character limit counts Unicode scalar values after
+/// trimming surrounding whitespace. Control characters anywhere in the input
+/// are rejected.
+pub fn normalize_font_family(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && trimmed.chars().count() <= 128 && !value.chars().any(char::is_control))
+        .then_some(trimmed)
+}
+
 /// The built-in actions shown on the toolbar when the user has not chosen a
 /// custom list.  A partial or migrated profile falls back to this list, so the
 /// base toolbar stays usable even when the toolbar key is absent.
@@ -237,6 +248,56 @@ pub struct UserCommand {
     pub timeout_ms: u64,
     /// Maximum captured stdout/stderr bytes. Default: `1_048_576`.
     pub max_output_bytes: u64,
+}
+
+impl UserCommand {
+    pub(super) const MAX_TIMEOUT_MS: u64 = 3_600_000;
+    pub(super) const MAX_OUTPUT_BYTES: u64 = 1 << 30;
+
+    pub(super) fn valid_id(value: &str) -> bool {
+        !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+    }
+
+    pub(super) fn valid_label(value: &str) -> bool {
+        !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+    }
+
+    pub(super) fn valid_program(value: &str) -> bool {
+        !value.trim().is_empty() && value.len() <= 4096 && !value.chars().any(char::is_control)
+    }
+
+    pub(super) fn valid_argument(value: &str) -> bool {
+        value.len() <= 64 * 1024 && !value.contains('\0')
+    }
+
+    /// Validate a command entered in Preferences against the settings file limits.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !Self::valid_id(&self.id) {
+            return Err(
+                "Use a nonempty command ID of at most 128 bytes without control characters",
+            );
+        }
+        if !Self::valid_label(&self.label) {
+            return Err(
+                "Use a nonempty command label of at most 256 bytes without control characters",
+            );
+        }
+        if !Self::valid_program(&self.program) {
+            return Err(
+                "Use a nonempty program path of at most 4,096 bytes without control characters",
+            );
+        }
+        if self.args.iter().any(|arg| !Self::valid_argument(arg)) {
+            return Err("Each command argument must be at most 64 KiB and contain no NUL bytes");
+        }
+        if !(1..=Self::MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err("Command timeout must be between 1 and 3,600,000 milliseconds");
+        }
+        if !(1..=Self::MAX_OUTPUT_BYTES).contains(&self.max_output_bytes) {
+            return Err("Command output limit must be between 1 byte and 1 GiB");
+        }
+        Ok(())
+    }
 }
 
 /// Tool-related preferences.

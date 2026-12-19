@@ -443,14 +443,8 @@ pub(crate) fn parse_parsed_document(
         }
 
         if let Some(value) = lookup(appearance_section, root, "font_family", &[]) {
-            match value.as_str() {
-                Some(raw)
-                    if !raw.trim().is_empty()
-                        && raw.len() <= 128
-                        && !raw.chars().any(char::is_control) =>
-                {
-                    appearance.font_family = raw.trim().to_owned();
-                }
+            match value.as_str().and_then(normalize_font_family) {
+                Some(family) => appearance.font_family = family.to_owned(),
                 _ => {
                     had_invalid = true;
                     parser.invalid(
@@ -478,7 +472,16 @@ pub(crate) fn parse_parsed_document(
         );
 
         if let Some(value) = lookup(appearance_section, root, "toolbar_actions", &[]) {
+            let explicitly_empty = value.as_array().is_some_and(toml_edit::Array::is_empty);
             match parse_string_list(value, "appearance.toolbar_actions", &mut parser) {
+                Some(actions) if actions.is_empty() && !explicitly_empty => {
+                    had_invalid = true;
+                    parser.invalid(
+                        "appearance.toolbar_actions",
+                        "expected at least one valid action name; using the built-in toolbar",
+                    );
+                    appearance.toolbar_actions = default_toolbar_actions();
+                }
                 Some(actions) => appearance.toolbar_actions = actions,
                 None => {
                     had_invalid = true;
@@ -769,10 +772,9 @@ fn parse_shortcut_entry(
         return;
     };
     let accelerator = accelerator.trim();
-    if accelerator.len() > 256
-        || accelerator.chars().any(char::is_control)
-        || (!accelerator.is_empty() && accelerator.chars().any(char::is_whitespace))
-    {
+    // Keep shortcut strings suitable for storage. The keymap checks whether
+    // the current editor can bind them and reports conflicts and reservations.
+    if accelerator.len() > 256 || accelerator.chars().any(char::is_control) {
         parser.invalid(
             &format!("keyboard.shortcuts.{action}"),
             "invalid accelerator string; ignoring this override",
@@ -813,7 +815,7 @@ fn parse_user_commands(
         }
         let prefix = format!("tools.commands[{index}]");
         let id = match table.get("id").and_then(Item::as_str) {
-            Some(id) if !id.trim().is_empty() && id.len() <= 128 => id.trim().to_owned(),
+            Some(id) if UserCommand::valid_id(id) => id.trim().to_owned(),
             _ => {
                 parser.invalid(
                     &format!("{prefix}.id"),
@@ -832,13 +834,7 @@ fn parse_user_commands(
         let label = match table.get("label") {
             None => id.clone(),
             Some(item) => match item.as_str() {
-                Some(label)
-                    if !label.trim().is_empty()
-                        && label.len() <= 256
-                        && !label.chars().any(char::is_control) =>
-                {
-                    label.trim().to_owned()
-                }
+                Some(label) if UserCommand::valid_label(label) => label.trim().to_owned(),
                 _ => {
                     parser.invalid(
                         &format!("{prefix}.label"),
@@ -849,13 +845,7 @@ fn parse_user_commands(
             },
         };
         let program = match table.get("program").and_then(Item::as_str) {
-            Some(program)
-                if !program.trim().is_empty()
-                    && program.len() <= 4096
-                    && !program.chars().any(char::is_control) =>
-            {
-                program.to_owned()
-            }
+            Some(program) if UserCommand::valid_program(program) => program.to_owned(),
             _ => {
                 parser.invalid(
                     &format!("{prefix}.program"),
@@ -878,11 +868,7 @@ fn parse_user_commands(
                 let mut invalid = false;
                 for (arg_index, value) in array.iter().enumerate() {
                     match value.as_str() {
-                        Some(arg)
-                            if !arg.chars().any(|ch| ch == '\0') && arg.len() <= 64 * 1024 =>
-                        {
-                            args.push(arg.to_owned());
-                        }
+                        Some(arg) if UserCommand::valid_argument(arg) => args.push(arg.to_owned()),
                         _ => {
                             parser.invalid(
                                 &format!("{prefix}.args[{arg_index}]"),
@@ -902,7 +888,7 @@ fn parse_user_commands(
         let timeout_ms = match table.get("timeout_ms") {
             None => performance.command_timeout_ms,
             Some(item) => match item.as_integer() {
-                Some(raw) if (1..=3_600_000).contains(&raw) => raw as u64,
+                Some(raw) if (1..=UserCommand::MAX_TIMEOUT_MS as i64).contains(&raw) => raw as u64,
                 _ => {
                     parser.invalid(
                         &format!("{prefix}.timeout_ms"),
@@ -918,7 +904,9 @@ fn parse_user_commands(
         let max_output_bytes = match table.get("max_output_bytes") {
             None => performance.max_output_bytes,
             Some(item) => match item.as_integer() {
-                Some(raw) if (1..=(1i64 << 30)).contains(&raw) => raw as u64,
+                Some(raw) if (1..=UserCommand::MAX_OUTPUT_BYTES as i64).contains(&raw) => {
+                    raw as u64
+                }
                 _ => {
                     parser.invalid(
                         &format!("{prefix}.max_output_bytes"),

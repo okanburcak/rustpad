@@ -17,7 +17,7 @@ Direct third-party Rust dependencies in `Cargo.lock` (workspace crates are
 | `sourceview5` / `sourceview5-sys` | 0.9.x | GtkSourceView 5 bindings | MIT |
 | `serde` / `serde_json` | 1.0.x | Extension and manifest JSON messaging | MIT OR Apache-2.0 |
 | `toml_edit` | 0.22.x | Versioned settings parsing/rendering preserving unknown fields | MIT OR Apache-2.0 |
-| `pcre2-sys` | 0.2.x | Raw PCRE2 bindings with match/depth/heap limits | MIT binding; bundled PCRE2 is BSD-3-Clause |
+| `pcre2-sys` | 0.2.x | Raw PCRE2 bindings with match/depth/heap limits | Unlicense OR MIT for the binding; bundled PCRE2 uses BSD-3-Clause |
 | `base64` | 0.22.x | Base64 tool | MIT OR Apache-2.0 |
 | `crc32fast` | 1.5.x | CRC-32 checksum tool | MIT OR Apache-2.0 |
 | `sha2` | 0.10.x | SHA-256 checksum tool | MIT OR Apache-2.0 |
@@ -42,7 +42,7 @@ bundling them:
   together with their GLib, GIO, GObject, Pango, Cairo, GdkPixbuf, HarfBuzz,
   fontconfig and related desktop dependencies. GTK and GtkSourceView are
   distributed under LGPL-2.1-or-later by their upstream projects.
-- **PCRE2** is compiled through `pcre2-sys` (BSD-3-Clause); PCRE2's BSD
+- **PCRE2** is compiled through `pcre2-sys`; PCRE2's BSD
   notice applies to the regex engine.
 - Standard Ubuntu C library/runtime components (glibc, X11/Wayland libraries on
   a desktop session) are supplied by the operating system, not inside the
@@ -59,7 +59,7 @@ bundling them:
   installed GtkSourceView data directory; they are not vendored in this
   repository.
 
-RustPad collects no telemetry and makes no network requests for editing,
-formatting, recovery, log following, preferences, macros, user commands or
-extensions. Only an explicit user command you configure can start an external
-program.
+RustPad runs editing, formatting and recovery locally. Configured commands
+and enabled extensions run with your account’s operating-system permissions,
+including its access to the network. The extension protocol’s capabilities
+control the editor data and operations that RustPad exposes to the extension.

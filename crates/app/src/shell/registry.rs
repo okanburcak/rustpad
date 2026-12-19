@@ -230,6 +230,8 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("search-mark-all", "Mark All", Edit, 8, Binding::None, None),
         spec("search-bookmark-lines", "Bookmark Matching Lines", Edit, 8, Binding::None, None),
         spec("search-clear-marks", "Clear Search Marks", Edit, 8, Binding::None, None),
+        // -- View preferences --
+        spec("syntax-highlighting", "_Syntax Highlighting", View, 0, Shell("<Control><Alt>h"), None),
         // -- Folding --
         spec("fold-toggle", "Toggle _Fold", View, 1, Shell("<Control>period"), None),
         spec("fold-all", "Fold _All", View, 1, Binding::None, None),
@@ -249,6 +251,8 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         spec("zoom-in", "Zoom _In", View, 5, Shell("<Control>plus"), None),
         spec("zoom-out", "Zoom _Out", View, 5, Shell("<Control>minus"), None),
         spec("zoom-reset", "_Reset Zoom", View, 5, Shell("<Control>0"), None),
+        // -- Preferences --
+        spec("preferences", "_Preferences…", Edit, 9, Shell("<Control>comma"), None),
     ];
     // T057: Reopen Closed and recent-file history live in the File menu and
     // share the same registry/action path as every other shell command.
@@ -283,7 +287,7 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         ("url-encode-form", "URL Encode (Form)", 3, "<Control><Alt>y"),
         ("url-decode-component", "URL Decode (URI Component)", 3, "<Control><Alt><Shift>u"),
         ("url-decode-form", "URL Decode (Form)", 3, "<Control><Alt><Shift>y"),
-        ("timestamp-epoch-to-timestamp", "Epoch to _Timestamp", 4, "<Control><Alt>t"),
+        ("timestamp-epoch-to-timestamp", "Epoch to _Timestamp", 4, "<Control><Shift><Alt>c"),
         ("timestamp-timestamp-to-epoch", "Timestamp to _Epoch", 4, "<Control><Alt><Shift>t"),
         ("uuid-insert", "Insert _UUID", 4, "<Control><Alt>g"),
         ("uuid-copy", "_Copy UUID", 4, "<Control><Alt><Shift>g"),
@@ -293,9 +297,9 @@ pub fn builtin_specs() -> Vec<CommandSpec> {
         ("checksum-file-crc32", "CRC-32 of Raw File B_ytes", 5, "<Control><Alt><Shift>j"),
         ("jwt-inspect", "Inspect _JWT (Unverified)", 5, "<Control><Alt>i"),
         ("json-tree", "JSON _Tree", 6, "<Control><Alt>p"),
-        ("diff-tabs", "Compare _Tabs", 6, "<Control><Alt>d"),
+        ("diff-tabs", "Compare _Tabs", 6, "<Control><Shift><Alt>n"),
         ("compare-external", "Compare with _External Change", 6, "<Control><Alt><Shift>d"),
-        ("filter-log", "_Filter Log…", 6, "<Control><Alt>l"),
+        ("filter-log", "_Filter Log…", 6, "<Control><Shift><Alt>l"),
     ] {
         specs.push(spec(action, label, Tools, group, Shell(accel), None));
     }
@@ -514,13 +518,18 @@ pub fn normalize_accel(accel: &str) -> Option<String> {
             out.push_str(name);
         }
     }
-    out.push_str(&rest.to_lowercase());
+    let key = rest.to_lowercase();
+    out.push_str(if key == "enter" { "return" } else { &key });
     Some(out)
 }
 
-/// "Ctrl+Shift+S" style text for tooltips and documentation.
+/// "Ctrl+Shift+S" / "Ctrl+]" / "Ctrl+Page Up" style text for tooltips,
+/// the Shortcuts panel, status messages and documentation. Accepts both GTK
+/// and human-readable accelerator spellings.
 pub fn display_accel(accel: &str) -> String {
-    let Some(normal) = normalize_accel(accel) else {
+    let Some(normal) =
+        crate::keymap::model::parse_accelerator(accel).or_else(|| normalize_accel(accel))
+    else {
         return accel.to_owned();
     };
     let mut parts = Vec::new();
@@ -536,7 +545,8 @@ pub fn display_accel(accel: &str) -> String {
     parts.push(if rest.chars().count() == 1 {
         rest.to_uppercase()
     } else {
-        rest.to_owned()
+        crate::keymap::model::human_key_name(rest)
+            .map_or_else(|| rest.to_owned(), |key| key.into_owned())
     });
     parts.join("+")
 }

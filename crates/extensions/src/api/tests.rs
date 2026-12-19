@@ -21,6 +21,7 @@ enum Behavior {
     Uppercase,
     Proposal(EditProposal),
     WithoutSelection,
+    SelectionOnly(Option<TextRange>),
     Sleep(Duration),
     Wait(mpsc::Sender<()>, Arc<Mutex<mpsc::Receiver<()>>>),
     Fail(String),
@@ -92,12 +93,18 @@ impl ExtensionBackend for MockExtension {
                 proposal: proposal.clone(),
             }),
             Behavior::WithoutSelection => {
+                assert!(request.selection.is_none());
                 let document = request.document.expect("read command sees the document");
                 assert!(
                     document.selection.is_none(),
                     "ungranted selection must be hidden"
                 );
                 assert_eq!(document.text, "hello");
+                Ok(InvokeOutcome::completed())
+            }
+            Behavior::SelectionOnly(expected) => {
+                assert!(request.document.is_none());
+                assert_eq!(&request.selection, expected);
                 Ok(InvokeOutcome::completed())
             }
             Behavior::Wait(started, release) => {
@@ -482,6 +489,49 @@ fn t097_capability_declarations_are_enforced() {
 }
 
 #[test]
+fn selection_only_commands_get_the_range_without_document_content() {
+    let required = caps(&[Capability::SelectionRead]);
+    let command = VersionedCommand::new(READ_COMMAND, 1);
+    let manifest = ExtensionManifest::new(EXTENSION_ID, "Mock", "1.0.0", ProtocolVersion::CURRENT)
+        .with_capabilities(required.clone())
+        .with_command(
+            CommandDescriptor::new(READ_COMMAND, 1, "Inspect selection").requiring(required),
+        );
+    let config = ExtensionHostConfig::new()
+        .opt_in(EXTENSION_ID)
+        .grant(Capability::SelectionRead);
+    let current = snapshot(7, 3, "hello");
+    let (mut host, calls) = start_mock(
+        config.clone(),
+        manifest.clone(),
+        Behavior::SelectionOnly(current.selection),
+    );
+    assert!(matches!(
+        host.invoke(command.clone(), None, json!({}), InvokeOptions::new()),
+        Err(ExtensionError::InvalidSnapshot { .. })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        host.invoke(
+            command.clone(),
+            Some(&current),
+            json!({}),
+            InvokeOptions::new()
+        ),
+        Ok(InvokeOutcome::completed())
+    );
+    let (mut host, _) = start_mock(config, manifest, Behavior::SelectionOnly(None));
+    let current = DocumentSnapshot {
+        selection: None,
+        ..current
+    };
+    assert_eq!(
+        host.invoke(command, Some(&current), json!({}), InvokeOptions::new()),
+        Ok(InvokeOutcome::completed())
+    );
+}
+
+#[test]
 fn t097_stale_document_edits_are_rejected_with_diagnostic() {
     let (mut host, _) = start_mock(
         full_config(),
@@ -808,6 +858,7 @@ fn t097_protocol_messages_round_trip_and_forward_compatible() {
         command: VersionedCommand::new(EDIT_COMMAND, 1),
         timeout_ms: 750,
         document: Some(snapshot(7, 2, "hello").with_read_only(false)),
+        selection: None,
         arguments: json!({"mode": "full", "count": 2}),
     };
     let host_message = HostMessage::Invoke {

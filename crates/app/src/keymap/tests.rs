@@ -10,10 +10,13 @@ use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
+use sourceview5::prelude::BufferExt;
 
+use super::ui::{capture_key_for_shell, uses_default_smart_newline};
 use super::*;
 use crate::ports::gtk_thread;
-use crate::shell::{CommandRegistry, Shell};
+use crate::shell::{display_accel, CommandRegistry, Shell};
+use rustpad_editor::EditorEngine;
 
 fn pump() {
     let context = glib::MainContext::default();
@@ -170,6 +173,110 @@ fn t093_parse_accelerators_and_desktop_reservations() {
         desktop_reservation("<Control><Alt>F2"),
         Some(DesktopReservation::TtySwitch)
     );
+}
+
+#[test]
+fn t103_human_accelerator_labels_and_page_key_spelling() {
+    // Named punctuation keys display the symbols used by the user guides
+    // instead of raw GDK identifiers.
+    for (accel, display) in [
+        ("<Control>bracketright", "Ctrl+]"),
+        ("<Control>bracketleft", "Ctrl+["),
+        ("<Control>slash", "Ctrl+/"),
+        ("<Control>period", "Ctrl+."),
+        ("<Control>plus", "Ctrl++"),
+        ("<Control>minus", "Ctrl+-"),
+        ("<Control>comma", "Ctrl+,"),
+        ("<Control>space", "Ctrl+Space"),
+        ("<Control>page_up", "Ctrl+Page Up"),
+        ("<Control>page_down", "Ctrl+Page Down"),
+        ("<Control>kp_page_up", "Ctrl+KP Page Up"),
+        ("<Control>kp_page_down", "Ctrl+KP Page Down"),
+    ] {
+        assert_eq!(display_accel(accel), display, "{accel}");
+        assert_eq!(display_accel(display), display, "{display}");
+        assert_eq!(parse_accelerator(display).as_deref(), Some(accel));
+    }
+
+    // The documented human-readable Page Up/Page Down spellings parse to the
+    // same canonical accelerators as the GDK underscore forms and stay
+    // classified as desktop workspace switches.
+    assert_eq!(
+        parse_accelerator("Ctrl+Alt+Page Up").as_deref(),
+        Some("<Control><Alt>page_up")
+    );
+    assert_eq!(
+        parse_accelerator("Ctrl+Alt+Page Down").as_deref(),
+        Some("<Control><Alt>page_down")
+    );
+    assert_eq!(
+        parse_accelerator("Ctrl+Alt+Page_Up").as_deref(),
+        Some("<Control><Alt>page_up")
+    );
+    for input in ["Ctrl+Alt+Page Up", "Ctrl+Alt+Page Down"] {
+        assert_eq!(
+            desktop_reservation(input),
+            Some(DesktopReservation::WorkspaceSwitch),
+            "{input}"
+        );
+    }
+
+    let registry = CommandRegistry::with_builtin();
+    assert_eq!(
+        registry.spec("indent").unwrap().tooltip(),
+        "Indent (Ctrl+])"
+    );
+    assert_eq!(
+        registry.spec("outdent").unwrap().tooltip(),
+        "Outdent (Ctrl+[)"
+    );
+    assert_eq!(
+        registry.spec("toggle-comment").unwrap().tooltip(),
+        "Toggle Comment (Ctrl+/)"
+    );
+    assert_eq!(
+        registry.spec("fold-toggle").unwrap().tooltip(),
+        "Toggle Fold (Ctrl+.)"
+    );
+    assert_eq!(
+        registry.spec("zoom-in").unwrap().tooltip(),
+        "Zoom In (Ctrl++)"
+    );
+    assert_eq!(
+        registry.spec("zoom-out").unwrap().tooltip(),
+        "Zoom Out (Ctrl+-)"
+    );
+    assert_eq!(
+        registry.spec("preferences").unwrap().tooltip(),
+        "Preferences… (Ctrl+,)"
+    );
+
+    let mut keymap = Keymap::from_registry(&registry);
+    let entry = keymap.entry("indent").unwrap();
+    assert_eq!(entry.display_accelerator().as_deref(), Some("Ctrl+]"));
+    let entry = keymap.entry("preferences").unwrap();
+    assert_eq!(entry.display_accelerator().as_deref(), Some("Ctrl+,"));
+
+    let rejected = keymap.rebind("open", "Ctrl+Alt+Page Up").unwrap_err();
+    match &rejected {
+        KeymapError::DesktopReserved {
+            accelerator,
+            reservation,
+        } => {
+            assert_eq!(accelerator, "<Control><Alt>page_up");
+            assert_eq!(*reservation, DesktopReservation::WorkspaceSwitch);
+        }
+        other => panic!("expected desktop reservation, got {other:?}"),
+    }
+    assert!(
+        rejected.to_string().contains("reserved by the desktop"),
+        "{rejected}"
+    );
+    assert!(
+        rejected.to_string().contains("Ctrl+Alt+Page Up"),
+        "{rejected}"
+    );
+    assert_eq!(keymap.binding("open").as_deref(), Some("<Control>o"));
 }
 
 #[test]
@@ -905,6 +1012,652 @@ fn t093_live_preview_is_reversible_without_touching_store() {
         assert!(has_shortcut(&shell, "<Control>s"));
         assert!(!has_shortcut(&shell, "<Control><Shift>k"));
         assert!(store.entries().is_empty());
+        window.destroy();
+    });
+}
+
+#[test]
+fn t093_live_changed_native_chords_release_old_gtk_bindings() {
+    gtk_thread::run(|| {
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        crate::wiring::editing::install_editing(&shell);
+        let store = Rc::new(MemoryKeymapStore::new());
+        let store_dyn: Rc<dyn KeymapStore> = store.clone();
+        let ui = install(&shell, Some(store_dyn));
+        shell.present();
+        pump();
+
+        let z = gdk::Key::from_name("z").expect("z key");
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let none = gdk::ModifierType::empty();
+
+        let tab = shell.current().unwrap();
+        let view = tab.engine().view().clone();
+        assert!(view.is_focus(), "editor owns keyboard focus");
+
+        // Fresh profile: native GTK text-view chords stay with the view.
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(
+            capture_key_for_shell(&shell, gdk::Key::Return, none),
+            glib::Propagation::Proceed
+        );
+
+        // Clearing Undo must stop the old native Ctrl+Z before GtkTextView
+        // sees it, and labels/tooltips/store must all show it as cleared.
+        let undo_calls = counting_handler(&shell, "undo");
+        ui.clear("undo").unwrap();
+        assert_eq!(ui.binding("undo"), None);
+        assert_eq!(menu_accel(&shell, "undo"), Some(None));
+        assert_eq!(toolbar_tooltip(&shell, "undo").as_deref(), Some("Undo"));
+        assert!(!has_shortcut(&shell, "<Control>z"));
+        assert_eq!(store.stored("undo").as_deref(), Some(""));
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Stop
+        );
+        assert_eq!(undo_calls.get(), 0);
+
+        // Non-editor inputs keep normal GTK text editing even while the
+        // native editor chord is cleared.
+        let entry = gtk::Entry::new();
+        shell.add_panel(&entry);
+        assert!(entry.grab_focus());
+        pump();
+        let focused = gtk::prelude::GtkWindowExt::focus(&window).unwrap();
+        assert!(
+            focused == *entry.upcast_ref::<gtk::Widget>() || focused.is_ancestor(&entry),
+            "panel entry owns keyboard focus"
+        );
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(
+            capture_key_for_shell(&shell, gdk::Key::Return, none),
+            glib::Propagation::Proceed
+        );
+        shell.focus_editor();
+        pump();
+        assert!(view.is_focus(), "focus returned to the editor");
+
+        // Assigning the freed chord to another action leaves the old native
+        // Undo out of the path and dispatches only the new owner.
+        let new_tab_calls = counting_handler(&shell, "new-tab");
+        ui.rebind("new-tab", "Ctrl+Z").unwrap();
+        assert_eq!(
+            menu_accel(&shell, "new-tab"),
+            Some(Some("<Control>z".to_owned()))
+        );
+        assert_eq!(
+            toolbar_tooltip(&shell, "new-tab").as_deref(),
+            Some("New (Ctrl+Z)")
+        );
+        assert!(has_shortcut(&shell, "<Control>z"));
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Proceed
+        );
+        assert!(press(&shell, "<Control>z"));
+        assert_eq!(new_tab_calls.get(), 1);
+        assert_eq!(undo_calls.get(), 0);
+
+        // Reset restores the untouched GTK default; rebinding Undo moves its
+        // action to the new shell shortcut and consumes old Ctrl+Z.
+        ui.reset_all().unwrap();
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(store.stored("undo"), None);
+        assert_eq!(store.stored("new-tab"), None);
+        let change = ui.rebind("undo", "Ctrl+Shift+U").unwrap();
+        assert_eq!(change.current.as_deref(), Some("<Control><Shift>u"));
+        assert_eq!(store.stored("undo").as_deref(), Some("<Control><Shift>u"));
+        assert_eq!(
+            menu_accel(&shell, "undo"),
+            Some(Some("<Control><Shift>u".to_owned()))
+        );
+        assert_eq!(
+            toolbar_tooltip(&shell, "undo").as_deref(),
+            Some("Undo (Ctrl+Shift+U)")
+        );
+        assert!(!has_shortcut(&shell, "<Control>z"));
+        assert!(has_shortcut(&shell, "<Control><Shift>u"));
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Stop
+        );
+        assert!(press(&shell, "<Control><Shift>u"));
+        assert_eq!(undo_calls.get(), 1);
+
+        // Preview and revert update the native chord guard reversibly.
+        let preview = ui.snapshot().preview_reset("undo").unwrap();
+        ui.preview(&preview);
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Proceed
+        );
+        assert!(!has_shortcut(&shell, "<Control>z"));
+        assert!(!has_shortcut(&shell, "<Control><Shift>u"));
+        assert_eq!(
+            menu_accel(&shell, "undo"),
+            Some(Some("<Control>z".to_owned()))
+        );
+        assert_eq!(ui.binding("undo").as_deref(), Some("<Control><Shift>u"));
+        ui.revert_preview();
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Stop
+        );
+        assert!(has_shortcut(&shell, "<Control><Shift>u"));
+        assert!(!has_shortcut(&shell, "<Control>z"));
+
+        // After a clear or rebind, the view leaves Return to ordinary editing.
+        ui.reset_all().unwrap();
+        assert!(uses_default_smart_newline(&window));
+        assert_eq!(
+            capture_key_for_shell(&shell, gdk::Key::Return, none),
+            glib::Propagation::Proceed
+        );
+        ui.clear("smart-newline").unwrap();
+        assert_eq!(ui.binding("smart-newline"), None);
+        assert_eq!(menu_accel(&shell, "smart-newline"), Some(None));
+        assert!(!uses_default_smart_newline(&window));
+        assert_eq!(
+            capture_key_for_shell(&shell, gdk::Key::Return, none),
+            glib::Propagation::Proceed
+        );
+        ui.rebind("smart-newline", "Ctrl+Shift+J").unwrap();
+        assert_eq!(
+            menu_accel(&shell, "smart-newline"),
+            Some(Some("<Control><Shift>j".to_owned()))
+        );
+        assert!(has_shortcut(&shell, "<Control><Shift>j"));
+        assert!(!uses_default_smart_newline(&window));
+        assert_eq!(
+            capture_key_for_shell(&shell, gdk::Key::Return, none),
+            glib::Propagation::Proceed
+        );
+        let tab = shell.current().unwrap();
+        tab.engine().load("fn main() {");
+        let end = tab.engine().text().len();
+        tab.engine().select(end..end).unwrap();
+        assert!(press(&shell, "<Control><Shift>j"));
+        pump();
+        assert_eq!(tab.engine().text(), "fn main() {\n    \n}");
+
+        window.destroy();
+    });
+}
+
+#[test]
+fn t093_live_existing_profile_native_overrides_capture_old_chords() {
+    gtk_thread::run(|| {
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let store = Rc::new(MemoryKeymapStore::with_entries([
+            ("undo", ""),
+            ("smart-newline", "Ctrl+Shift+J"),
+        ]));
+        let store_dyn: Rc<dyn KeymapStore> = store.clone();
+        let ui = install(&shell, Some(store_dyn));
+        shell.present();
+        pump();
+
+        let z = gdk::Key::from_name("z").expect("z key");
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let none = gdk::ModifierType::empty();
+        assert_eq!(ui.binding("undo"), None);
+        assert_eq!(
+            ui.binding("smart-newline").as_deref(),
+            Some("<Control><Shift>j")
+        );
+        assert!(!has_shortcut(&shell, "<Control>z"));
+        assert!(has_shortcut(&shell, "<Control><Shift>j"));
+        assert_eq!(menu_accel(&shell, "undo"), Some(None));
+        assert_eq!(
+            menu_accel(&shell, "smart-newline"),
+            Some(Some("<Control><Shift>j".to_owned()))
+        );
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Stop
+        );
+        assert_eq!(
+            capture_key_for_shell(&shell, gdk::Key::Return, none),
+            glib::Propagation::Proceed
+        );
+        assert!(!uses_default_smart_newline(&window));
+
+        // Resetting one native action restores only its own GTK chord.
+        ui.reset("undo").unwrap();
+        assert_eq!(
+            capture_key_for_shell(&shell, z, ctrl),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(
+            capture_key_for_shell(&shell, gdk::Key::Return, none),
+            glib::Propagation::Proceed
+        );
+        assert!(!uses_default_smart_newline(&window));
+        assert!(!has_shortcut(&shell, "<Control>z"));
+        assert_eq!(
+            menu_accel(&shell, "undo"),
+            Some(Some("<Control>z".to_owned()))
+        );
+        assert!(has_shortcut(&shell, "<Control><Shift>j"));
+        window.destroy();
+    });
+}
+
+#[test]
+fn t093_registry_direct_actions_and_non_reserved_tool_defaults() {
+    let registry = CommandRegistry::with_builtin();
+    for (action, label, accel) in [
+        (
+            "syntax-highlighting",
+            "Syntax Highlighting",
+            "<Control><Alt>h",
+        ),
+        ("preferences", "Preferences…", "<Control>comma"),
+    ] {
+        let spec = registry.spec(action).unwrap();
+        assert_eq!(spec.label.trim_start_matches('_'), label);
+        assert_eq!(spec.binding.accelerator(), Some(accel));
+        assert_eq!(spec.binding, crate::shell::Binding::Shell(accel));
+    }
+
+    let keymap = Keymap::from_registry(&registry);
+    for (action, label, accel) in [
+        (
+            "syntax-highlighting",
+            "Syntax Highlighting",
+            "<Control><Alt>h",
+        ),
+        ("preferences", "Preferences…", "<Control>comma"),
+    ] {
+        let entry = keymap.entry(action).unwrap();
+        assert_eq!(entry.label, label);
+        assert_eq!(entry.default_accelerator.as_deref(), Some(accel));
+        assert_eq!(entry.accelerator.as_deref(), Some(accel));
+        assert!(!entry.default_native);
+    }
+    for (action, owner, owner_label) in [
+        ("open", "syntax-highlighting", "Syntax Highlighting"),
+        ("save", "preferences", "Preferences…"),
+    ] {
+        let accel = keymap.binding(owner).unwrap();
+        match keymap.check_binding(Some(action), &accel) {
+            Err(KeymapError::Conflict {
+                owner_action,
+                owner_label: label,
+                ..
+            }) => {
+                assert_eq!(owner_action, owner);
+                assert_eq!(label, owner_label);
+            }
+            other => panic!("expected conflict for {action} -> {accel}, got {other:?}"),
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for (action, accel) in registry.shell_accelerators() {
+        let normalized = crate::shell::normalize_accel(accel).unwrap();
+        assert!(
+            seen.insert(normalized.clone()),
+            "duplicate shortcut for {action}"
+        );
+        assert_eq!(
+            desktop_reservation(&normalized),
+            None,
+            "{action} uses desktop-reserved {normalized}"
+        );
+    }
+    for old in ["<Control><Alt>t", "<Control><Alt>d", "<Control><Alt>l"] {
+        assert!(registry.resolve(old).is_none(), "{old} should be unused");
+    }
+    for (action, accel) in [
+        ("timestamp-epoch-to-timestamp", "<Control><Shift><Alt>c"),
+        ("diff-tabs", "<Control><Shift><Alt>n"),
+        ("filter-log", "<Control><Shift><Alt>l"),
+    ] {
+        assert_eq!(
+            registry.spec(action).unwrap().binding.accelerator(),
+            Some(accel),
+            "{action}"
+        );
+        assert_eq!(desktop_reservation(accel), None, "{action}");
+    }
+}
+
+#[test]
+fn t093_profile_overrides_and_reset_keep_viable_tool_defaults() {
+    let registry = CommandRegistry::with_builtin();
+    let mut keymap = Keymap::from_registry(&registry);
+    let defaults = [
+        ("timestamp-epoch-to-timestamp", "<Control><Shift><Alt>c"),
+        ("diff-tabs", "<Control><Shift><Alt>n"),
+        ("filter-log", "<Control><Shift><Alt>l"),
+    ];
+    for (action, accel) in defaults {
+        assert_eq!(keymap.binding(action).as_deref(), Some(accel), "{action}");
+        assert_eq!(desktop_reservation(accel), None, "{action}");
+    }
+
+    let store = MemoryKeymapStore::with_entries([
+        ("timestamp-epoch-to-timestamp", "<Control><Alt>t"),
+        ("diff-tabs", "<Control><Alt><Shift>x"),
+        ("filter-log", ""),
+        ("syntax-highlighting", "Ctrl+Shift+Alt+H"),
+        ("preferences", "Ctrl+Banana"),
+        ("open", "Ctrl+Comma"),
+    ]);
+    keymap.load_from(&store).unwrap();
+
+    // The old reserved historical chord is ignored; the viable default stays.
+    assert_eq!(
+        keymap.binding("timestamp-epoch-to-timestamp").as_deref(),
+        Some(defaults[0].1)
+    );
+    assert!(keymap.notices().iter().any(|notice| {
+        notice.action == "timestamp-epoch-to-timestamp"
+            && notice.message.contains("reserved by the desktop")
+    }));
+    // A valid explicit override and an explicit clear are preserved.
+    assert_eq!(
+        keymap.binding("diff-tabs").as_deref(),
+        Some("<Control><Shift><Alt>x")
+    );
+    assert!(keymap.is_modified("diff-tabs"));
+    assert_eq!(keymap.binding("filter-log"), None);
+    assert!(keymap.entry("filter-log").unwrap().cleared);
+    assert_eq!(
+        keymap.binding("syntax-highlighting").as_deref(),
+        Some("<Control><Shift><Alt>h")
+    );
+    // Invalid and conflicting saved overrides keep their built-in defaults.
+    assert_eq!(
+        keymap.binding("preferences").as_deref(),
+        Some("<Control>comma")
+    );
+    assert!(keymap.notices().iter().any(|notice| {
+        notice.action == "preferences" && notice.message.contains("not a valid keyboard shortcut")
+    }));
+    assert_eq!(keymap.binding("open").as_deref(), Some("<Control>o"));
+    assert!(keymap
+        .notices()
+        .iter()
+        .any(|notice| { notice.action == "open" && notice.message.contains("Preferences") }));
+
+    keymap.reset("diff-tabs").unwrap();
+    assert_eq!(keymap.binding("diff-tabs").as_deref(), Some(defaults[1].1));
+    assert!(!keymap.is_modified("diff-tabs"));
+
+    keymap.reset_all();
+    for (action, accel) in defaults {
+        assert_eq!(keymap.binding(action).as_deref(), Some(accel), "{action}");
+        assert!(!keymap.is_modified(action), "{action}");
+    }
+    assert_eq!(
+        keymap.binding("syntax-highlighting").as_deref(),
+        Some("<Control><Alt>h")
+    );
+    assert_eq!(
+        keymap.binding("preferences").as_deref(),
+        Some("<Control>comma")
+    );
+    assert!(keymap.stored_overrides().is_empty());
+}
+
+#[test]
+fn t093_named_gdk_keys_resolve_to_real_gtk_triggers() {
+    gtk_thread::run(|| {
+        let named = [
+            ("Return", "return"),
+            ("Enter", "return"),
+            ("Tab", "tab"),
+            ("space", "space"),
+            ("Up", "up"),
+            ("Down", "down"),
+            ("Left", "left"),
+            ("Right", "right"),
+            ("Home", "home"),
+            ("End", "end"),
+            ("Page_Up", "page_up"),
+            ("Page_Down", "page_down"),
+            ("Delete", "delete"),
+            ("BackSpace", "backspace"),
+            ("Escape", "escape"),
+            ("Insert", "insert"),
+            ("Print", "print"),
+            ("Menu", "menu"),
+            ("bracketleft", "bracketleft"),
+            ("bracketright", "bracketright"),
+            ("slash", "slash"),
+            ("backslash", "backslash"),
+            ("period", "period"),
+            ("comma", "comma"),
+            ("minus", "minus"),
+            ("plus", "plus"),
+            ("equal", "equal"),
+            ("semicolon", "semicolon"),
+            ("apostrophe", "apostrophe"),
+            ("grave", "grave"),
+            ("KP_Enter", "kp_enter"),
+            ("KP_Delete", "kp_delete"),
+            ("KP_Home", "kp_home"),
+            ("KP_End", "kp_end"),
+            ("KP_Page_Up", "kp_page_up"),
+            ("KP_Page_Down", "kp_page_down"),
+            ("KP_Up", "kp_up"),
+            ("KP_Down", "kp_down"),
+            ("KP_Left", "kp_left"),
+            ("KP_Right", "kp_right"),
+            ("Pause", "pause"),
+            ("Scroll_Lock", "scroll_lock"),
+            ("Caps_Lock", "caps_lock"),
+            ("Num_Lock", "num_lock"),
+            ("F1", "f1"),
+            ("F12", "f12"),
+            ("F35", "f35"),
+        ];
+        assert!(parse_accelerator("Ctrl+F36").is_none());
+        assert!(parse_accelerator("Ctrl+F0").is_none());
+        for (input, canonical) in named {
+            assert_eq!(
+                parse_accelerator(input).as_deref(),
+                Some(canonical),
+                "{input}"
+            );
+            let chord = parse_accelerator(&format!("Ctrl+{input}")).unwrap();
+            assert_eq!(chord, format!("<Control>{canonical}"), "{input}");
+            let trigger = crate::shell::window::shortcut_trigger(&chord)
+                .unwrap_or_else(|| panic!("missing GTK trigger for {input} ({chord})"));
+            assert!(!trigger.to_str().is_empty(), "{input}");
+        }
+    });
+}
+
+#[test]
+fn t093_live_named_gdk_keys_rebind_and_trigger_actions() {
+    gtk_thread::run(|| {
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let store = Rc::new(MemoryKeymapStore::new());
+        let store_dyn: Rc<dyn KeymapStore> = store.clone();
+        let ui = install(&shell, Some(store_dyn));
+        let finds = counting_handler(&shell, "find");
+        for (input, canonical, trigger, display) in [
+            (
+                "Ctrl+BackSpace",
+                "<Control>backspace",
+                "<Control>BackSpace",
+                "Ctrl+BackSpace",
+            ),
+            (
+                "Ctrl+Page_Up",
+                "<Control>page_up",
+                "<Control>Page_Up",
+                "Ctrl+Page Up",
+            ),
+            (
+                "Ctrl+Page Up",
+                "<Control>page_up",
+                "<Control>Page_Up",
+                "Ctrl+Page Up",
+            ),
+            (
+                "Ctrl+KP_Enter",
+                "<Control>kp_enter",
+                "<Control>KP_Enter",
+                "Ctrl+KP_Enter",
+            ),
+        ] {
+            ui.rebind("find", input).unwrap();
+            assert_eq!(ui.binding("find").as_deref(), Some(canonical), "{input}");
+            assert!(has_shortcut(&shell, trigger), "{trigger}");
+            assert_eq!(menu_accel(&shell, "find"), Some(Some(trigger.to_owned())));
+            assert_eq!(
+                ui.entry("find").unwrap().display_accelerator().as_deref(),
+                Some(display)
+            );
+            let before = finds.get();
+            assert!(press(&shell, trigger), "{trigger}");
+            assert_eq!(finds.get(), before + 1, "{trigger}");
+        }
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        assert_eq!(
+            accelerator_from_key_event(gdk::Key::BackSpace, ctrl).as_deref(),
+            Some("<Control>backspace")
+        );
+        assert_eq!(
+            accelerator_from_key_event(gdk::Key::Page_Up, ctrl).as_deref(),
+            Some("<Control>page_up")
+        );
+        assert_eq!(
+            accelerator_from_key_event(gdk::Key::KP_Enter, ctrl).as_deref(),
+            Some("<Control>kp_enter")
+        );
+        window.destroy();
+    });
+}
+
+#[test]
+fn t093_live_direct_actions_follow_keymap_metadata_and_behavior() {
+    gtk_thread::run(|| {
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        crate::wiring::core::install_wiring(&shell);
+        let wiring = crate::wiring::preferences::install_with_settings(
+            &shell,
+            rustpad_settings::config::Settings::default(),
+        );
+        shell.present();
+        pump();
+        let ui = wiring.keymap_ui();
+
+        for (action, label, accel, display) in [
+            (
+                "syntax-highlighting",
+                "Syntax Highlighting",
+                "<Control><Alt>h",
+                "Ctrl+Alt+H",
+            ),
+            ("preferences", "Preferences…", "<Control>comma", "Ctrl+,"),
+        ] {
+            let entry = ui.entry(action).unwrap();
+            assert_eq!(entry.label, label);
+            assert_eq!(entry.default_accelerator.as_deref(), Some(accel));
+            assert_eq!(entry.accelerator.as_deref(), Some(accel));
+            assert_eq!(entry.display_accelerator().as_deref(), Some(display));
+            assert_eq!(menu_accel(&shell, action), Some(Some(accel.to_owned())));
+            assert!(has_shortcut(&shell, accel));
+        }
+
+        // Conflicts are detected against the existing stateful/direct actions.
+        let syntax_conflict = ui.rebind("open", "Ctrl+Alt+H").unwrap_err();
+        assert!(matches!(
+            syntax_conflict,
+            KeymapError::Conflict { ref owner_action, ref owner_label, .. }
+                if owner_action == "syntax-highlighting" && owner_label == "Syntax Highlighting"
+        ));
+        let preferences_conflict = ui.rebind("save", "Ctrl+Comma").unwrap_err();
+        assert!(matches!(
+            preferences_conflict,
+            KeymapError::Conflict { ref owner_action, ref owner_label, .. }
+                if owner_action == "preferences" && owner_label == "Preferences…"
+        ));
+
+        // The stateful syntax toggle still changes editor state and the direct
+        // preferences action still opens the dialog through the same shortcut.
+        let tab = shell.current().unwrap();
+        assert!(tab.engine().buffer().is_highlight_syntax());
+        assert!(press(&shell, "<Control><Alt>h"));
+        assert!(!tab.engine().buffer().is_highlight_syntax());
+        assert!(press(&shell, "<Control><Alt>h"));
+        assert!(tab.engine().buffer().is_highlight_syntax());
+        assert!(press(&shell, "<Control>comma"));
+        pump();
+        assert!(wiring.dialog().is_some());
+        if let Some(dialog) = wiring.dialog() {
+            dialog.cancel_and_close();
+        }
+        pump();
+
+        wiring
+            .rebind_shortcut("syntax-highlighting", "Ctrl+Shift+Alt+H")
+            .unwrap();
+        assert_eq!(
+            menu_accel(&shell, "syntax-highlighting"),
+            Some(Some("<Control><Shift><Alt>h".to_owned()))
+        );
+        assert!(!has_shortcut(&shell, "<Control><Alt>h"));
+        assert!(has_shortcut(&shell, "<Control><Shift><Alt>h"));
+        assert!(press(&shell, "<Control><Shift><Alt>h"));
+        pump();
+        assert!(!tab.engine().buffer().is_highlight_syntax());
+
+        wiring
+            .rebind_shortcut("preferences", "Ctrl+Shift+Alt+P")
+            .unwrap();
+        assert_eq!(
+            menu_accel(&shell, "preferences"),
+            Some(Some("<Control><Shift><Alt>p".to_owned()))
+        );
+        assert!(!has_shortcut(&shell, "<Control>comma"));
+        assert!(has_shortcut(&shell, "<Control><Shift><Alt>p"));
+        assert!(press(&shell, "<Control><Shift><Alt>p"));
+        pump();
+        assert!(wiring.dialog().is_some());
+        if let Some(dialog) = wiring.dialog() {
+            dialog.cancel_and_close();
+        }
+        pump();
+
+        wiring.clear_shortcut("syntax-highlighting").unwrap();
+        assert_eq!(menu_accel(&shell, "syntax-highlighting"), Some(None));
+        assert!(!has_shortcut(&shell, "<Control><Shift><Alt>h"));
+        wiring.reset_shortcut("syntax-highlighting").unwrap();
+        assert_eq!(
+            menu_accel(&shell, "syntax-highlighting"),
+            Some(Some("<Control><Alt>h".to_owned()))
+        );
+        assert!(has_shortcut(&shell, "<Control><Alt>h"));
+        wiring.reset_shortcut("preferences").unwrap();
+        assert_eq!(
+            wiring.shortcut_binding("preferences").as_deref(),
+            Some("<Control>comma")
+        );
+        assert_eq!(
+            menu_accel(&shell, "preferences"),
+            Some(Some("<Control>comma".to_owned()))
+        );
+        assert!(has_shortcut(&shell, "<Control>comma"));
+
         window.destroy();
     });
 }

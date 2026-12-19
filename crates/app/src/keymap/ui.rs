@@ -5,6 +5,10 @@
 //!
 //! * the window's `GtkShortcutController` is updated in place (foreign
 //!   shortcuts added by other wiring, such as syntax highlighting, are kept);
+//! * old chords of explicitly cleared or rebound native text-view actions are
+//!   guarded in a capture-phase window key controller, only while a normal
+//!   editor view has focus, so GtkTextView and Smart Newline cannot keep
+//!   acting on a chord the keymap no longer assigns to them;
 //! * menu accelerator labels are refreshed while preserving dynamic submenus
 //!   such as View > Language and the panel menu;
 //! * toolbar tooltips and the status area show the same effective bindings.
@@ -15,7 +19,7 @@
 //! settings store and are reported both in the panel and the shell status bar.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 
 use gtk::gdk;
@@ -253,8 +257,152 @@ fn notices_text(notices: &[KeymapNotice]) -> String {
 /// Apply a keymap to the real shell controls.
 pub fn apply_to_shell(shell: &Shell, keymap: &Keymap) {
     apply_shortcuts(shell, keymap);
+    apply_native_key_capture(shell, keymap);
     refresh_menu(shell, keymap);
     refresh_toolbar(shell, keymap);
+}
+
+/// State for the early window-level guard over changed native text bindings.
+#[derive(Clone, Debug, Default)]
+struct NativeCaptureState {
+    /// Old native chords without a new owner in the shell shortcut controller.
+    unassigned: BTreeSet<String>,
+    smart_newline_changed: bool,
+}
+
+thread_local! {
+    /// One guard state per live shell window. The controller is installed once
+    /// and updated in place for previews, reloads and resets.
+    static NATIVE_KEY_CAPTURES: RefCell<HashMap<usize, Rc<RefCell<NativeCaptureState>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn native_capture_state(keymap: &Keymap) -> NativeCaptureState {
+    let entries = keymap.entries();
+    let mut state = NativeCaptureState::default();
+    for entry in &entries {
+        if !entry.default_native || !entry.modified {
+            continue;
+        }
+        if entry.action == "smart-newline" {
+            // Return can still insert a plain newline when it has no new owner.
+            state.smart_newline_changed = true;
+            continue;
+        }
+        let Some(old) = entry.default_accelerator.as_deref() else {
+            continue;
+        };
+        if entry.accelerator.as_deref() == Some(old) {
+            continue;
+        }
+        // Mirror apply_shortcuts: default native bindings stay owned by GTK,
+        // while every other enabled binding is registered on the shell
+        // shortcut controller and consumes its chord on the way to the view.
+        let owned_by_shell = entries.iter().any(|candidate| {
+            candidate.accelerator.as_deref() == Some(old)
+                && !(candidate.default_native && !candidate.modified)
+        });
+        if !owned_by_shell {
+            state.unassigned.insert(old.to_owned());
+        }
+    }
+    state
+}
+
+fn apply_native_key_capture(shell: &Shell, keymap: &Keymap) {
+    let window = shell.window();
+    let key = window.as_ptr() as usize;
+    let next = native_capture_state(keymap);
+    let installed = NATIVE_KEY_CAPTURES.with(|captures| {
+        let mut captures = captures.borrow_mut();
+        if let Some(state) = captures.get(&key) {
+            *state.borrow_mut() = next;
+            return None;
+        }
+        let state = Rc::new(RefCell::new(next));
+        captures.insert(key, state.clone());
+        Some(state)
+    });
+    let Some(state) = installed else {
+        return;
+    };
+
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let window_weak = window.downgrade();
+    keys.connect_key_pressed(move |_, keyval, _, modifiers| {
+        let Some(window) = window_weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        let state = state.borrow();
+        changed_native_key(&window, &state, keyval, modifiers)
+    });
+    window.add_controller(keys);
+    window.connect_destroy(move |_| {
+        NATIVE_KEY_CAPTURES.with(|captures| {
+            captures.borrow_mut().remove(&key);
+        });
+    });
+}
+
+fn editor_view_has_focus(window: &gtk::Window) -> bool {
+    let Some(widget) = gtk::prelude::GtkWindowExt::focus(window) else {
+        return false;
+    };
+    if widget.downcast_ref::<sourceview5::View>().is_some() {
+        return true;
+    }
+    let mut parent = widget.parent();
+    while let Some(current) = parent {
+        if current.downcast_ref::<sourceview5::View>().is_some() {
+            return true;
+        }
+        parent = current.parent();
+    }
+    false
+}
+
+pub(crate) fn uses_default_smart_newline(window: &gtk::Window) -> bool {
+    let key = window.as_ptr() as usize;
+    NATIVE_KEY_CAPTURES.with(|captures| {
+        captures
+            .borrow()
+            .get(&key)
+            .is_none_or(|state| !state.borrow().smart_newline_changed)
+    })
+}
+
+fn changed_native_key(
+    window: &gtk::Window,
+    state: &NativeCaptureState,
+    keyval: gdk::Key,
+    modifiers: gdk::ModifierType,
+) -> glib::Propagation {
+    if state.unassigned.is_empty() || !editor_view_has_focus(window) {
+        return glib::Propagation::Proceed;
+    }
+    let Some(accel) = accelerator_from_key_event(keyval, modifiers) else {
+        return glib::Propagation::Proceed;
+    };
+    if state.unassigned.contains(&accel) {
+        glib::Propagation::Stop
+    } else {
+        glib::Propagation::Proceed
+    }
+}
+
+#[cfg(test)]
+pub(super) fn capture_key_for_shell(
+    shell: &Shell,
+    keyval: gdk::Key,
+    modifiers: gdk::ModifierType,
+) -> glib::Propagation {
+    let key = shell.window().as_ptr() as usize;
+    let state = NATIVE_KEY_CAPTURES.with(|captures| captures.borrow().get(&key).cloned());
+    match state {
+        Some(state) => changed_native_key(shell.window(), &state.borrow(), keyval, modifiers),
+        None => glib::Propagation::Proceed,
+    }
 }
 
 fn apply_shortcuts(shell: &Shell, keymap: &Keymap) {
@@ -288,7 +436,8 @@ fn apply_shortcuts(shell: &Shell, keymap: &Keymap) {
             continue;
         };
         // Native defaults stay owned by GtkTextView. Once customised, the new
-        // binding is registered by the shell as an ordinary command shortcut.
+        // binding is registered by the shell as an ordinary command shortcut;
+        // the window capture guard suppresses the old native chord.
         if entry.default_native && !entry.modified {
             continue;
         }
@@ -411,7 +560,10 @@ fn read_menu(model: &gio::MenuModel, keymap: &Keymap) -> MenuSpec {
         if let Some(action_name) = &action {
             if let Some(action) = action_name.strip_prefix("win.") {
                 if let Some(entry) = keymap.entry(action) {
-                    accel = entry.accelerator;
+                    accel = entry
+                        .accelerator
+                        .as_deref()
+                        .and_then(super::model::gtk_accelerator);
                 }
             }
         }
@@ -515,61 +667,22 @@ pub fn accelerator_from_key_event(keyval: gdk::Key, state: gdk::ModifierType) ->
 }
 
 fn key_name(keyval: gdk::Key) -> Option<String> {
-    use gdk::Key;
-    let special = match keyval {
-        Key::Return | Key::KP_Enter | Key::ISO_Enter => Some("return"),
-        Key::Tab => Some("tab"),
-        Key::BackSpace => Some("backspace"),
-        Key::Delete | Key::KP_Delete => Some("delete"),
-        Key::Escape => Some("escape"),
-        Key::Up | Key::KP_Up => Some("up"),
-        Key::Down | Key::KP_Down => Some("down"),
-        Key::Left => Some("left"),
-        Key::Right => Some("right"),
-        Key::Home => Some("home"),
-        Key::End => Some("end"),
-        Key::Page_Up => Some("page_up"),
-        Key::Page_Down => Some("page_down"),
-        Key::Insert => Some("insert"),
-        Key::Print => Some("print"),
-        Key::F1 => Some("f1"),
-        Key::F2 => Some("f2"),
-        Key::F3 => Some("f3"),
-        Key::F4 => Some("f4"),
-        Key::F5 => Some("f5"),
-        Key::F6 => Some("f6"),
-        Key::F7 => Some("f7"),
-        Key::F8 => Some("f8"),
-        Key::F9 => Some("f9"),
-        Key::F10 => Some("f10"),
-        Key::F11 => Some("f11"),
-        Key::F12 => Some("f12"),
-        _ => None,
-    };
-    if let Some(name) = special {
-        return Some(name.to_owned());
+    if let Some(name) = keyval.name() {
+        let key = match name.as_str() {
+            "ISO_Enter" => "Return",
+            "Prior" => "Page_Up",
+            "Next" => "Page_Down",
+            "KP_Prior" => "KP_Page_Up",
+            "KP_Next" => "KP_Page_Down",
+            name => name,
+        };
+        let key = key.to_lowercase();
+        if super::model::gdk_key_name(&key).is_some() {
+            return Some(key);
+        }
     }
     let ch = keyval.to_unicode()?;
-    if ch.is_control() {
-        return None;
-    }
-    let mapped = match ch {
-        ']' => "bracketright".to_owned(),
-        '[' => "bracketleft".to_owned(),
-        '/' => "slash".to_owned(),
-        '.' => "period".to_owned(),
-        ',' => "comma".to_owned(),
-        '-' => "minus".to_owned(),
-        '+' => "plus".to_owned(),
-        '=' => "equal".to_owned(),
-        ';' => "semicolon".to_owned(),
-        '\'' => "apostrophe".to_owned(),
-        '`' => "grave".to_owned(),
-        '\\' => "backslash".to_owned(),
-        ' ' => "space".to_owned(),
-        other => other.to_ascii_lowercase().to_string(),
-    };
-    Some(mapped)
+    (!ch.is_control()).then(|| ch.to_lowercase().to_string())
 }
 
 // ---------------------------------------------------------------------------

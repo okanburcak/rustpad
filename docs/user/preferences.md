@@ -48,8 +48,8 @@ the current in-memory settings are replaced with defaults on that save.
 | `highlight_current_line` | `true` | Highlight the caret line |
 | `bracket_matching` | `true` | Bracket matching |
 | `trim_trailing_whitespace_on_save` | `false` | Trim trailing spaces/tabs on save |
-| `ensure_final_newline` | `false` | Ensure one final newline on save |
-| `default_language` | `"auto"` | `auto`, `plain`, `json`, `xml` or `rust` |
+| `ensure_final_newline` | `false` | Add a final newline to nonempty text if it is missing |
+| `default_language` | `"auto"` | Language for new untitled tabs after Apply: `auto`, `plain`, `json`, `xml` or `rust` |
 
 ### `[appearance]`
 
@@ -84,9 +84,11 @@ An empty string explicitly disables an action's shortcut. Human-readable forms
 such as `Ctrl+Shift+S` and GTK forms such as `<Control><Shift>s` are accepted;
 invalid accelerators, conflicts with another action and Ubuntu/GNOME-reserved
 combinations (Super, Alt+F4, Alt+Tab, Alt+F2, Ctrl+Alt+Delete, Ctrl+Alt+T/L/D,
-Ctrl+Alt+arrows, Ctrl+Alt+F1–F12, Print) are rejected with an explanation.
-Native `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+X`, `Ctrl+C`, `Ctrl+V`, `Ctrl+A` and
-`Return` stay owned by the text view and cannot be silently stolen.
+Ctrl+Alt+Left/Right/Page Up/Page Down, Ctrl+Alt+F1–F12, Print) are rejected
+with an explanation.
+Built-in editing chords remain with the text view until you explicitly clear
+or rebind their actions. If you rebind Smart Newline, an otherwise unassigned
+`Return` in the editor still inserts a newline.
 
 On a fresh or partially migrated profile the base shortcuts from the command
 registry remain usable even when the shortcut table is absent or only partly
@@ -100,6 +102,37 @@ See [Performance limits](performance.md) for the defaults and meaning of
 `large_file_threshold_bytes`, `search_max_file_bytes`, `window_bytes`,
 `command_timeout_ms`, `max_output_bytes`, `max_workers`, `max_pending_jobs` and
 `max_queued_bytes`.
+Viewer, search and scheduler settings apply when RustPad restarts. The
+large-file threshold is capped at the editor's 32 MiB background-open limit.
+The user-command timeout and output defaults apply after saving Preferences.
+
+## Custom themes
+
+The Appearance page includes a custom theme TOML editor and controls that use
+the versioned custom theme schema (`version = 1`, `id`, `name`, `base = "light"`
+or `"dark"`, plus `[editor]` and `[syntax]` colour overrides):
+
+- **Preview Custom Theme** validates the editor text and shows an isolated
+  preview without changing the active theme, open documents or saved files.
+- **Apply Custom Theme** validates and applies the theme to all open editor
+  tabs and saves it to `theme.toml` in the same profile directory as
+  `settings.toml` (for example `$XDG_CONFIG_HOME/rustpad/theme.toml`). A saved
+  custom theme is restored on restart. Applying a theme does not edit document
+  text or mark documents dirty. Invalid TOML or a failed profile write reports
+  the error and leaves the active theme and any existing `theme.toml` intact.
+- **Import TOML…** opens a local TOML file into the editor without applying or
+  saving it; use Preview Custom Theme or Apply Custom Theme afterwards.
+- **Export Theme…** saves the active custom theme, or the built-in palette when
+  no custom theme is active, to a file you choose without changing active state.
+- **Restore Built-in Theme** removes the profile `theme.toml` override and
+  restores the built-in theme currently selected in the Theme list. It does not
+  write `settings.toml`; use **Apply** to persist a changed built-in selection.
+  If the saved override cannot be removed, the active custom theme remains.
+
+Apply Custom Theme and Restore Built-in Theme are explicit committed custom
+theme operations. The Preferences **Apply** and **Cancel** buttons keep their
+normal behavior for the settings draft and uncommitted previews; Cancel leaves
+`settings.toml` untouched.
 
 ## Reversible previews
 

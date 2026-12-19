@@ -39,10 +39,6 @@ and keeps their buffers dirty.
   (`Shift+F3`), **Replace…** (`Ctrl+H`), **Find in Files…** (`Ctrl+Shift+F`),
   **Go to Line…** (`Ctrl+G`), **Mark All**, **Bookmark Matching Lines**,
   **Clear Search Marks**.
-- v1.0 **Macros**: record, stop/name, save and replay supported commands. Macro
-  replay is one undo per run and respects read-only documents, the active
-  document and cancellation. See [Macros](macros.md).
-
 ## View
 
 - Theme choices (**Light**, **Dark**, **Follow System**) and **Preview Themes**
@@ -71,6 +67,9 @@ record while keeping independent cursor, selection and scrolling.
   Change**, **Filter Log…**, and **Tool Options** for parameterized choices.
 - **Follow Log**: follow the current log read-only, pause, resume, stop, or
   open **Filter Log…** from the followed snapshot. See [Log mode](log-mode.md).
+- **Macros**: record, save and replay supported commands. Each run is one Undo
+  step and respects the active document, read-only mode and cancellation.
+  See [Macros](macros.md).
 - v1.0 **User Commands**: each configured `[[tools.commands]]` entry is
   available through an explicit action. It is never run by opening, loading,
   formatting or inspecting a document. See [User commands](user-commands.md).

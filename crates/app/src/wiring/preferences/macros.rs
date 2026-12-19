@@ -15,7 +15,8 @@ use std::time::Duration;
 use gtk::glib;
 
 use rustpad_editor::macros::{
-    Macro, MacroError, MacroLibrary, MacroRecorder, ReplayGuard, ReplayOptions, ReplayOutcome,
+    validate_repetitions, Macro, MacroError, MacroLibrary, MacroRecorder, ReplayGuard,
+    ReplayOptions, ReplayOutcome,
 };
 use rustpad_search::Cancellation;
 
@@ -32,6 +33,7 @@ struct ActiveReplay {
     skipped: usize,
     cancellation: Cancellation,
     document: DocumentId,
+    dialog_owned: bool,
 }
 
 pub(super) struct MacroRuntime {
@@ -45,6 +47,7 @@ pub(super) struct MacroRuntime {
     load_error: Option<String>,
     last_saved: Option<String>,
     auto_name: u64,
+    recording_dialog_owned: bool,
 }
 
 fn library_last_saved(library: &MacroLibrary) -> Option<String> {
@@ -75,6 +78,7 @@ impl MacroRuntime {
             load_error,
             last_saved,
             auto_name: 1,
+            recording_dialog_owned: false,
         }
     }
 
@@ -111,11 +115,16 @@ impl ReplayGuard for LiveReplayGuard<'_> {
     }
 }
 
-fn resolver() -> impl FnMut(Option<Language>) -> Option<&'static dyn rustpad_contracts::Formatter> {
-    |language| language.and_then(rustpad_tools::formatter_for)
-}
-
 impl PreferencesWiring {
+    fn macro_formatter(
+        &self,
+        language: Option<Language>,
+    ) -> Option<&'static dyn rustpad_contracts::Formatter> {
+        language
+            .filter(|&language| self.formatter_enabled(language))
+            .and_then(rustpad_tools::formatter_for)
+    }
+
     /// Sorted names of saved macros in the draft library.
     pub fn macro_names(&self) -> Vec<String> {
         self.macros
@@ -132,15 +141,22 @@ impl PreferencesWiring {
     }
 
     /// Most recently saved macro name, falling back to the last sorted macro.
+    /// A saved choice that was deleted from the draft is ignored until a
+    /// Cancel restores the committed library.
     pub fn last_macro_name(&self) -> Option<String> {
         let runtime = self.macros.borrow();
-        runtime.last_saved.clone().or_else(|| {
-            runtime
-                .library
-                .names()
-                .last()
-                .map(|name| (*name).to_owned())
-        })
+        runtime
+            .last_saved
+            .as_deref()
+            .filter(|name| runtime.library.get(name).is_some())
+            .map(str::to_owned)
+            .or_else(|| {
+                runtime
+                    .library
+                    .names()
+                    .last()
+                    .map(|name| (*name).to_owned())
+            })
     }
 
     pub fn macro_status(&self) -> Option<String> {
@@ -166,10 +182,18 @@ impl PreferencesWiring {
 
     /// Begin recording supported editor commands.
     pub fn start_macro_recording(&self) -> Result<(), MacroError> {
+        self.start_macro_recording_with_owner(false)
+    }
+
+    pub(super) fn start_macro_recording_with_owner(
+        &self,
+        dialog_owned: bool,
+    ) -> Result<(), MacroError> {
         let result = {
             let mut runtime = self.macros.borrow_mut();
             let result = runtime.recorder.start();
             if result.is_ok() {
+                runtime.recording_dialog_owned = dialog_owned;
                 runtime.last_message = Some("Recording macro…".to_owned());
             }
             result
@@ -204,6 +228,7 @@ impl PreferencesWiring {
             });
             if let Ok(macro_) = &result {
                 runtime.last_saved = Some(macro_.name().to_owned());
+                runtime.recording_dialog_owned = false;
             }
             runtime.last_message = Some(match &result {
                 Ok(macro_) => format!("Saved macro `{}`", macro_.name()),
@@ -228,7 +253,7 @@ impl PreferencesWiring {
         loop {
             let name = format!("macro-{}", runtime.auto_name);
             runtime.auto_name = runtime.auto_name.saturating_add(1);
-            if runtime.library.get(&name).is_none() {
+            if runtime.library.get(&name).is_none() && runtime.committed.get(&name).is_none() {
                 return name;
             }
         }
@@ -250,6 +275,7 @@ impl PreferencesWiring {
         let mut runtime = self.macros.borrow_mut();
         if runtime.recorder.is_recording() {
             runtime.recorder.cancel();
+            runtime.recording_dialog_owned = false;
             runtime.last_message = Some("Macro recording cancelled".to_owned());
         }
         drop(runtime);
@@ -328,6 +354,7 @@ impl PreferencesWiring {
         repetitions: usize,
         cancellation: Cancellation,
     ) -> Result<ReplayOutcome, MacroError> {
+        self.require_idle_replay()?;
         let Some(shell) = self.shell() else {
             return Err(MacroError::Io("the window is closed".to_owned()));
         };
@@ -352,7 +379,7 @@ impl PreferencesWiring {
             shell: shell.as_ref(),
             document,
         };
-        let mut resolve = resolver();
+        let mut resolve = |language| self.macro_formatter(language);
         let result = macro_.replay(
             tab.engine(),
             &mut resolve,
@@ -377,17 +404,23 @@ impl PreferencesWiring {
         name: &str,
         repetitions: usize,
     ) -> Result<(), MacroError> {
-        if repetitions <= 1 {
+        self.start_macro_replay_with_owner(name, repetitions, false)
+    }
+
+    pub(super) fn start_macro_replay_with_owner(
+        self: &Rc<Self>,
+        name: &str,
+        repetitions: usize,
+        dialog_owned: bool,
+    ) -> Result<(), MacroError> {
+        validate_repetitions(repetitions)?;
+        if repetitions == 1 {
             return self.replay_macro_now(name, repetitions).map(|_| ());
         }
+        self.require_idle_replay()?;
         let Some(shell) = self.shell() else {
             return Err(MacroError::Io("the window is closed".to_owned()));
         };
-        if self.macros.borrow().active.is_some() {
-            return Err(MacroError::Apply(
-                "another macro replay is already running".to_owned(),
-            ));
-        }
         let Some(tab) = shell.current() else {
             return Err(MacroError::ReadOnly);
         };
@@ -415,6 +448,7 @@ impl PreferencesWiring {
                 skipped: 0,
                 cancellation: Cancellation::default(),
                 document: tab.id(),
+                dialog_owned,
             });
             runtime.last_message = Some(format!("Replaying macro `{name}`…"));
         }
@@ -476,7 +510,7 @@ impl PreferencesWiring {
             shell: shell.as_ref(),
             document,
         };
-        let mut resolve = resolver();
+        let mut resolve = |language| self.macro_formatter(language);
         let outcome = macro_.replay(
             tab.engine(),
             &mut resolve,
@@ -562,6 +596,15 @@ impl PreferencesWiring {
         self.notify_dialog();
     }
 
+    fn require_idle_replay(&self) -> Result<(), MacroError> {
+        if self.macro_is_replaying() {
+            return Err(MacroError::Apply(
+                "another macro replay is already running".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Cancel any active repeated replay.
     pub fn cancel_macro_replay(&self) -> bool {
         let active_cancel = {
@@ -597,20 +640,27 @@ impl PreferencesWiring {
             runtime.committed = runtime.library.clone();
             return Ok(());
         };
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                MacroError::Io(format!(
-                    "cannot create macro directory {}: {error}",
-                    parent.display()
-                ))
-            })?;
-        }
-        library.save_to_path(&path)?;
+        write_macro_library(&path, &library)?;
         let mut runtime = self.macros.borrow_mut();
         runtime.committed = library;
+        runtime.load_error = None;
+        Ok(())
+    }
+
+    /// Persist one newly recorded window macro without committing unrelated
+    /// draft library edits. The committed library is the base for the atomic
+    /// write; the draft keeps its pending edits until Apply or Cancel.
+    pub(super) fn save_recorded_macro_now(&self, macro_: &Macro) -> Result<(), MacroError> {
+        let (path, mut persisted) = {
+            let runtime = self.macros.borrow();
+            (runtime.path.clone(), runtime.committed.clone())
+        };
+        persisted.save(macro_.clone())?;
+        if let Some(path) = path {
+            write_macro_library(&path, &persisted)?;
+        }
+        let mut runtime = self.macros.borrow_mut();
+        runtime.committed = persisted;
         runtime.load_error = None;
         Ok(())
     }
@@ -628,11 +678,37 @@ impl PreferencesWiring {
         }
     }
 
-    /// Revert unapplied macro library edits on Cancel.
+    /// Revert unapplied macro library edits on Cancel. Only recording or
+    /// replay started from the Preferences dialog is cancelled; activity
+    /// started from the window's Tools > Macros actions keeps running.
     pub(super) fn cancel_macro_draft(&self) {
         let mut runtime = self.macros.borrow_mut();
         runtime.library = runtime.committed.clone();
-        runtime.active = None;
-        runtime.recorder.cancel();
+        if runtime
+            .active
+            .as_ref()
+            .is_some_and(|active| active.dialog_owned)
+        {
+            runtime.active = None;
+        }
+        if runtime.recorder.is_recording() && runtime.recording_dialog_owned {
+            runtime.recorder.cancel();
+            runtime.recording_dialog_owned = false;
+        }
     }
+}
+
+fn write_macro_library(path: &std::path::Path, library: &MacroLibrary) -> Result<(), MacroError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            MacroError::Io(format!(
+                "cannot create macro directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    library.save_to_path(path)
 }

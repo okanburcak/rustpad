@@ -7,6 +7,44 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 
+#[test]
+fn t092_saving_a_draft_repairs_invalid_values_and_keeps_future_fields() {
+    let dir = TempDir::new("repair-draft");
+    let path = dir.join("settings.toml");
+    fs::write(&path, "[appearance]\nfuture_value = true\n").unwrap();
+    let mut profile = load_from_path(&path);
+    profile.settings.editor.tab_size = 0;
+    profile.settings.appearance.font_family = "x".repeat(200);
+    profile.settings.appearance.font_size = 999;
+    profile.save().unwrap();
+
+    let reloaded = load_from_path(&path);
+    assert_eq!(profile.settings(), reloaded.settings());
+    assert_eq!(reloaded.status(), LoadStatus::Loaded);
+    assert_eq!(
+        reloaded.settings().editor.tab_size,
+        Settings::default().editor.tab_size
+    );
+    assert_eq!(
+        reloaded.settings().appearance.font_family,
+        DEFAULT_FONT_FAMILY
+    );
+    assert_eq!(
+        reloaded.settings().appearance.font_size,
+        Settings::default().appearance.font_size
+    );
+    assert!(read(&path).contains("future_value = true"));
+
+    let mut settings = Settings::default();
+    settings.appearance.font_size = 999;
+    settings.save_to(&path).unwrap();
+    assert_eq!(
+        load_from_path(&path).settings().appearance.font_size,
+        Settings::default().appearance.font_size
+    );
+    assert!(read(&path).contains("future_value = true"));
+}
+
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
@@ -741,4 +779,452 @@ save = "<Control>s" # keep shortcut comment
     let reloaded = load_from_path(&path);
     assert_eq!(reloaded.status, LoadStatus::Loaded);
     assert_eq!(reloaded.settings, loaded.settings);
+}
+
+#[test]
+fn t092_inline_sections_preserve_unknown_fields_on_compatible_save() {
+    let dir = TempDir::new("inline-sections");
+    let path = dir.join("settings.toml");
+    let source = r#"version = 1
+editor = { tab_size = 2, future_editor = "keep" }
+appearance = { theme = "system", font_size = 13, toolbar_actions = ["save"], future_appearance = "keep" }
+tools = { json_formatter = false, formatters = { future_formatter = "keep" }, future_tool = { enabled = true } }
+keyboard = { shortcuts = { save = "<Control>s" }, future_keyboard = 7 }
+"#;
+    fs::write(&path, source).expect("write inline sections");
+
+    let mut loaded = load_from_path(&path);
+    assert_eq!(
+        loaded.status,
+        LoadStatus::Loaded,
+        "{:?}",
+        loaded.diagnostics
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.settings.editor.tab_size, 2);
+    assert_eq!(loaded.settings.appearance.theme, Theme::FollowSystem);
+    assert_eq!(loaded.settings.appearance.toolbar_actions, vec!["save"]);
+    assert!(!loaded.settings.tools.json_formatter);
+    assert_eq!(
+        loaded.settings.keyboard.shortcut_override("save"),
+        Some("<Control>s")
+    );
+
+    loaded.settings.editor.tab_size = 8;
+    loaded.settings.appearance.theme = Theme::Light;
+    loaded.settings.appearance.font_size = 15;
+    loaded.settings.appearance.toolbar_actions = vec!["save".to_owned(), "open".to_owned()];
+    loaded.settings.tools.json_formatter = true;
+    loaded
+        .settings
+        .keyboard
+        .set_shortcut("save", "<Control><Shift>s");
+    loaded.settings.keyboard.set_shortcut("open", "<Control>o");
+    loaded.save().expect("save inline sections");
+
+    let saved = read(&path);
+    for preserved in [
+        "editor = {",
+        "future_editor = \"keep\"",
+        "future_appearance = \"keep\"",
+        "future_formatter = \"keep\"",
+        "future_tool = { enabled = true }",
+        "future_keyboard = 7",
+    ] {
+        assert!(
+            saved.contains(preserved),
+            "lost inline field {preserved} in:\n{saved}"
+        );
+    }
+    assert!(saved.contains("tab_size = 8"), "{saved}");
+    assert!(saved.contains("theme = \"light\""), "{saved}");
+    assert!(saved.contains("font_size = 15"), "{saved}");
+    assert!(saved.contains("json_formatter = true"), "{saved}");
+    assert!(saved.contains("\"open\""), "{saved}");
+
+    let reloaded = load_from_path(&path);
+    assert_eq!(
+        reloaded.status,
+        LoadStatus::Loaded,
+        "{:?}",
+        reloaded.diagnostics
+    );
+    assert!(
+        reloaded.diagnostics.is_empty(),
+        "{:?}",
+        reloaded.diagnostics
+    );
+    assert_eq!(reloaded.settings, loaded.settings);
+}
+
+#[test]
+fn t092_inline_legacy_aliases_and_dotted_sections_preserve_unknown_fields() {
+    let dir = TempDir::new("inline-legacy");
+    let path = dir.join("settings.toml");
+    let source = r#"version = 1
+appearance = { theme = "system", future_appearance = "keep" }
+tools = { formatters = { json = false, future_formatter = "keep" }, future_tool = "keep" }
+keyboard = { bindings = { save = "<Control>s" }, future_keyboard = 7 }
+editor.tab_size = 2
+editor.future_editor = "keep"
+performance.window_bytes = 65536
+performance.future_performance = "keep"
+"#;
+    fs::write(&path, source).expect("write inline legacy sections");
+
+    let mut loaded = load_from_path(&path);
+    assert_eq!(
+        loaded.status,
+        LoadStatus::Loaded,
+        "{:?}",
+        loaded.diagnostics
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.settings.appearance.theme, Theme::FollowSystem);
+    assert!(!loaded.settings.tools.json_formatter);
+    assert_eq!(
+        loaded.settings.keyboard.shortcut_override("save"),
+        Some("<Control>s")
+    );
+
+    loaded.settings.appearance.theme = Theme::Dark;
+    loaded.settings.tools.json_formatter = true;
+    loaded
+        .settings
+        .keyboard
+        .set_shortcut("save", "<Control><Shift>s");
+    loaded.settings.editor.tab_size = 6;
+    loaded.settings.performance.window_bytes = 131_072;
+    loaded.save().expect("save inline legacy sections");
+
+    let saved = read(&path);
+    for preserved in [
+        "appearance = {",
+        "future_appearance = \"keep\"",
+        "formatters = { json = false, future_formatter = \"keep\" }",
+        "future_tool = \"keep\"",
+        "bindings = { save = \"<Control>s\" }",
+        "future_keyboard = 7",
+        "future_editor = \"keep\"",
+        "future_performance = \"keep\"",
+    ] {
+        assert!(
+            saved.contains(preserved),
+            "lost legacy field {preserved} in:\n{saved}"
+        );
+    }
+    assert!(saved.contains("theme = \"dark\""), "{saved}");
+    assert!(saved.contains("json_formatter = true"), "{saved}");
+    assert!(saved.contains("<Control><Shift>s"), "{saved}");
+    assert!(saved.contains("tab_size = 6"), "{saved}");
+    assert!(saved.contains("window_bytes = 131072"), "{saved}");
+
+    let reloaded = load_from_path(&path);
+    assert_eq!(
+        reloaded.status,
+        LoadStatus::Loaded,
+        "{:?}",
+        reloaded.diagnostics
+    );
+    assert!(
+        reloaded.diagnostics.is_empty(),
+        "{:?}",
+        reloaded.diagnostics
+    );
+    assert_eq!(reloaded.settings, loaded.settings);
+}
+
+#[test]
+fn t092_changed_values_preserve_decor_and_trailing_comments() {
+    let dir = TempDir::new("value-decor");
+    let path = dir.join("settings.toml");
+    let source = r#"version = 1
+
+[editor]
+syntax_highlighting   = false # keep bool comment
+tab_size = 2 # keep int comment
+default_language = "auto" # keep language comment
+
+[appearance]
+theme = "dark" # keep theme comment
+font_size = 13 # keep font size comment
+toolbar_actions = ["save", "open"] # keep array comment
+
+[performance]
+window_bytes = 65536 # keep performance comment
+
+[[tools.commands]]
+id = "say"
+label = "Say" # keep command label comment
+program = "/bin/echo"
+args = ["one"] # keep command args comment
+timeout_ms = 1000 # keep timeout comment
+command_future = "keep"
+"#;
+    fs::write(&path, source).expect("write decorated settings");
+
+    let mut loaded = load_from_path(&path);
+    assert_eq!(
+        loaded.status,
+        LoadStatus::Loaded,
+        "{:?}",
+        loaded.diagnostics
+    );
+    loaded.settings.editor.syntax_highlighting = true;
+    loaded.settings.editor.tab_size = 8;
+    loaded.settings.editor.default_language = "rust".to_owned();
+    loaded.settings.appearance.theme = Theme::Light;
+    loaded.settings.appearance.font_size = 16;
+    loaded.settings.appearance.toolbar_actions = vec!["save".to_owned()];
+    loaded.settings.performance.window_bytes = 131_072;
+    loaded.settings.tools.user_commands[0].label = "Saying".to_owned();
+    loaded.settings.tools.user_commands[0].args = vec!["one".to_owned(), "two".to_owned()];
+    loaded.settings.tools.user_commands[0].timeout_ms = 2000;
+    loaded.save().expect("save decorated values");
+
+    let saved = read(&path);
+    for expected in [
+        "syntax_highlighting   = true # keep bool comment",
+        "tab_size = 8 # keep int comment",
+        "default_language = \"rust\" # keep language comment",
+        "theme = \"light\" # keep theme comment",
+        "font_size = 16 # keep font size comment",
+        "toolbar_actions = [\"save\"] # keep array comment",
+        "window_bytes = 131072 # keep performance comment",
+        "label = \"Saying\" # keep command label comment",
+        "args = [\"one\", \"two\"] # keep command args comment",
+        "timeout_ms = 2000 # keep timeout comment",
+        "command_future = \"keep\"",
+    ] {
+        assert!(
+            saved.contains(expected),
+            "lost decoration {expected} in:\n{saved}"
+        );
+    }
+
+    let reloaded = load_from_path(&path);
+    assert_eq!(
+        reloaded.status,
+        LoadStatus::Loaded,
+        "{:?}",
+        reloaded.diagnostics
+    );
+    assert_eq!(reloaded.settings, loaded.settings);
+}
+
+#[test]
+fn t092_toolbar_actions_falls_back_only_when_nonempty_has_no_valid_actions() {
+    let default_toolbar = Settings::default().appearance.toolbar_actions;
+    let dir = TempDir::new("toolbar-fallback");
+    let path = dir.join("settings.toml");
+    let source =
+        "version = 1\n[appearance]\ntoolbar_actions = [7, \"\", \"   \"] # keep toolbar comment\n";
+    fs::write(&path, source).expect("write invalid toolbar settings");
+
+    let mut loaded = load_from_path(&path);
+    assert_eq!(loaded.status, LoadStatus::Recovered);
+    assert!(loaded.needs_repair());
+    assert_eq!(loaded.settings.appearance.toolbar_actions, default_toolbar);
+    let keys: Vec<_> = loaded
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.key.as_deref())
+        .collect();
+    for expected in [
+        "appearance.toolbar_actions[0]",
+        "appearance.toolbar_actions[1]",
+        "appearance.toolbar_actions[2]",
+        "appearance.toolbar_actions",
+    ] {
+        assert!(
+            keys.contains(&expected),
+            "missing diagnostic for {expected}: {keys:?}"
+        );
+    }
+    assert_eq!(
+        read(&path),
+        source,
+        "invalid source must stay untouched until an explicit repair"
+    );
+
+    loaded.save().expect("explicit toolbar repair save");
+    let repaired = read(&path);
+    assert!(
+        repaired.contains("# keep toolbar comment"),
+        "repair lost the value comment:\n{repaired}"
+    );
+    let reloaded = load_from_path(&path);
+    assert_eq!(reloaded.status, LoadStatus::Loaded);
+    assert!(reloaded.diagnostics.is_empty());
+    assert_eq!(
+        reloaded.settings.appearance.toolbar_actions,
+        default_toolbar
+    );
+
+    // An explicitly empty valid array is a deliberate choice to show no
+    // toolbar buttons, not an invalid list to replace with defaults.
+    let empty_path = dir.join("empty-toolbar.toml");
+    fs::write(
+        &empty_path,
+        "version = 1\n[appearance]\ntoolbar_actions = []\n",
+    )
+    .expect("write empty toolbar settings");
+    let mut empty = load_from_path(&empty_path);
+    assert_eq!(empty.status, LoadStatus::Loaded);
+    assert!(empty.diagnostics.is_empty(), "{:?}", empty.diagnostics);
+    assert!(empty.settings.appearance.toolbar_actions.is_empty());
+    empty.save().expect("save explicit empty toolbar");
+    let empty_reloaded = load_from_path(&empty_path);
+    assert_eq!(empty_reloaded.status, LoadStatus::Loaded);
+    assert!(empty_reloaded.diagnostics.is_empty());
+    assert!(empty_reloaded
+        .settings
+        .appearance
+        .toolbar_actions
+        .is_empty());
+
+    // Mixed valid/invalid entries still keep the valid subset.
+    let mixed =
+        load_from_str("version = 1\n[appearance]\ntoolbar_actions = [\"save\", 7, \"open\"]\n");
+    assert_eq!(mixed.status, LoadStatus::Recovered);
+    assert_eq!(
+        mixed.settings.appearance.toolbar_actions,
+        vec!["save", "open"]
+    );
+}
+
+#[test]
+fn t103_font_family_counts_trimmed_characters_not_raw_bytes() {
+    // 128 Unicode scalar values are valid even when their UTF-8 encoding is
+    // longer than 128 bytes; surrounding whitespace does not count.
+    let multibyte = "İ".repeat(128);
+    assert_eq!(multibyte.len(), 256);
+    assert_eq!(normalize_font_family(&multibyte), Some(multibyte.as_str()));
+    assert_eq!(
+        normalize_font_family(&format!("  {multibyte}  ")),
+        Some(multibyte.as_str())
+    );
+    let ascii_128 = "x".repeat(128);
+    assert_eq!(
+        normalize_font_family(&format!("  {ascii_128}  ")),
+        Some(ascii_128.as_str())
+    );
+    assert_eq!(normalize_font_family(&"İ".repeat(129)), None);
+    assert_eq!(normalize_font_family(&"x".repeat(129)), None);
+    assert_eq!(normalize_font_family("   "), None);
+    assert_eq!(normalize_font_family("Font\u{0007}Name"), None);
+    assert_eq!(normalize_font_family("Font Name\t"), None);
+
+    // Load keeps a valid multibyte family instead of silently replacing it
+    // with the default or reporting a spurious diagnostic.
+    let multilingual = load_from_str(&format!(
+        "version = 1\n[appearance]\nfont_family = \"{multibyte}\"\n"
+    ));
+    assert_eq!(multilingual.status(), LoadStatus::Loaded);
+    assert!(multilingual.diagnostics.is_empty());
+    assert_eq!(multilingual.settings.appearance.font_family, multibyte);
+
+    let padded = load_from_str(&format!(
+        "version = 1\n[appearance]\nfont_family = \"  {ascii_128}  \"\n"
+    ));
+    assert_eq!(padded.status(), LoadStatus::Loaded);
+    assert!(padded.diagnostics.is_empty());
+    assert_eq!(padded.settings.appearance.font_family, ascii_128);
+
+    let too_long = load_from_str(&format!(
+        "version = 1\n[appearance]\nfont_family = \"{}\"\n",
+        "İ".repeat(129)
+    ));
+    assert_eq!(too_long.status(), LoadStatus::Recovered);
+    assert_eq!(
+        too_long.settings.appearance.font_family,
+        DEFAULT_FONT_FAMILY
+    );
+    assert!(too_long
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.key.as_deref() == Some("appearance.font_family")));
+
+    // A deliberate save keeps the same valid multibyte family instead of
+    // repairing it to the default during its parse-and-validate pass.
+    let dir = TempDir::new("font-family-roundtrip");
+    let path = dir.join("settings.toml");
+    let mut settings = Settings::default();
+    settings.appearance.font_family = multibyte.clone();
+    settings.save_to(&path).expect("save multibyte font family");
+    let reloaded = load_from_path(&path);
+    assert_eq!(reloaded.status(), LoadStatus::Loaded);
+    assert_eq!(reloaded.settings.appearance.font_family, multibyte);
+}
+
+#[test]
+fn t103_shortcut_overrides_roundtrip_display_labels() {
+    let source = r#"version = 1
+[keyboard.shortcuts]
+find = "Ctrl+Page Up"
+replace = "Ctrl+Page Down"
+open = "Ctrl+KP Page Up"
+"new-tab" = "Ctrl+Alt+Page Down"
+save = ""
+future_action = "Super+Future Special Key"
+"#;
+    let dir = TempDir::new("shortcut-page-keys");
+    let path = dir.join("settings.toml");
+    fs::write(&path, source).expect("write page-key overrides");
+
+    let mut loaded = load_from_path(&path);
+    let assert_shortcuts = |profile: &LoadedSettings| {
+        assert_eq!(
+            profile.status(),
+            LoadStatus::Loaded,
+            "{:?}",
+            profile.diagnostics
+        );
+        assert!(profile.diagnostics.is_empty());
+        for (action, shortcut) in [
+            ("find", "Ctrl+Page Up"),
+            ("replace", "Ctrl+Page Down"),
+            ("open", "Ctrl+KP Page Up"),
+            ("new-tab", "Ctrl+Alt+Page Down"),
+            ("save", ""),
+            ("future_action", "Super+Future Special Key"),
+        ] {
+            assert_eq!(
+                profile.settings.keyboard.shortcut_override(action),
+                Some(shortcut)
+            );
+        }
+    };
+    assert_shortcuts(&loaded);
+    loaded.settings.editor.tab_size = 2;
+    loaded.save().expect("save page-key overrides");
+    assert_shortcuts(&load_from_path(&path));
+
+    let mixed = load_from_str(
+        r#"version = 1
+[keyboard.shortcuts]
+open = "Ctrl+\u0007o"
+find = "Ctrl+Page Up"
+"#,
+    );
+    assert_eq!(
+        mixed.status(),
+        LoadStatus::Recovered,
+        "{:?}",
+        mixed.diagnostics
+    );
+    assert_eq!(mixed.settings.keyboard.shortcut_override("open"), None);
+    assert_eq!(
+        mixed.settings.keyboard.shortcut_override("find"),
+        Some("Ctrl+Page Up")
+    );
+    let diagnostic = mixed
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.key.as_deref() == Some("keyboard.shortcuts.open"))
+        .expect("invalid accelerator diagnostic");
+    assert!(
+        diagnostic.message.contains("invalid accelerator string"),
+        "{diagnostic:?}"
+    );
 }

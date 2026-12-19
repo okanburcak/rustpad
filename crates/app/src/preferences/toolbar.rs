@@ -51,16 +51,17 @@ impl ToolbarModel {
             if action.is_empty() || !seen.insert(action.to_owned()) {
                 continue;
             }
-            if let Some(spec) = registry.spec(action) {
-                if spec.toolbar_icon.is_some() {
-                    entries.push(ToolbarEntry {
-                        action: spec.action.to_owned(),
-                        label: spec.label.replace('_', ""),
-                        icon: spec.toolbar_icon.map(str::to_owned),
-                        visible: true,
-                        known: true,
-                    });
-                }
+            if let Some(spec) = registry
+                .spec(action)
+                .filter(|spec| spec.toolbar_icon.is_some())
+            {
+                entries.push(ToolbarEntry {
+                    action: spec.action.to_owned(),
+                    label: spec.label.replace('_', ""),
+                    icon: spec.toolbar_icon.map(str::to_owned),
+                    visible: true,
+                    known: true,
+                });
             } else {
                 entries.push(ToolbarEntry {
                     action: action.to_owned(),
@@ -115,11 +116,13 @@ impl ToolbarModel {
     }
 
     /// Enable/disable one toolbar button. Returns true when the model changed.
+    /// Compatible future actions are preserved but cannot be toggled by this
+    /// release's toolbar editor.
     pub fn set_visible(&mut self, action: &str, visible: bool) -> bool {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.action == action) else {
             return false;
         };
-        if entry.visible == visible {
+        if !entry.known || entry.visible == visible {
             return false;
         }
         entry.visible = visible;
@@ -144,8 +147,18 @@ impl ToolbarModel {
         let Some(index) = self.index_of(action) else {
             return false;
         };
-        let target = index as isize + delta;
-        if target < 0 || target as usize >= self.entries.len() {
+        if !self.entries[index].known || delta == 0 {
+            return false;
+        }
+        let len = self.entries.len() as isize;
+        let step = delta.signum();
+        let mut target = index as isize + step;
+        // The editor hides preserved future actions, so step over them when
+        // moving visible rows and leave their serialized positions untouched.
+        while target >= 0 && target < len && !self.entries[target as usize].known {
+            target += step;
+        }
+        if target < 0 || target >= len || target == index as isize {
             return false;
         }
         self.entries.swap(index, target as usize);
@@ -157,6 +170,9 @@ impl ToolbarModel {
         let Some(index) = self.index_of(action) else {
             return false;
         };
+        if !self.entries[index].known {
+            return false;
+        }
         let target = target.min(self.entries.len().saturating_sub(1));
         if index == target {
             return false;
@@ -167,6 +183,8 @@ impl ToolbarModel {
     }
 
     /// Restore the built-in toolbar visibility, order and companion buttons.
+    /// Compatible future actions stay preserved and visible to serialization
+    /// even though this release never renders or toggles them.
     pub fn reset(&mut self) {
         let default: Vec<&str> = DEFAULT_TOOLBAR_ACTIONS.to_vec();
         let is_default = |action: &str| default.contains(&action);
@@ -177,7 +195,7 @@ impl ToolbarModel {
                 .unwrap_or(default.len())
         });
         for entry in &mut self.entries {
-            entry.visible = entry.known && is_default(&entry.action);
+            entry.visible = !entry.known || is_default(&entry.action);
         }
         self.show_toolbar = true;
     }
@@ -192,4 +210,68 @@ impl ToolbarModel {
 /// Copy the current toolbar draft into `settings`.
 pub fn apply_toolbar_model(settings: &mut Settings, model: &ToolbarModel) {
     model.apply_to_settings(settings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_toolbar_actions_are_preserved_but_not_editable() {
+        let registry = CommandRegistry::with_builtin();
+        let mut settings = Settings::default();
+        settings.appearance.toolbar_actions = vec![
+            "save".to_owned(),
+            "future-action".to_owned(),
+            "open".to_owned(),
+        ];
+        let mut model = ToolbarModel::from_settings(&settings, &registry);
+        assert!(model
+            .visible_actions()
+            .contains(&"future-action".to_owned()));
+        assert!(model
+            .renderable_actions()
+            .iter()
+            .all(|entry| entry.action.as_str() != "future-action"));
+
+        // Future actions cannot be toggled or moved by this release's editor.
+        assert!(!model.set_visible("future-action", false));
+        assert!(!model.move_up("future-action"));
+        assert!(model
+            .visible_actions()
+            .contains(&"future-action".to_owned()));
+
+        // Reset restores built-in known actions and keeps the future action.
+        model.reset();
+        let mut expected = Settings::default().appearance.toolbar_actions;
+        expected.push("future-action".to_owned());
+        assert_eq!(model.visible_actions(), expected);
+        model.apply_to_settings(&mut settings);
+        assert_eq!(settings.appearance.toolbar_actions, expected);
+    }
+
+    #[test]
+    fn explicit_empty_known_toolbar_remains_empty_until_reset() {
+        let registry = CommandRegistry::with_builtin();
+        let mut settings = Settings::default();
+        settings.appearance.toolbar_actions = vec!["future-action".to_owned()];
+        let mut model = ToolbarModel::from_settings(&settings, &registry);
+        assert_eq!(model.visible_actions(), vec!["future-action".to_owned()]);
+        for entry in model.entries().iter().filter(|entry| entry.known) {
+            assert!(!entry.visible);
+        }
+        model.reset();
+        assert_eq!(
+            model
+                .visible_actions()
+                .iter()
+                .filter(|action| action.as_str() != "future-action")
+                .cloned()
+                .collect::<Vec<_>>(),
+            Settings::default().appearance.toolbar_actions
+        );
+        assert!(model
+            .visible_actions()
+            .contains(&"future-action".to_owned()));
+    }
 }

@@ -110,6 +110,7 @@ pub enum RouteOutcome {
         route: Route,
         diagnostic: Diagnostic,
     },
+    Disabled(Language),
     Choose(FormatChoice),
 }
 
@@ -119,7 +120,9 @@ impl RouteOutcome {
     pub fn into_edit(self, current: Version) -> Result<Option<Edit>, CommandError> {
         match self {
             RouteOutcome::Applied { result, .. } => result.into_edit(current),
-            RouteOutcome::Rejected { .. } | RouteOutcome::Choose(_) => Ok(None),
+            RouteOutcome::Rejected { .. } | RouteOutcome::Disabled(_) | RouteOutcome::Choose(_) => {
+                Ok(None)
+            }
         }
     }
 
@@ -138,6 +141,9 @@ impl RouteOutcome {
             }
             RouteOutcome::Rejected { route, diagnostic } => {
                 format!("Invalid {}: {diagnostic}", route.language.label())
+            }
+            RouteOutcome::Disabled(language) => {
+                format!("{} formatter is disabled in Preferences", language.label())
             }
             RouteOutcome::Choose(choice) => {
                 let verb = match choice.command {
@@ -302,6 +308,14 @@ impl Formatter for Shaped<'_> {
 /// bounds or splits a character, [`CommandError::UnsupportedLanguage`] for an
 /// override without tools or unrecognized text without a usable hint.
 pub fn route(request: &RouteRequest<'_>) -> Result<RouteOutcome, CommandError> {
+    route_with(request, |_| true)
+}
+
+/// Run a routed command only if the selected format is enabled.
+pub fn route_with(
+    request: &RouteRequest<'_>,
+    enabled: impl FnOnce(Language) -> bool,
+) -> Result<RouteOutcome, CommandError> {
     let text = request.snapshot.text;
     let version = request.snapshot.version;
     let target = target_range(text, request.snapshot.selection.as_ref())?;
@@ -328,6 +342,9 @@ pub fn route(request: &RouteRequest<'_>) -> Result<RouteOutcome, CommandError> {
             }
         }
     };
+    if !enabled(language) {
+        return Ok(RouteOutcome::Disabled(language));
+    }
     let formatter = formatter_for(language).ok_or(CommandError::UnsupportedLanguage)?;
 
     // Empty content cannot be valid; let the formatter report where it fails.

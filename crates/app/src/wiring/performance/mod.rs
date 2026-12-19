@@ -31,6 +31,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use rustpad_editor::budgets::RenderBudgetController;
 use rustpad_search::walk::DEFAULT_MAX_FILE_SIZE as DEFAULT_SEARCH_MAX_FILE_BYTES;
+use rustpad_settings::config::PerformanceSettings;
 use rustpad_storage::async_open::{
     AsyncOpenLimits, AsyncOpenService, OpenFailure, OpenPhase, OperationId, TabId,
 };
@@ -95,6 +96,26 @@ impl Default for PerformancePolicy {
 }
 
 impl PerformancePolicy {
+    pub(crate) fn from_settings(settings: &PerformanceSettings) -> Self {
+        let defaults = Self::default();
+        let large_file_bytes = settings
+            .large_file_threshold_bytes
+            .min(defaults.async_open.max_file_bytes);
+        Self {
+            job_budget: JobBudget {
+                max_workers: settings.max_workers,
+                max_pending_jobs: settings.max_pending_jobs,
+                max_queued_bytes: usize::try_from(settings.max_queued_bytes).unwrap_or(usize::MAX),
+                ..defaults.job_budget
+            },
+            large_file_bytes,
+            large_view_bytes: large_file_bytes,
+            search_max_file_bytes: settings.search_max_file_bytes,
+            window_bytes: usize::try_from(settings.window_bytes).unwrap_or(usize::MAX),
+            ..defaults
+        }
+    }
+
     pub fn normalized(mut self) -> Self {
         self.job_budget = self.job_budget.normalized();
         // Single source of truth: the service's own normalization.

@@ -6,6 +6,7 @@
 //! through a capture-phase `ShortcutController` that activates the same named
 //! actions. Text-editing keys stay with the native GtkTextView bindings.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -35,6 +36,61 @@ const SHELL_CSS: &str = include_str!("../../../../resources/shell/shell.css");
 /// bounded read). Anything larger uses the background open with progress and
 /// the shared Cancel button.
 pub const SYNC_OPEN_MAX_BYTES: u64 = 256 * 1024;
+
+/// Remove trailing ASCII space/tab characters from every line while keeping
+/// each original line terminator (`\r\n`, `\r` or `\n`) byte for byte.
+fn trim_trailing_spaces_and_tabs(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut line_start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if matches!(bytes[index], b'\r' | b'\n') {
+            let ending_len = if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            let mut content_end = index;
+            while content_end > line_start && matches!(bytes[content_end - 1], b' ' | b'\t') {
+                content_end -= 1;
+            }
+            out.push_str(&text[line_start..content_end]);
+            out.push_str(&text[index..index + ending_len]);
+            index += ending_len;
+            line_start = index;
+        } else {
+            index += 1;
+        }
+    }
+    let mut content_end = bytes.len();
+    while content_end > line_start && matches!(bytes[content_end - 1], b' ' | b'\t') {
+        content_end -= 1;
+    }
+    out.push_str(&text[line_start..content_end]);
+    out
+}
+
+/// Apply the committed save-time normalization flags. Existing line endings
+/// stay exactly as written; an added final newline follows the document's
+/// established convention (`LineEnding::as_str`, which uses LF for mixed
+/// text), and an empty document never gains a newline.
+fn normalize_save_text(
+    text: &str,
+    trim_trailing_whitespace: bool,
+    ensure_final_newline: bool,
+) -> Cow<'_, str> {
+    let mut out = if trim_trailing_whitespace {
+        Cow::Owned(trim_trailing_spaces_and_tabs(text))
+    } else {
+        Cow::Borrowed(text)
+    };
+    if ensure_final_newline && !out.is_empty() && !out.ends_with('\n') && !out.ends_with('\r') {
+        out.to_mut()
+            .push_str(rustpad_storage::LineEnding::detect(text).as_str());
+    }
+    out
+}
 
 /// Keep source-version errors typed until the watched-file path can retry.
 #[derive(Debug)]
@@ -102,6 +158,8 @@ pub struct Shell {
     retry_after_failed_save: RefCell<HashMap<DocumentId, PathBuf>>,
     /// T078 developer tools state, output previews and log/JWT local views.
     tools: RefCell<Option<Rc<crate::wiring::tools::ToolsWiring>>>,
+    /// T103 optional extension-host wiring attached to this window.
+    extensions: RefCell<Option<Rc<crate::extensions::ExtensionWiring>>>,
     /// T088 performance wiring: asynchronous loading, background progress,
     /// shared cancellation and per-tab rendering/edit budgets.
     performance: RefCell<Option<Rc<crate::wiring::performance::PerformanceWiring>>>,
@@ -182,6 +240,23 @@ fn large_view_safe_action(action: &str, target: Option<&str>) -> bool {
             | "theme-follow-system"
             | "theme-preview"
             | "syntax-highlighting"
+            // Window-wide v1.0 controls stay reachable while the read-only
+            // large-file viewer is active. Document actions inside them (macro
+            // replay, document extension commands) still refuse the viewer's
+            // hidden editor placeholder themselves.
+            | "preferences"
+            | "show-preferences"
+            | "open-preferences"
+            | "macro-record"
+            | "macro-toggle-recording"
+            | "macro-cancel"
+            | "user-command"
+            | "run-user-command"
+            | "external-command"
+            | "cancel-user-command"
+            | "extension-enable"
+            | "extension-disable"
+            | "extension-cancel"
     ) || action.starts_with("recent-file-")
         || action.starts_with("open-recent-")
 }
@@ -318,6 +393,7 @@ impl Shell {
             session_controller: RefCell::default(),
             retry_after_failed_save: RefCell::default(),
             tools: RefCell::default(),
+            extensions: RefCell::default(),
             performance: RefCell::default(),
             go_to_line_dialog: RefCell::default(),
             restoring_with_panel_focus: Cell::new(false),
@@ -569,6 +645,15 @@ impl Shell {
 
     pub(crate) fn attach_tools(&self, tools: Rc<crate::wiring::tools::ToolsWiring>) {
         *self.tools.borrow_mut() = Some(tools);
+    }
+
+    /// The installed optional extension-host wiring, if any.
+    pub fn extensions(&self) -> Option<Rc<crate::extensions::ExtensionWiring>> {
+        self.extensions.borrow().clone()
+    }
+
+    pub(crate) fn attach_extensions(&self, extensions: Rc<crate::extensions::ExtensionWiring>) {
+        *self.extensions.borrow_mut() = Some(extensions);
     }
 
     pub fn conflict_manager(&self) -> std::cell::Ref<'_, ConflictManager> {
@@ -1193,8 +1278,14 @@ impl Shell {
                 return false;
             }
         }
-        let text = tab.engine().text();
-        let bytes = match tab.encode_for_save() {
+        let (trim_trailing_whitespace, ensure_final_newline) =
+            crate::wiring::preferences::installed(self)
+                .map(|wiring| wiring.committed_save_flags())
+                .unwrap_or((false, false));
+        let buffer_text = tab.engine().text();
+        let text =
+            normalize_save_text(&buffer_text, trim_trailing_whitespace, ensure_final_newline);
+        let bytes = match tab.encode_text_for_save(&text) {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.show_status(
@@ -1302,7 +1393,6 @@ impl Shell {
                 },
             }
         };
-        let revision = tab.engine().version().revision.0;
         let result: Result<WriteResult, crate::ports::StorageError> =
             if let Some(format) = legacy_format {
                 save_with_recheck(
@@ -1329,7 +1419,7 @@ impl Shell {
                     Ok(()) => match rustpad_storage::files::write_exact(&target, &bytes) {
                         Ok(()) => Ok(WriteResult::Written(DiskVersion {
                             path: target.clone(),
-                            text: text.clone(),
+                            text: text.to_string(),
                             format: rustpad_storage::FileFormat {
                                 encoding: rustpad_storage::Encoding::Utf8,
                                 line_ending: rustpad_storage::LineEnding::detect(&text),
@@ -1377,6 +1467,7 @@ impl Shell {
                     modes.clear_conflict(tab.id());
                 }
                 if let Some(runtime) = self.session.borrow().as_ref() {
+                    let revision = tab.engine().version().revision.0;
                     runtime.mark_saved(tab, revision);
                 }
                 if let Some(recents) = self.recents.borrow().as_ref() {
@@ -1390,7 +1481,10 @@ impl Shell {
                 self.schedule_state_after_change();
                 true
             }
-            Ok(WriteResult::Conflict(conflict)) => {
+            Ok(WriteResult::Conflict(mut conflict)) => {
+                // The retained local snapshot describes the live buffer, which
+                // is still the un-normalized text until a save is confirmed.
+                conflict.local = buffer_text;
                 self.conflicts
                     .borrow_mut()
                     .record_blocked_save(conflict.clone(), !same_as_current);
@@ -1993,7 +2087,12 @@ impl Shell {
                         return;
                     }
                     if let Some(tab) = shell.current() {
-                        execute_in_tab(tab.engine(), command, &shell.status);
+                        let preferences = crate::wiring::preferences::installed(shell);
+                        execute_in_tab(tab.engine(), command, &shell.status, |language| {
+                            preferences
+                                .as_ref()
+                                .is_none_or(|preferences| preferences.formatter_enabled(language))
+                        });
                         shell.tabs().changed();
                     }
                 }),
@@ -2247,18 +2346,11 @@ fn observe_chooser_path(
 
 /// Parse a registry accelerator into a GTK trigger. The registry compares
 /// keys case-insensitively (`<Control>f2`, `<Control><Shift>up`), while GDK
-/// key names are case-sensitive (`F2`, `Up`). Try the spelling as given, then
-/// the capitalised key name, so every shell accelerator gets a shortcut.
+/// key names are case-sensitive (`F2`, `Up`, `BackSpace`, `Page_Up`,
+/// `KP_Enter`). Translate the normalized key token to its GDK spelling so every
+/// accepted named key gets a real shortcut trigger.
 pub(crate) fn shortcut_trigger(accel: &str) -> Option<gtk::ShortcutTrigger> {
-    if let Some(trigger) = gtk::ShortcutTrigger::parse_string(accel) {
-        return Some(trigger);
-    }
-    let split = accel.rfind('>').map_or(0, |i| i + 1);
-    let (mods, key) = accel.split_at(split);
-    let mut chars = key.chars();
-    let first = chars.next()?;
-    let capitalised = format!("{mods}{}{}", first.to_ascii_uppercase(), chars.as_str());
-    gtk::ShortcutTrigger::parse_string(&capitalised)
+    gtk::ShortcutTrigger::parse_string(&crate::keymap::model::gtk_accelerator(accel)?)
 }
 
 fn install_css(window: &gtk::Window) {
@@ -2280,7 +2372,11 @@ fn install_css(window: &gtk::Window) {
 fn menu_item(spec: &CommandSpec) -> gio::MenuItem {
     let detailed = spec.detailed_action();
     let item = gio::MenuItem::new(Some(spec.label), Some(detailed.as_str()));
-    if let Some(accel) = spec.binding.accelerator() {
+    if let Some(accel) = spec
+        .binding
+        .accelerator()
+        .and_then(crate::keymap::model::gtk_accelerator)
+    {
         // Shown next to the item; registration is decided by the binding.
         item.set_attribute_value("accel", Some(&accel.to_variant()));
     }
@@ -2337,4 +2433,397 @@ pub fn build_toolbar(registry: &CommandRegistry) -> gtk::Box {
         toolbar.append(&button);
     }
     toolbar
+}
+
+/// Focused shell regressions for the committed save-time normalization flags:
+/// exact written bytes, one undoable live-buffer normalization, failed writes
+/// and conflicts preserving buffer/history, and codec-safe saves.
+#[cfg(test)]
+mod save_flag_regression_tests {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::ports::{gtk_thread, FileFormat, LoadedText, StorageError};
+    use crate::wiring::preferences::{install_with_path, install_with_settings, PreferencesWiring};
+    use gtk::glib;
+    use rustpad_settings::config::Settings;
+    use rustpad_storage::codec::Encoding as CodecEncoding;
+
+    fn pump() {
+        let context = glib::MainContext::default();
+        for _ in 0..10 {
+            while context.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "rustpad-save-flags-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct TestStore {
+        files: RefCell<HashMap<PathBuf, Vec<u8>>>,
+        saves: Cell<usize>,
+        fail_save: Cell<bool>,
+    }
+
+    impl FileStore for TestStore {
+        fn load(&self, path: &Path) -> Result<LoadedText, StorageError> {
+            let bytes = self.files.borrow().get(path).cloned();
+            let bytes = bytes.ok_or_else(|| StorageError::Io(io::ErrorKind::NotFound.into()))?;
+            LoadedText::from_bytes(&bytes)
+        }
+
+        fn load_bytes(&self, path: &Path) -> Result<Vec<u8>, StorageError> {
+            let bytes = self.files.borrow().get(path).cloned();
+            bytes.ok_or_else(|| StorageError::Io(io::ErrorKind::NotFound.into()))
+        }
+
+        fn save(&self, path: &Path, text: &str, format: FileFormat) -> Result<(), StorageError> {
+            if self.fail_save.get() {
+                return Err(StorageError::Io(io::Error::other("simulated save failure")));
+            }
+            self.files
+                .borrow_mut()
+                .insert(path.to_path_buf(), format.encoding.encode(text));
+            self.saves.set(self.saves.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn normalization_settings(trim: bool, final_newline: bool) -> Settings {
+        let mut settings = Settings::default();
+        settings.editor.trim_trailing_whitespace_on_save = trim;
+        settings.editor.ensure_final_newline = final_newline;
+        settings
+    }
+
+    fn shell_with_store(
+        store: Rc<TestStore>,
+        settings: Settings,
+    ) -> (gtk::Window, Rc<Shell>, Rc<PreferencesWiring>) {
+        let window = gtk::Window::new();
+        let shell = Shell::with_registry(
+            &window,
+            CommandRegistry::with_builtin(),
+            store as Rc<dyn FileStore>,
+        );
+        let wiring = install_with_settings(&shell, settings);
+        shell.present();
+        pump();
+        (window, shell, wiring)
+    }
+
+    fn user_insert(tab: &Tab, text: &str) {
+        let buffer = tab.engine().buffer();
+        buffer.begin_user_action();
+        buffer.insert(&mut buffer.end_iter(), text);
+        buffer.end_user_action();
+    }
+
+    #[test]
+    fn save_flags_normalize_exact_bytes_with_one_undo() {
+        gtk_thread::run(|| {
+            let path = PathBuf::from("/memory/mixed.txt");
+            let original = "a \t\r\nb\t\rc  \nd \t";
+            let expected = "a\r\nb\rc\nd\n";
+            let store = Rc::new(TestStore::default());
+            store
+                .files
+                .borrow_mut()
+                .insert(path.clone(), original.as_bytes().to_vec());
+            let (window, shell, wiring) =
+                shell_with_store(store.clone(), normalization_settings(true, true));
+
+            let tab = shell.open_path(&path).unwrap();
+            assert_eq!(tab.engine().text(), original);
+            assert!(!tab.engine().buffer().can_undo());
+
+            assert!(shell.save_tab(&tab, None));
+            assert_eq!(
+                store.files.borrow().get(&path).unwrap().as_slice(),
+                expected.as_bytes()
+            );
+            assert_eq!(tab.engine().text(), expected);
+            assert!(!tab.is_dirty());
+            let file_state = tab.file_state();
+            assert_eq!(file_state.saved_text(), expected);
+            drop(file_state);
+            assert_eq!(tab.raw_baseline().unwrap().as_slice(), expected.as_bytes());
+            assert_eq!(store.saves.get(), 1);
+
+            // The live normalization is exactly one undo unit and restores the
+            // original mixed-ending buffer text.
+            assert!(tab.engine().buffer().can_undo());
+            assert!(tab.engine().undo());
+            assert_eq!(tab.engine().text(), original);
+            assert!(!tab.engine().undo());
+            assert!(tab.is_dirty());
+
+            // Redo returns to the saved text and makes the tab clean again.
+            let buffer = tab.engine().buffer();
+            assert!(buffer.can_redo());
+            buffer.redo();
+            assert_eq!(tab.engine().text(), expected);
+            assert!(!tab.is_dirty());
+
+            window.destroy();
+            drop(wiring);
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn save_flags_follow_each_document_ending_and_keep_empty_empty() {
+        gtk_thread::run(|| {
+            let store = Rc::new(TestStore::default());
+            let cases: Vec<(&str, &str, &str)> = vec![
+                ("crlf", "x \r\ny\t", "x\r\ny\r\n"),
+                ("cr", "x \ry\t", "x\ry\r"),
+                ("lf", "x \ny\t", "x\ny\n"),
+                // Mixed text uses the established LF convention for an added
+                // final newline while preserving every existing terminator.
+                ("mixed", "a\r\nb\nc\rd \t", "a\r\nb\nc\rd\n"),
+                ("mixed_final", "a\r\nb\nc\r", "a\r\nb\nc\r"),
+                ("already_final", "x \n\n", "x\n\n"),
+                ("empty", "", ""),
+            ];
+            for (name, original, _) in &cases {
+                let path = PathBuf::from(format!("/memory/{name}.txt"));
+                store
+                    .files
+                    .borrow_mut()
+                    .insert(path, original.as_bytes().to_vec());
+            }
+            let (window, shell, wiring) =
+                shell_with_store(store.clone(), normalization_settings(true, true));
+            for (name, original, expected) in cases {
+                let path = PathBuf::from(format!("/memory/{name}.txt"));
+                let tab = shell.open_path(&path).unwrap();
+                assert_eq!(tab.engine().text(), original, "{name}");
+                assert!(shell.save_tab(&tab, None), "{name}");
+                assert_eq!(
+                    store.files.borrow().get(&path).unwrap().as_slice(),
+                    expected.as_bytes(),
+                    "{name}: exact written bytes"
+                );
+                assert_eq!(tab.engine().text(), expected, "{name}");
+                assert_eq!(tab.raw_baseline().unwrap().as_slice(), expected.as_bytes());
+            }
+            window.destroy();
+            drop(wiring);
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn save_flags_only_use_committed_preferences() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("committed");
+            let settings_path = scratch.path("settings.toml");
+            let path = PathBuf::from("/memory/committed.txt");
+            let original = "raw \t\r\nline";
+            let store = Rc::new(TestStore::default());
+            store
+                .files
+                .borrow_mut()
+                .insert(path.clone(), original.as_bytes().to_vec());
+            let window = gtk::Window::new();
+            let shell = Shell::with_registry(
+                &window,
+                CommandRegistry::with_builtin(),
+                store.clone() as Rc<dyn FileStore>,
+            );
+            let wiring = install_with_path(&shell, &settings_path);
+            shell.present();
+            pump();
+
+            let tab = shell.open_path(&path).unwrap();
+            wiring.update_editor(|editor| {
+                editor.trim_trailing_whitespace_on_save = true;
+                editor.ensure_final_newline = true;
+            });
+            assert!(shell.save_tab(&tab, None));
+            assert_eq!(
+                store.files.borrow().get(&path).unwrap().as_slice(),
+                original.as_bytes()
+            );
+            assert_eq!(tab.engine().text(), original);
+
+            wiring.apply().expect("apply committed preferences");
+            assert!(shell.save_tab(&tab, None));
+            assert_eq!(
+                store.files.borrow().get(&path).unwrap().as_slice(),
+                b"raw\r\nline\r\n"
+            );
+            assert_eq!(tab.engine().text(), "raw\r\nline\r\n");
+
+            window.destroy();
+            drop(wiring);
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn failed_save_and_conflict_leave_buffer_and_undo_intact() {
+        gtk_thread::run(|| {
+            let path = PathBuf::from("/memory/fail.txt");
+            let original = "keep  \r\nnext\t";
+            let store = Rc::new(TestStore::default());
+            store
+                .files
+                .borrow_mut()
+                .insert(path.clone(), original.as_bytes().to_vec());
+            let (window, shell, wiring) =
+                shell_with_store(store.clone(), normalization_settings(true, true));
+
+            let tab = shell.open_path(&path).unwrap();
+            user_insert(&tab, "!");
+            let edited = tab.engine().text();
+            let version = tab.engine().version();
+            store.fail_save.set(true);
+            assert!(!shell.save_tab(&tab, None));
+            assert_eq!(
+                store.files.borrow().get(&path).unwrap().as_slice(),
+                original.as_bytes()
+            );
+            assert_eq!(tab.engine().text(), edited);
+            assert_eq!(tab.engine().version(), version);
+            assert!(tab.is_dirty());
+            assert!(tab.engine().undo());
+            assert_eq!(tab.engine().text(), original);
+
+            // A recheck conflict blocks the write without touching the buffer
+            // or its undo history.
+            let conflict_path = PathBuf::from("/memory/conflict.txt");
+            store
+                .files
+                .borrow_mut()
+                .insert(conflict_path.clone(), original.as_bytes().to_vec());
+            store.fail_save.set(false);
+            let conflict_tab = shell.open_path(&conflict_path).unwrap();
+            user_insert(&conflict_tab, "?");
+            let edited_conflict = conflict_tab.engine().text();
+            let version_conflict = conflict_tab.engine().version();
+            store
+                .files
+                .borrow_mut()
+                .insert(conflict_path.clone(), b"external\r\n".to_vec());
+            assert!(!shell.save_tab(&conflict_tab, None));
+            assert_eq!(conflict_tab.engine().text(), edited_conflict);
+            assert_eq!(conflict_tab.engine().version(), version_conflict);
+            assert_eq!(
+                store.files.borrow().get(&conflict_path).unwrap().as_slice(),
+                b"external\r\n"
+            );
+            assert!(conflict_tab.is_dirty());
+            assert!(shell
+                .pending_conflicts()
+                .iter()
+                .any(|conflict| conflict.local == edited_conflict));
+            assert!(conflict_tab.engine().undo());
+            assert_eq!(conflict_tab.engine().text(), original);
+
+            window.destroy();
+            drop(wiring);
+            drop(shell);
+            drop(window);
+        });
+    }
+
+    #[test]
+    fn save_as_and_non_utf8_encoding_preserve_normal_paths() {
+        gtk_thread::run(|| {
+            let scratch = Scratch::new("codec");
+            let path = scratch.path("turkish.txt");
+            let original = "Şehir  \r\nx\t";
+            let original_bytes = CodecEncoding::Windows1254.encode(original).unwrap();
+            fs::write(&path, &original_bytes).unwrap();
+
+            let window = gtk::Window::new();
+            let shell = Shell::new(&window);
+            let wiring = install_with_settings(&shell, normalization_settings(true, true));
+            shell.present();
+            pump();
+
+            let tab = shell
+                .open_path_with_encoding(&path, Some(CodecEncoding::Windows1254))
+                .unwrap();
+            assert_eq!(tab.engine().text(), original);
+            assert!(shell.save_tab(&tab, None));
+            let expected = "Şehir\r\nx\r\n";
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                CodecEncoding::Windows1254.encode(expected).unwrap()
+            );
+            assert_eq!(tab.engine().text(), expected);
+            assert!(!tab.is_dirty());
+            assert!(tab.engine().undo());
+            assert_eq!(tab.engine().text(), original);
+
+            // Unrepresentable text is rejected before any write or buffer edit.
+            let before_invalid = fs::read(&path).unwrap();
+            user_insert(&tab, "😀");
+            let invalid_text = tab.engine().text();
+            let invalid_version = tab.engine().version();
+            assert!(!shell.save_tab(&tab, None));
+            assert_eq!(fs::read(&path).unwrap(), before_invalid);
+            assert_eq!(tab.engine().text(), invalid_text);
+            assert_eq!(tab.engine().version(), invalid_version);
+            assert!(shell.status_label().text().contains("Could not save"));
+            assert!(tab.engine().undo());
+            assert_eq!(tab.engine().text(), original);
+
+            // Save As normalizes an untitled buffer and adopts the new path,
+            // baseline and raw bytes coherently.
+            let dest = scratch.path("saved-as.txt");
+            let save_as_tab = shell.new_tab();
+            save_as_tab.engine().load("as \r\nnew\t");
+            assert!(shell.save_tab(&save_as_tab, Some(&dest)));
+            assert_eq!(fs::read(&dest).unwrap(), b"as\r\nnew\r\n");
+            assert_eq!(save_as_tab.engine().text(), "as\r\nnew\r\n");
+            assert_eq!(save_as_tab.path(), Some(dest));
+            assert_eq!(
+                save_as_tab.raw_baseline().unwrap().as_slice(),
+                b"as\r\nnew\r\n"
+            );
+            assert!(!save_as_tab.is_dirty());
+
+            window.destroy();
+            drop(wiring);
+            drop(shell);
+            drop(window);
+        });
+    }
 }

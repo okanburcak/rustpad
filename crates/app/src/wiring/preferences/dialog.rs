@@ -17,9 +17,20 @@ use rustpad_settings::config::{
 
 use super::PreferencesWiring;
 
+const DEFAULT_LANGUAGES: [(&str, &str); 5] = [
+    ("auto", "Automatic"),
+    ("plain", "Plain Text"),
+    ("json", "JSON"),
+    ("xml", "XML"),
+    ("rust", "Rust"),
+];
+
 /// The live preferences dialog window and its widget handles.
 pub struct PreferencesDialog {
     window: gtk::Window,
+    // GTK disconnects the transient during child disposal. Retain the GObject
+    // even if the editor window was destroyed before the dialog's last handle.
+    transient_parent: Option<gtk::Window>,
     wiring: Weak<PreferencesWiring>,
     updating: Cell<bool>,
     closing: Cell<bool>,
@@ -38,6 +49,7 @@ pub struct PreferencesDialog {
     bracket_check: gtk::CheckButton,
     trim_spaces_check: gtk::CheckButton,
     final_newline_check: gtk::CheckButton,
+    default_language_dropdown: gtk::DropDown,
 
     // Appearance and toolbar page.
     theme_dropdown: gtk::DropDown,
@@ -48,6 +60,7 @@ pub struct PreferencesDialog {
     reset_toolbar_button: gtk::Button,
     preview_holder: gtk::Box,
     preview: RefCell<Option<crate::appearance::ThemePreview>>,
+    custom_theme: Rc<super::custom_theme::CustomThemePanel>,
 
     // Shortcuts page.
     shortcuts_panel: Rc<crate::keymap::ShortcutsPanel>,
@@ -60,6 +73,7 @@ pub struct PreferencesDialog {
     command_label_entry: gtk::Entry,
     command_program_entry: gtk::Entry,
     command_args_view: gtk::TextView,
+    command_args_json: gtk::CheckButton,
     command_timeout_spin: gtk::SpinButton,
     command_output_spin: gtk::SpinButton,
     command_message: gtk::Label,
@@ -80,6 +94,14 @@ pub struct PreferencesDialog {
     defaults_button: gtk::Button,
     status_label: gtk::Label,
     diagnostics_label: gtk::Label,
+}
+
+impl Drop for PreferencesDialog {
+    fn drop(&mut self) {
+        if self.transient_parent.is_some() {
+            self.window.set_transient_for(None::<&gtk::Window>);
+        }
+    }
 }
 
 fn theme_index(theme: SettingsTheme) -> u32 {
@@ -123,16 +145,28 @@ fn command_args_text(view: &gtk::TextView) -> String {
         .to_string()
 }
 
-fn parse_command_args(raw: &str) -> Vec<String> {
-    if raw.is_empty() {
-        return Vec::new();
+fn line_arguments(args: &[String]) -> Option<String> {
+    let text = args.join("\n");
+    (!args.iter().any(|arg| arg.contains(['\n', '\r']))
+        && text.lines().eq(args.iter().map(String::as_str)))
+    .then_some(text)
+}
+
+fn parse_command_args(raw: &str, json: bool) -> Result<Vec<String>, String> {
+    if json {
+        rustpad_extensions::serde_json::from_str(raw).map_err(|error| error.to_string())
+    } else {
+        Ok(raw.lines().map(str::to_owned).collect())
     }
-    raw.lines().map(str::to_owned).collect()
+}
+
+fn json_arguments(args: &[String]) -> String {
+    rustpad_extensions::serde_json::to_string_pretty(args).expect("strings serialize to JSON")
 }
 
 impl PreferencesDialog {
     fn build(wiring: &Rc<PreferencesWiring>) -> Rc<Self> {
-        let shell = wiring.shell();
+        let transient_parent = wiring.shell().map(|shell| shell.window().clone());
         let window = gtk::Window::builder()
             .title("RustPad Preferences")
             .modal(false)
@@ -140,9 +174,7 @@ impl PreferencesDialog {
             .default_width(780)
             .default_height(620)
             .build();
-        if let Some(shell) = &shell {
-            window.set_transient_for(Some(shell.window()));
-        }
+        window.set_transient_for(transient_parent.as_ref());
 
         let notebook = gtk::Notebook::new();
         notebook.set_hexpand(true);
@@ -166,6 +198,8 @@ impl PreferencesDialog {
         let bracket_check = gtk::CheckButton::with_label("Bracket matching");
         let trim_spaces_check = gtk::CheckButton::with_label("Trim trailing whitespace on save");
         let final_newline_check = gtk::CheckButton::with_label("Ensure final newline on save");
+        let default_language_dropdown =
+            gtk::DropDown::from_strings(&DEFAULT_LANGUAGES.map(|(_, label)| label));
         let mut row = 0;
         add_row(&editor_grid, row, "Highlighting", &syntax_check);
         row += 1;
@@ -190,6 +224,13 @@ impl PreferencesDialog {
         add_row(&editor_grid, row, "Save", &trim_spaces_check);
         row += 1;
         add_row(&editor_grid, row, "Final newline", &final_newline_check);
+        row += 1;
+        add_row(
+            &editor_grid,
+            row,
+            "New tab language",
+            &default_language_dropdown,
+        );
         editor_page.append(&editor_grid);
         notebook.append_page(&editor_page, Some(&gtk::Label::new(Some("Editor"))));
 
@@ -200,6 +241,7 @@ impl PreferencesDialog {
         appearance_grid.set_column_spacing(10);
         let theme_dropdown = gtk::DropDown::from_strings(&["Follow System", "Light", "Dark"]);
         let font_family_entry = gtk::Entry::new();
+        font_family_entry.set_max_length(128);
         font_family_entry.set_placeholder_text(Some("Monospace"));
         let font_size_spin = gtk::SpinButton::with_range(6.0, 72.0, 1.0);
         font_size_spin.set_numeric(true);
@@ -212,6 +254,8 @@ impl PreferencesDialog {
 
         let preview_holder = gtk::Box::new(gtk::Orientation::Vertical, 4);
         appearance_page.append(&preview_holder);
+        let custom_theme_panel = super::custom_theme::CustomThemePanel::new(wiring);
+        appearance_page.append(custom_theme_panel.widget());
 
         let toolbar_heading = gtk::Label::new(Some(
             "Toolbar buttons — reorder with Up/Down, toggle visibility, or reset to defaults. Menus and shortcuts remain available.",
@@ -259,7 +303,7 @@ impl PreferencesDialog {
         tools_page.append(&formatter_grid);
 
         let command_heading = gtk::Label::new(Some(
-            "User commands run only from Tools > User Commands, with arguments passed directly (one argument per line).",
+            "Run commands from Tools > User Commands. Enter one argument per line or use a JSON array for empty and multiline arguments.",
         ));
         command_heading.set_xalign(0.0);
         command_heading.set_wrap(true);
@@ -279,6 +323,7 @@ impl PreferencesDialog {
         command_args_scroll.set_min_content_height(64);
         command_args_scroll.set_hexpand(true);
         command_args_scroll.set_child(Some(&command_args_view));
+        let command_args_json = gtk::CheckButton::with_label("Use a JSON array");
         let command_timeout_spin = gtk::SpinButton::with_range(1.0, 3_600_000.0, 500.0);
         command_timeout_spin.set_numeric(true);
         command_timeout_spin.set_value(10_000.0);
@@ -289,8 +334,9 @@ impl PreferencesDialog {
         add_row(&command_grid, 1, "Label", &command_label_entry);
         add_row(&command_grid, 2, "Program", &command_program_entry);
         add_row(&command_grid, 3, "Arguments", &command_args_scroll);
-        add_row(&command_grid, 4, "Timeout (ms)", &command_timeout_spin);
-        add_row(&command_grid, 5, "Max output bytes", &command_output_spin);
+        add_row(&command_grid, 4, "Argument format", &command_args_json);
+        add_row(&command_grid, 5, "Timeout (ms)", &command_timeout_spin);
+        add_row(&command_grid, 6, "Max output bytes", &command_output_spin);
         tools_page.append(&command_grid);
         let command_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let save_command_button = gtk::Button::with_label("Add / Update Command");
@@ -380,6 +426,7 @@ impl PreferencesDialog {
 
         Rc::new(Self {
             window,
+            transient_parent,
             wiring: Rc::downgrade(wiring),
             updating: Cell::new(false),
             closing: Cell::new(false),
@@ -396,6 +443,7 @@ impl PreferencesDialog {
             bracket_check,
             trim_spaces_check,
             final_newline_check,
+            default_language_dropdown,
             theme_dropdown,
             font_family_entry,
             font_size_spin,
@@ -404,6 +452,7 @@ impl PreferencesDialog {
             reset_toolbar_button,
             preview_holder,
             preview: RefCell::new(None),
+            custom_theme: custom_theme_panel,
             shortcuts_panel,
             json_formatter_check,
             xml_formatter_check,
@@ -412,6 +461,7 @@ impl PreferencesDialog {
             command_label_entry,
             command_program_entry,
             command_args_view,
+            command_args_json,
             command_timeout_spin,
             command_output_spin,
             command_message,
@@ -432,6 +482,13 @@ impl PreferencesDialog {
     }
 
     fn connect_signals(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.command_args_json.connect_toggled(move |check| {
+            if let Some(dialog) = weak.upgrade().filter(|dialog| !dialog.updating.get()) {
+                dialog.change_command_arg_format(check.is_active());
+            }
+        });
+
         // Editor checkboxes.
         type EditorToggle = fn(&mut EditorSettings, bool);
         let toggles: Vec<(&gtk::CheckButton, EditorToggle)> = vec![
@@ -480,6 +537,23 @@ impl PreferencesDialog {
                     wiring.update_editor(|editor| editor.tab_size = size);
                 }
             });
+        }
+
+        {
+            let weak = Rc::downgrade(self);
+            self.default_language_dropdown
+                .connect_selected_notify(move |dropdown| {
+                    let Some(dialog) = weak.upgrade().filter(|dialog| !dialog.updating.get())
+                    else {
+                        return;
+                    };
+                    if let (Some(wiring), Some((id, _))) = (
+                        dialog.wiring(),
+                        DEFAULT_LANGUAGES.get(dropdown.selected() as usize),
+                    ) {
+                        wiring.update_editor(|editor| editor.default_language = (*id).to_owned());
+                    }
+                });
         }
 
         // Theme and font previews.
@@ -650,13 +724,14 @@ impl PreferencesDialog {
         // Window close reverts unapplied previews (Cancel semantics).
         {
             let weak = Rc::downgrade(self);
-            self.window.connect_close_request(move |_| {
+            self.window.connect_close_request(move |window| {
+                window.set_transient_for(None::<&gtk::Window>);
                 if let Some(dialog) = weak.upgrade() {
                     if !dialog.closing.get() {
                         dialog.closing.set(true);
                         if let Some(wiring) = dialog.wiring() {
-                            wiring.cancel();
                             wiring.clear_dialog(&dialog);
+                            wiring.cancel();
                         }
                     }
                 }
@@ -703,6 +778,47 @@ impl PreferencesDialog {
 
     pub fn theme_dropdown(&self) -> &gtk::DropDown {
         &self.theme_dropdown
+    }
+
+    #[cfg(test)]
+    pub(super) fn default_language_dropdown(&self) -> &gtk::DropDown {
+        &self.default_language_dropdown
+    }
+
+    pub fn custom_theme_panel(&self) -> Rc<super::custom_theme::CustomThemePanel> {
+        self.custom_theme.clone()
+    }
+
+    pub fn custom_theme_text(&self) -> String {
+        self.custom_theme.text()
+    }
+
+    pub fn set_custom_theme_text(&self, text: &str) {
+        self.custom_theme.set_text(text);
+    }
+
+    pub fn custom_theme_status_text(&self) -> String {
+        self.custom_theme.status_text()
+    }
+
+    pub fn custom_theme_preview_button(&self) -> &gtk::Button {
+        self.custom_theme.preview_button()
+    }
+
+    pub fn custom_theme_apply_button(&self) -> &gtk::Button {
+        self.custom_theme.apply_button()
+    }
+
+    pub fn custom_theme_import_button(&self) -> &gtk::Button {
+        self.custom_theme.import_button()
+    }
+
+    pub fn custom_theme_export_button(&self) -> &gtk::Button {
+        self.custom_theme.export_button()
+    }
+
+    pub fn custom_theme_restore_button(&self) -> &gtk::Button {
+        self.custom_theme.restore_button()
     }
 
     pub fn shortcuts_panel(&self) -> Rc<crate::keymap::ShortcutsPanel> {
@@ -851,8 +967,8 @@ impl PreferencesDialog {
     pub fn cancel_and_close(self: &Rc<Self>) {
         self.closing.set(true);
         if let Some(wiring) = self.wiring() {
-            wiring.cancel();
             wiring.clear_dialog(self);
+            wiring.cancel();
         }
         self.window.close();
     }
@@ -882,35 +998,66 @@ impl PreferencesDialog {
                 self.macro_status.set_text(&error.to_string());
             }
             self.macro_name_entry.set_text("");
-        } else if let Err(error) = wiring.start_macro_recording() {
+        } else if let Err(error) = wiring.start_macro_recording_with_owner(true) {
             self.macro_status.set_text(&error.to_string());
         }
         self.refresh_macros_list();
+    }
+
+    fn change_command_arg_format(&self, as_json: bool) {
+        let raw = command_args_text(&self.command_args_view);
+        let converted = parse_command_args(&raw, !as_json).and_then(|args| {
+            if as_json {
+                Ok(json_arguments(&args))
+            } else {
+                line_arguments(&args).ok_or_else(|| {
+                    "This command needs a JSON array to preserve its arguments".to_owned()
+                })
+            }
+        });
+        match converted {
+            Ok(text) => {
+                self.command_args_view.buffer().set_text(&text);
+                self.command_message.set_text("");
+                self.command_message.remove_css_class("error");
+            }
+            Err(error) => {
+                self.updating.set(true);
+                self.command_args_json.set_active(!as_json);
+                self.updating.set(false);
+                self.command_message.set_text(&error);
+                self.command_message.add_css_class("error");
+            }
+        }
+    }
+
+    fn set_command_args_fields(&self, args: &[String]) {
+        let previous = self.updating.replace(true);
+        let plain = line_arguments(args);
+        self.command_args_json.set_active(plain.is_none());
+        let text = plain.unwrap_or_else(|| json_arguments(args));
+        self.command_args_view.buffer().set_text(&text);
+        self.updating.set(previous);
     }
 
     fn save_command_from_fields(self: &Rc<Self>) {
         let Some(wiring) = self.wiring() else {
             return;
         };
-        let id = self.command_id_entry.text().trim().to_owned();
-        let label_text = self.command_label_entry.text().trim().to_owned();
-        let program = self.command_program_entry.text().trim().to_owned();
-        if id.is_empty() || program.is_empty() {
-            self.command_message
-                .set_text("Command id and program are required");
-            self.command_message.add_css_class("error");
-            return;
-        }
-        let label = if label_text.is_empty() {
-            id.clone()
-        } else {
-            label_text
+        let raw = command_args_text(&self.command_args_view);
+        let args = match parse_command_args(&raw, self.command_args_json.is_active()) {
+            Ok(args) => args,
+            Err(error) => {
+                self.command_message
+                    .set_text(&format!("Could not parse arguments: {error}"));
+                self.command_message.add_css_class("error");
+                return;
+            }
         };
-        let args = parse_command_args(&command_args_text(&self.command_args_view));
         let command = SettingsUserCommand {
-            id,
-            label,
-            program,
+            id: self.command_id_entry.text().to_string(),
+            label: self.command_label_entry.text().to_string(),
+            program: self.command_program_entry.text().to_string(),
             args,
             timeout_ms: self.command_timeout_spin.value().round().max(1.0) as u64,
             max_output_bytes: self.command_output_spin.value().round().max(1.0) as u64,
@@ -923,7 +1070,7 @@ impl PreferencesDialog {
                 self.command_id_entry.set_text("");
                 self.command_label_entry.set_text("");
                 self.command_program_entry.set_text("");
-                self.command_args_view.buffer().set_text("");
+                self.set_command_args_fields(&[]);
             }
             Err(error) => {
                 self.command_message.set_text(&error);
@@ -948,9 +1095,7 @@ impl PreferencesDialog {
         self.command_id_entry.set_text(&command.id);
         self.command_label_entry.set_text(&command.label);
         self.command_program_entry.set_text(&command.program);
-        self.command_args_view
-            .buffer()
-            .set_text(&command.args.join("\n"));
+        self.set_command_args_fields(&command.args);
         self.command_timeout_spin
             .set_value(command.timeout_ms as f64);
         self.command_output_spin
@@ -982,6 +1127,12 @@ impl PreferencesDialog {
             .set_active(editor.trim_trailing_whitespace_on_save);
         self.final_newline_check
             .set_active(editor.ensure_final_newline);
+        self.default_language_dropdown.set_selected(
+            DEFAULT_LANGUAGES
+                .iter()
+                .position(|(id, _)| *id == editor.default_language)
+                .unwrap_or_default() as u32,
+        );
 
         self.theme_dropdown
             .set_selected(theme_index(draft.appearance.theme));
@@ -1018,6 +1169,7 @@ impl PreferencesDialog {
         self.refresh_commands_list();
         self.refresh_macros_list();
         self.show_theme_preview(draft.appearance.theme);
+        self.custom_theme.refresh(&wiring);
     }
 
     fn refresh_toolbar_list(self: &Rc<Self>) {
@@ -1030,20 +1182,15 @@ impl PreferencesDialog {
             self.toolbar_box.remove(&child);
         }
         for entry in model.entries() {
+            if !entry.known {
+                // Compatible future actions are preserved in settings but are
+                // neither rendered in nor toggleable from this toolbar editor.
+                continue;
+            }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let check = gtk::CheckButton::with_label("");
             check.set_active(entry.visible);
-            if !entry.known {
-                check.set_tooltip_text(Some(
-                    "Compatible future toolbar action preserved from this profile",
-                ));
-            }
-            let label_text = if entry.known {
-                entry.label.clone()
-            } else {
-                format!("{} (future)", entry.action)
-            };
-            let label = gtk::Label::new(Some(&label_text));
+            let label = gtk::Label::new(Some(&entry.label));
             label.set_xalign(0.0);
             label.set_hexpand(true);
             let up = gtk::Button::with_label("Up");
@@ -1207,7 +1354,9 @@ impl PreferencesDialog {
                         if let Some(wiring) = dialog.wiring() {
                             let repetitions =
                                 dialog.macro_repetitions_spin.value().round().max(1.0) as usize;
-                            if let Err(error) = wiring.start_macro_replay(&name, repetitions) {
+                            if let Err(error) =
+                                wiring.start_macro_replay_with_owner(&name, repetitions, true)
+                            {
                                 dialog
                                     .macro_status
                                     .set_text(&format!("Macro `{name}`: {error}"));
@@ -1278,4 +1427,33 @@ pub(super) fn show_dialog(wiring: &Rc<PreferencesWiring>) -> Rc<PreferencesDialo
     dialog.refresh_from_wiring();
     dialog.window.present();
     dialog
+}
+
+#[cfg(test)]
+mod command_args_tests {
+    use super::*;
+
+    #[test]
+    fn t098_editor_preserves_ordinary_and_json_argument_arrays() {
+        let ordinary = [
+            "first".to_owned(),
+            "two words".to_owned(),
+            r"\n literal".to_owned(),
+        ];
+        let text = line_arguments(&ordinary).unwrap();
+        assert_eq!(parse_command_args(&text, false).unwrap(), ordinary);
+        let complex = [
+            "".to_owned(),
+            "one\ntwo".to_owned(),
+            "İzmir".to_owned(),
+            r"\n".to_owned(),
+            "".to_owned(),
+        ];
+        assert!(line_arguments(&complex).is_none());
+        assert_eq!(
+            parse_command_args(&json_arguments(&complex), true).unwrap(),
+            complex
+        );
+        assert!(parse_command_args("[42]", true).is_err());
+    }
 }

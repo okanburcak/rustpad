@@ -161,10 +161,7 @@ fn toolbar_has_action(shell: &Shell, action: &str) -> bool {
     while let Some(widget) = child {
         child = widget.next_sibling();
         if let Some(button) = widget.downcast_ref::<gtk::Button>() {
-            if button
-                .action_name()
-                .is_some_and(|name| name.to_string() == wanted)
-            {
+            if button.action_name().is_some_and(|name| name == wanted) {
                 return true;
             }
         }
@@ -1111,6 +1108,9 @@ fn t102_disk_failures_preserve_documents_and_surface_errors() {
         assert!(save_tab.is_dirty());
         assert_eq!(save_tab.engine().text(), "disk original\nbuffer update\n");
         assert!(write_failure.is_dir(), "failed save left target untouched");
+        // Opening the tab schedules an independent atomic workspace write.
+        // Check for abandoned files after that writer has finished.
+        runtime.flush_state(shell.tabs()).unwrap();
         assert_no_temporary_files(&scratch.0);
 
         fs::remove_dir(&write_failure).unwrap();
@@ -1124,6 +1124,7 @@ fn t102_disk_failures_preserve_documents_and_surface_errors() {
             fs::read_to_string(&write_failure).unwrap(),
             "disk original\nbuffer update\n"
         );
+        runtime.flush_state(shell.tabs()).unwrap();
         assert_no_temporary_files(&scratch.0);
 
         window.destroy();
@@ -1393,7 +1394,9 @@ fn t102_prolonged_use_keeps_state_durable_and_bounded() {
         assert_eq!(restored.engine().text(), expected);
         assert!(!restored.is_dirty());
         assert_eq!(restored.cursor_byte(), cursor);
-        let restored_drafts = shell2.session().unwrap().journal().recover().unwrap();
+        let runtime2 = shell2.session().unwrap();
+        runtime2.flush_state(shell2.tabs()).unwrap();
+        let restored_drafts = runtime2.journal().recover().unwrap();
         assert!(restored_drafts.drafts.is_empty());
         assert_no_temporary_files(&scratch.0);
 

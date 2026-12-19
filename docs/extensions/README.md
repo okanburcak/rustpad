@@ -65,7 +65,7 @@ shadow a built-in feature/command (`format`, `minify`, `validate`, `save`,
 | --- | --- | --- |
 | `document.read` | Receive `DocumentSnapshot` values (text, language, revision). | Command requiring it is denied if ungranted; without it no snapshot is attached to requests. |
 | `document.edit` | Return `EditProposal` values the host may commit. | Denied before dispatch if a command requires it; also checked before accepting an edit response and again at commit. |
-| `selection.read` | Receive the active selection byte range in snapshots. | Snapshots have `selection = None` when ungranted; a command requiring it is denied. |
+| `selection.read` | Receive the active selection byte range. | The range is omitted without a grant. A command requiring it is denied. |
 | `workspace.read` | Read bounded, explicitly exposed workspace metadata. | Reserved for workspace-aware commands; checked the same way. |
 
 Every command descriptor has a `requires` set. A manifest must declare every
@@ -185,7 +185,10 @@ Extension to host:
 ```
 
 `InvokeRequest.document` is present only when `document.read` was granted, and
-its `selection` only when `selection.read` was granted. `arguments` is a
+its `selection` only when `selection.read` was granted. For a selection-only
+grant, the range is in the optional top-level `InvokeRequest.selection` field
+and no document content is sent. The range is absent when there is no selection.
+`arguments` is a
 JSON value for command-specific options. A completed output `message` is
 bounded to `MAX_OUTPUT_BYTES` (64 KiB); longer responses are rejected with
 `InvalidResponse`.

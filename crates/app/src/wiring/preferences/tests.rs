@@ -265,6 +265,9 @@ fn t098_live_apply_cancel_restart_shortcuts_theme_toolbar_and_core_commands() {
 version = 1
 future_root = "kept"
 
+[editor]
+default_language = "xml"
+
 [appearance]
 theme = "light"
 "#;
@@ -276,6 +279,18 @@ theme = "light"
         let wiring = install_with_path(&shell, &path);
         shell.present();
         pump();
+
+        assert_eq!(
+            shell.current().unwrap().engine().language(),
+            Some(Language::Xml)
+        );
+        assert_eq!(
+            shell
+                .actions()
+                .action_state("set-language")
+                .and_then(|state| state.get::<String>()),
+            Some("xml".to_owned())
+        );
 
         assert_eq!(
             wiring.draft_settings().appearance.theme,
@@ -448,6 +463,8 @@ fn t098_live_dialog_defaults_apply_cancel_buttons() {
         let dialog = wiring.open_dialog();
         pump();
         dialog.select_theme(SettingsTheme::Dark);
+        dialog.default_language_dropdown().set_selected(3);
+        assert_eq!(wiring.draft_settings().editor.default_language, "xml");
         assert_eq!(shell.theme_controller().unwrap().mode(), ThemeMode::Dark);
         wiring.move_toolbar_action_up("save");
         dialog.reset_toolbar_button().emit_clicked();
@@ -471,6 +488,7 @@ fn t098_live_dialog_defaults_apply_cancel_buttons() {
             Settings::default().appearance.toolbar_actions
         );
         assert!(!path.exists(), "Cancel must not create or write settings");
+        assert_eq!(wiring.draft_settings().editor.default_language, "auto");
 
         let dialog = wiring.open_dialog();
         pump();
@@ -486,6 +504,8 @@ fn t098_live_dialog_defaults_apply_cancel_buttons() {
             SettingsTheme::FollowSystem
         );
         assert!(!path.exists(), "Defaults alone must not write settings");
+        dialog.default_language_dropdown().set_selected(4);
+        assert_eq!(shell.new_tab().engine().language(), None);
         dialog.apply_button().emit_clicked();
         pump();
         assert!(path.exists(), "Apply writes the settings file");
@@ -498,6 +518,18 @@ fn t098_live_dialog_defaults_apply_cancel_buttons() {
             SettingsTheme::FollowSystem
         );
         assert!(dialog.status_text().contains("applied"));
+        assert_eq!(
+            load_from_path(&path).settings.editor.default_language,
+            "rust"
+        );
+        assert_eq!(shell.new_tab().engine().language(), Some(Language::Rust));
+        assert_eq!(
+            shell
+                .actions()
+                .action_state("set-language")
+                .and_then(|state| state.get::<String>()),
+            Some("rust".to_owned())
+        );
 
         // A subsequent close after Apply keeps the applied baseline.
         dialog.window().close();
@@ -859,6 +891,10 @@ fn t098_formatter_toggles_and_editor_draft_preview_are_reversible() {
         let tab = shell.current().unwrap();
         assert!(tab.engine().view().shows_line_numbers());
         assert!(tab.engine().buffer().is_highlight_syntax());
+        assert_eq!(
+            tab.engine().view().smart_home_end(),
+            sourceview5::SmartHomeEndType::Before
+        );
 
         wiring.update_editor(|editor| {
             editor.show_line_numbers = false;
@@ -867,11 +903,26 @@ fn t098_formatter_toggles_and_editor_draft_preview_are_reversible() {
             editor.tab_size = 2;
             editor.show_whitespace = true;
             editor.bracket_matching = true;
+            editor.smart_home = false;
         });
         assert!(!tab.engine().view().shows_line_numbers());
         assert!(!tab.engine().buffer().is_highlight_syntax());
         assert!(rustpad_editor::display::wrap_enabled(tab.engine().view()));
         assert_eq!(tab.engine().view().tab_width(), 2);
+        assert_eq!(
+            tab.engine().view().smart_home_end(),
+            sourceview5::SmartHomeEndType::Disabled
+        );
+        tab.split(rustpad_editor::split::SplitOrientation::Horizontal)
+            .unwrap();
+        let split = tab.split_workspace().unwrap();
+        for pane in split.panes() {
+            assert_eq!(pane.view().tab_width(), 2);
+            assert_eq!(
+                pane.view().smart_home_end(),
+                sourceview5::SmartHomeEndType::Disabled
+            );
+        }
         assert!(rustpad_editor::markers::whitespace_visible(
             tab.engine().view()
         ));
@@ -903,10 +954,571 @@ fn t098_formatter_toggles_and_editor_draft_preview_are_reversible() {
         assert!(tab.engine().buffer().is_highlight_syntax());
         assert!(!rustpad_editor::display::wrap_enabled(tab.engine().view()));
         assert_eq!(tab.engine().view().tab_width(), 4);
+        assert_eq!(
+            tab.engine().view().smart_home_end(),
+            sourceview5::SmartHomeEndType::Before
+        );
+        for pane in split.panes() {
+            assert_eq!(pane.view().tab_width(), 4);
+            assert_eq!(
+                pane.view().smart_home_end(),
+                sourceview5::SmartHomeEndType::Before
+            );
+        }
         assert!(shell.toolbar().is_visible());
         assert!(wiring.draft_settings().tools.json_formatter);
         assert_eq!(wiring.draft_settings().appearance.font_size, 13);
         assert!(!path.exists());
+
+        window.destroy();
+        drop(shell);
+    });
+}
+
+#[test]
+fn committed_formatter_settings_gate_routed_actions_and_macro_replay() {
+    gtk_thread::run(|| {
+        use rustpad_editor::macros::MacroCommand;
+
+        let dir = TempDir::new("formatter-state");
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let wiring = install_with_path(&shell, dir.join("settings.toml"));
+        let original = "{\"name\":1}";
+        let tab = shell.current().unwrap();
+        tab.engine().load(original);
+        assert!(tab.engine().set_language(Some(Language::Xml)));
+        wiring.set_formatter_enabled(FormatterKind::Json, false);
+        wiring.update_editor(|editor| editor.default_language = "xml".to_owned());
+        wiring.apply().unwrap();
+        for action in ["win.pretty-print", "win.minify", "win.validate"] {
+            window.activate_action(action, None).unwrap();
+            assert_eq!(tab.engine().text(), original);
+            assert!(shell
+                .status_label()
+                .label()
+                .contains("JSON formatter is disabled"));
+        }
+        let new_tab = shell.new_tab();
+        assert_eq!(new_tab.engine().language(), Some(Language::Xml));
+        new_tab.engine().load("<root><child/></root>");
+        window.activate_action("win.pretty-print", None).unwrap();
+        assert!(new_tab.engine().text().contains('\n'));
+
+        assert!(new_tab.engine().set_language(Some(Language::Json)));
+        new_tab.engine().load(original);
+        wiring
+            .save_macro(
+                "format",
+                vec![MacroCommand::from_action_name("pretty-print").unwrap()],
+            )
+            .unwrap();
+        let _ = wiring.replay_macro_now("format", 1);
+        assert_eq!(new_tab.engine().text(), original);
+        wiring.set_formatter_enabled(FormatterKind::Json, true);
+        wiring.apply().unwrap();
+        assert!(wiring.replay_macro_now("format", 1).unwrap().text_changed);
+        assert!(new_tab.engine().text().contains('\n'));
+        window.destroy();
+        pump();
+    });
+}
+
+#[test]
+fn macro_recording_survives_preferences_cancel_and_last_replay_skips_deleted_names() {
+    gtk_thread::run(|| {
+        use rustpad_editor::macros::MacroCommand;
+
+        let dir = TempDir::new("macro-lifecycle");
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let wiring = install_with_path(&shell, dir.join("settings.toml"));
+        let tab = shell.current().unwrap();
+        assert!(tab.engine().set_language(Some(Language::Json)));
+        let document = "{\"a\":1}";
+        tab.engine().load(document);
+        wiring
+            .save_macro(
+                "format",
+                vec![MacroCommand::from_action_name("pretty-print").unwrap()],
+            )
+            .unwrap();
+        wiring.apply().unwrap();
+
+        window.activate_action("win.macro-record", None).unwrap();
+        window.activate_action("win.pretty-print", None).unwrap();
+        let dialog = wiring.open_dialog();
+        assert!(wiring.delete_macro("format"));
+        dialog.cancel_button().emit_clicked();
+        pump();
+        assert!(wiring.macro_is_recording());
+        assert!(wiring.macro_entry("format").is_some());
+        window.activate_action("win.macro-record", None).unwrap();
+        assert!(!wiring.macro_is_recording());
+        let last = wiring.last_macro_name().unwrap();
+        assert_ne!(last, "format");
+        assert_eq!(
+            wiring.macro_entry(&last).unwrap().action_names(),
+            vec!["pretty-print"]
+        );
+
+        assert!(wiring.delete_macro(&last));
+        assert_eq!(wiring.last_macro_name().as_deref(), Some("format"));
+        wiring.cancel();
+        assert_eq!(wiring.last_macro_name().as_deref(), Some(last.as_str()));
+        assert!(wiring.delete_macro(&last));
+        wiring.apply().unwrap();
+        tab.engine().load(document);
+        window.activate_action("win.macro-replay", None).unwrap();
+        assert_ne!(tab.engine().text(), document);
+        window.destroy();
+        pump();
+    });
+}
+
+#[test]
+fn user_command_editor_enforces_the_settings_file_limits() {
+    gtk_thread::run(|| {
+        use rustpad_settings::config::MAX_USER_COMMANDS;
+
+        let dir = TempDir::new("command-limits");
+        let path = dir.join("settings.toml");
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let wiring = install_with_path(&shell, &path);
+        let dialog = wiring.open_dialog();
+        dialog.command_id_entry().set_text(&"x".repeat(129));
+        dialog.command_program_entry().set_text("/usr/bin/printf");
+        dialog.add_command_button().emit_clicked();
+        assert!(dialog.command_message_text().contains("128 bytes"));
+        assert!(wiring.user_commands().is_empty());
+        dialog.cancel_button().emit_clicked();
+        pump();
+
+        let command = |id| SettingsUserCommand {
+            id,
+            label: "".to_owned(),
+            program: "/usr/bin/printf".to_owned(),
+            args: vec!["İzmir".to_owned()],
+            timeout_ms: 2_000,
+            max_output_bytes: 4096,
+        };
+        let mut oversized = command("oversized".to_owned());
+        oversized.args[0] = "x".repeat(64 * 1024 + 1);
+        assert!(wiring.upsert_user_command(oversized).is_err());
+        for index in 0..MAX_USER_COMMANDS {
+            wiring
+                .upsert_user_command(command(format!("command-{index}")))
+                .unwrap();
+        }
+        assert!(wiring
+            .upsert_user_command(command("too-many".to_owned()))
+            .is_err());
+        let mut replacement = command("command-0".to_owned());
+        replacement.label = "Changed".to_owned();
+        wiring.upsert_user_command(replacement).unwrap();
+        wiring.apply().unwrap();
+        let reloaded = load_from_path(&path);
+        assert_eq!(reloaded.status(), LoadStatus::Loaded);
+        assert_eq!(
+            reloaded.settings().tools.user_commands,
+            wiring.user_commands()
+        );
+        assert_eq!(reloaded.settings().tools.user_commands[0].label, "Changed");
+        window.destroy();
+        pump();
+    });
+}
+
+#[test]
+fn t098_window_recording_commits_only_the_recorded_macro_and_replay_stays_bounded() {
+    gtk_thread::run(|| {
+        use rustpad_editor::macros::{MacroCommand, MacroLibrary, MAX_REPETITIONS};
+
+        let dir = TempDir::new("macro-commit");
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let wiring = install_with_path(&shell, dir.join("settings.toml"));
+        let format = MacroCommand::from_action_name("pretty-print").unwrap();
+        wiring.save_macro("macro-1", vec![format]).unwrap();
+        wiring.apply().unwrap();
+        let tab = shell.current().unwrap();
+        tab.engine().set_language(Some(Language::Json));
+        tab.engine().load("[1,2]");
+        shell.present();
+        let dialog = wiring.open_dialog();
+        assert!(wiring.delete_macro("macro-1"));
+        wiring.save_macro("pending", vec![format]).unwrap();
+        window.activate_action("win.macro-record", None).unwrap();
+        window.activate_action("win.pretty-print", None).unwrap();
+        window.activate_action("win.macro-record", None).unwrap();
+
+        let disk = MacroLibrary::load_from_path(dir.join("macros.txt")).unwrap();
+        assert_eq!(disk.names(), vec!["macro-1", "macro-2"]);
+        assert_eq!(wiring.macro_names(), vec!["macro-2", "pending"]);
+        dialog.cancel_button().emit_clicked();
+        pump();
+        assert_eq!(wiring.macro_names(), vec!["macro-1", "macro-2"]);
+
+        let version = tab.engine().version();
+        for requested in [0, MAX_REPETITIONS + 1] {
+            assert_eq!(
+                wiring.start_macro_replay("macro-1", requested),
+                Err(MacroError::InvalidRepetitions {
+                    requested,
+                    max: MAX_REPETITIONS
+                })
+            );
+        }
+        assert!(!wiring.macro_is_replaying());
+        assert_eq!(tab.engine().version(), version);
+        wiring.start_macro_replay("macro-1", 5).unwrap();
+        assert!(matches!(
+            wiring.start_macro_replay("macro-1", 1),
+            Err(MacroError::Apply(message)) if message.contains("already running")
+        ));
+        assert!(matches!(
+            wiring.replay_macro_now("macro-1", 1),
+            Err(MacroError::Apply(message)) if message.contains("already running")
+        ));
+        assert_eq!(tab.engine().version(), version);
+        assert!(wiring.cancel_macro_replay());
+        window.destroy();
+        pump();
+    });
+}
+
+#[test]
+fn t098_command_edit_and_toolbar_reset_preserve_existing_profile_data() {
+    gtk_thread::run(|| {
+        let dir = TempDir::new("preserve-profile");
+        let path = dir.join("settings.toml");
+        let mut settings = Settings::default();
+        settings.appearance.toolbar_actions = vec![
+            "save".to_owned(),
+            "save-as".to_owned(),
+            "future-action".to_owned(),
+        ];
+        settings
+            .keyboard
+            .set_shortcut("future-shortcut", "Ctrl+Shift+F12");
+        let args = vec![
+            "".to_owned(),
+            "one\ntwo".to_owned(),
+            r"\n".to_owned(),
+            "".to_owned(),
+        ];
+        settings.tools.user_commands.push(SettingsUserCommand {
+            id: "literal".to_owned(),
+            label: "Literal".to_owned(),
+            program: "/usr/bin/printf".to_owned(),
+            args: args.clone(),
+            timeout_ms: 2_000,
+            max_output_bytes: 4096,
+        });
+        settings.save_to(&path).unwrap();
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        let wiring = install_with_path(&shell, &path);
+        shell.present();
+        let dialog = wiring.open_dialog();
+        let row = dialog.commands_box().first_child().unwrap();
+        let edit = std::iter::successors(row.first_child(), |widget| widget.next_sibling())
+            .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+            .find(|button| button.label().as_deref() == Some("Edit"))
+            .unwrap();
+        edit.emit_clicked();
+        dialog.command_label_entry().set_text("Renamed");
+        dialog.add_command_button().emit_clicked();
+        assert_eq!(wiring.user_commands()[0].args, args);
+        dialog.reset_toolbar_button().emit_clicked();
+        assert!(!toolbar_action_names(&shell)
+            .iter()
+            .any(|action| action == "future-action"));
+        dialog.apply_button().emit_clicked();
+        let reloaded = load_from_path(&path);
+        assert_eq!(reloaded.status(), LoadStatus::Loaded);
+        assert_eq!(reloaded.settings().tools.user_commands[0].args, args);
+        assert_eq!(reloaded.settings().tools.user_commands[0].label, "Renamed");
+        for action in ["save-as", "future-action"] {
+            assert!(reloaded
+                .settings()
+                .appearance
+                .toolbar_actions
+                .iter()
+                .any(|saved| saved == action));
+        }
+        dialog.defaults_button().emit_clicked();
+        dialog.apply_button().emit_clicked();
+        let defaults = load_from_path(&path);
+        for action in ["save-as", "future-action"] {
+            assert!(defaults
+                .settings()
+                .appearance
+                .toolbar_actions
+                .iter()
+                .any(|saved| saved == action));
+        }
+        assert_eq!(
+            defaults
+                .settings()
+                .keyboard
+                .shortcut_override("future-shortcut"),
+            Some("Ctrl+Shift+F12")
+        );
+        window.destroy();
+        pump();
+    });
+}
+
+const CUSTOM_THEME_TOML: &str = r##"version = 1
+id = "sea-glass"
+name = "Sea Glass"
+base = "dark"
+
+[editor]
+background = "#102030"
+foreground = "#e0f0ff"
+caret = "#00ffaa"
+selection_background = "#204060"
+selection_foreground = "#ffffff"
+current_line = "#182838"
+gutter_background = "#0b1620"
+gutter_foreground = "#608090"
+search_background = "#ffee55"
+search_foreground = "#102030"
+current_search_background = "#ff8800"
+current_search_foreground = "#102030"
+error = "#ff3355"
+warning = "#ffcc00"
+info = "#33cc88"
+
+[syntax]
+comment = "#506070"
+string = "#88dd99"
+keyword = "#ff66cc"
+type = "#66aaff"
+function = "#ffaa44"
+builtin = "#ffaa44"
+number = "#ffaa44"
+constant = "#ff8888"
+operator = "#99ddff"
+preprocessor = "#ddaaff"
+tag = "#ff8888"
+attribute = "#66aaff"
+variable = "#e0f0ff"
+"##;
+
+#[test]
+fn t098_live_custom_theme_updates_two_buffers_and_invalid_edit_preserves_active() {
+    gtk_thread::run(|| {
+        let dir = TempDir::new("custom-theme");
+        let settings_path = dir.join("settings.toml");
+        let theme_path = dir.join("theme.toml");
+        let window = gtk::Window::new();
+        let shell = Shell::new(&window);
+        crate::wiring::core::install_wiring(&shell);
+        let wiring = install_with_path(&shell, &settings_path);
+        shell.present();
+        pump();
+
+        let tab1 = shell.current().unwrap();
+        tab1.engine().load("fn one() {}\n");
+        tab1.engine().buffer().set_modified(false);
+        let tab2 = shell.new_tab();
+        tab2.engine().load("fn two() {}\n");
+        tab2.engine().buffer().set_modified(false);
+        pump();
+        assert!(!tab1.is_dirty());
+        assert!(!tab2.is_dirty());
+
+        window
+            .activate_action("win.preferences", None)
+            .expect("preferences action");
+        pump();
+        let dialog = wiring.dialog().expect("preferences dialog");
+        let panel = dialog.custom_theme_panel();
+        assert_eq!(
+            dialog
+                .custom_theme_preview_button()
+                .label()
+                .map(|label| label.to_string())
+                .as_deref(),
+            Some("Preview Custom Theme")
+        );
+        assert_eq!(
+            dialog
+                .custom_theme_apply_button()
+                .label()
+                .map(|label| label.to_string())
+                .as_deref(),
+            Some("Apply Custom Theme")
+        );
+        dialog.set_custom_theme_text(CUSTOM_THEME_TOML);
+
+        // Isolated preview renders without changing the active theme or buffers.
+        let builtin1 = tab1
+            .engine()
+            .buffer()
+            .style_scheme()
+            .unwrap()
+            .id()
+            .to_string();
+        let builtin2 = tab2
+            .engine()
+            .buffer()
+            .style_scheme()
+            .unwrap()
+            .id()
+            .to_string();
+        dialog.custom_theme_preview_button().emit_clicked();
+        pump();
+        assert!(panel.has_preview(), "custom preview widget is shown");
+        assert!(wiring.custom_theme_active().is_none());
+        assert_eq!(
+            tab1.engine()
+                .buffer()
+                .style_scheme()
+                .unwrap()
+                .id()
+                .to_string(),
+            builtin1
+        );
+        assert_eq!(
+            tab2.engine()
+                .buffer()
+                .style_scheme()
+                .unwrap()
+                .id()
+                .to_string(),
+            builtin2
+        );
+
+        // Explicit apply updates both real editor buffers and persists the
+        // profile theme.toml without editing either document.
+        dialog.custom_theme_apply_button().emit_clicked();
+        pump();
+        let active = wiring.custom_theme_active().expect("custom theme active");
+        assert_eq!(active.id, "sea-glass");
+        let scheme1 = tab1
+            .engine()
+            .buffer()
+            .style_scheme()
+            .unwrap()
+            .id()
+            .to_string();
+        let scheme2 = tab2
+            .engine()
+            .buffer()
+            .style_scheme()
+            .unwrap()
+            .id()
+            .to_string();
+        assert!(
+            scheme1.starts_with("rustpad-custom-sea-glass-"),
+            "{scheme1}"
+        );
+        assert_eq!(scheme1, scheme2);
+        assert_ne!(scheme1, builtin1);
+        assert!(wiring
+            .custom_theme_css()
+            .unwrap()
+            .contains("background-color: #102030;"));
+        assert_eq!(fs::read_to_string(&theme_path).unwrap(), CUSTOM_THEME_TOML);
+        assert_eq!(tab1.engine().text(), "fn one() {}\n");
+        assert_eq!(tab2.engine().text(), "fn two() {}\n");
+        assert!(!tab1.engine().buffer().is_modified());
+        assert!(!tab2.engine().buffer().is_modified());
+        assert!(!tab1.is_dirty());
+        assert!(!tab2.is_dirty());
+        assert!(dialog.custom_theme_status_text().contains("Applied"));
+
+        // Invalid TOML reports the field and preserves the active theme, both
+        // buffer schemes, clean documents and the saved file byte-for-byte.
+        let invalid =
+            CUSTOM_THEME_TOML.replace("background = \"#102030\"", "background = \"#12345\"");
+        dialog.set_custom_theme_text(&invalid);
+        dialog.custom_theme_apply_button().emit_clicked();
+        pump();
+        assert!(
+            dialog
+                .custom_theme_status_text()
+                .contains("editor.background"),
+            "{}",
+            dialog.custom_theme_status_text()
+        );
+        assert!(panel.status_is_error());
+        assert_eq!(wiring.custom_theme_active(), Some(active));
+        assert_eq!(
+            tab1.engine()
+                .buffer()
+                .style_scheme()
+                .unwrap()
+                .id()
+                .to_string(),
+            scheme1
+        );
+        assert_eq!(
+            tab2.engine()
+                .buffer()
+                .style_scheme()
+                .unwrap()
+                .id()
+                .to_string(),
+            scheme2
+        );
+        assert_eq!(fs::read_to_string(&theme_path).unwrap(), CUSTOM_THEME_TOML);
+        assert_eq!(tab1.engine().text(), "fn one() {}\n");
+        assert!(!tab1.is_dirty());
+        assert!(!tab2.is_dirty());
+
+        // Restore Built-in removes the profile override and reapplies the
+        // currently selected built-in theme to both buffers.
+        dialog.custom_theme_restore_button().emit_clicked();
+        pump();
+        assert!(wiring.custom_theme_active().is_none());
+        assert!(!theme_path.exists());
+        let fallback =
+            crate::appearance::style_scheme_for_mode(shell.theme_controller().unwrap().effective())
+                .unwrap()
+                .id()
+                .to_string();
+        assert_eq!(
+            tab1.engine()
+                .buffer()
+                .style_scheme()
+                .unwrap()
+                .id()
+                .to_string(),
+            fallback
+        );
+        assert_eq!(
+            tab2.engine()
+                .buffer()
+                .style_scheme()
+                .unwrap()
+                .id()
+                .to_string(),
+            fallback
+        );
+        assert!(dialog.custom_theme_status_text().contains("Restored"));
+        assert_eq!(tab1.engine().text(), "fn one() {}\n");
+        assert!(!tab1.is_dirty());
+
+        // Normal Preferences Cancel still discards uncommitted previews and
+        // leaves settings.toml untouched.
+        dialog.select_theme(SettingsTheme::Dark);
+        assert_eq!(shell.theme_controller().unwrap().mode(), ThemeMode::Dark);
+        dialog.cancel_button().emit_clicked();
+        pump();
+        dialog.window().destroy();
+        pump();
+        assert!(wiring.dialog().is_none());
+        assert_eq!(
+            shell.theme_controller().unwrap().mode(),
+            ThemeMode::FollowSystem
+        );
+        assert!(!settings_path.exists());
 
         window.destroy();
         drop(shell);

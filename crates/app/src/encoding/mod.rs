@@ -783,7 +783,7 @@ fn decode_for_reopen(bytes: &[u8], encoding: Encoding) -> Result<String, Encodin
 }
 
 /// The smallest single edit turning `old` into `new`, on char boundaries.
-fn minimal_edit(old: &str, new: &str) -> Edit {
+pub(crate) fn minimal_edit(old: &str, new: &str) -> Edit {
     let (a, b) = (old.as_bytes(), new.as_bytes());
     let mut prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     while !(old.is_char_boundary(prefix) && new.is_char_boundary(prefix)) {

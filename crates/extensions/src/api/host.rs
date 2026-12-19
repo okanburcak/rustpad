@@ -327,12 +327,13 @@ impl ExtensionHost {
             });
         }
 
+        let can_read_selection = self.granted.contains(Capability::SelectionRead);
         let request_document = match document {
             Some(snapshot) => {
                 snapshot.validate()?;
                 if self.granted.contains(Capability::DocumentRead) {
                     let mut visible = snapshot.clone();
-                    if !self.granted.contains(Capability::SelectionRead) {
+                    if !can_read_selection {
                         visible.selection = None;
                     }
                     Some(visible)
@@ -351,6 +352,19 @@ impl ExtensionHost {
                 ),
             });
         }
+        if descriptor.requires.contains(Capability::SelectionRead) && document.is_none() {
+            return Err(ExtensionError::InvalidSnapshot {
+                reason: format!(
+                    "command `{}` requires a document selection context",
+                    descriptor.name
+                ),
+            });
+        }
+        let selection = if can_read_selection && request_document.is_none() {
+            document.and_then(|snapshot| snapshot.selection)
+        } else {
+            None
+        };
 
         let id = RequestId(self.next_request);
         self.next_request = self.next_request.saturating_add(1);
@@ -359,6 +373,7 @@ impl ExtensionHost {
             command: command.clone(),
             timeout_ms: timeout.millis(),
             document: request_document.clone(),
+            selection,
             arguments,
         };
 

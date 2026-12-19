@@ -217,9 +217,14 @@ impl StatusSink for RecordingStatus {
 }
 
 /// A plain tab can format a recognized fragment without changing highlighting.
-pub(crate) fn execute_in_tab(engine: &dyn EditorEngine, command: Command, status: &dyn StatusSink) {
+pub(crate) fn execute_in_tab(
+    engine: &dyn EditorEngine,
+    command: Command,
+    status: &dyn StatusSink,
+    formatter_enabled: impl FnOnce(Language) -> bool,
+) {
     use rustpad_contracts::Snapshot;
-    use rustpad_tools::format_router::{route, RouteOutcome, RouteRequest};
+    use rustpad_tools::format_router::{route_with, RouteOutcome, RouteRequest};
 
     let text = engine.text();
     let version = engine.version();
@@ -233,7 +238,7 @@ pub(crate) fn execute_in_tab(engine: &dyn EditorEngine, command: Command, status
     // whole-document text must win, and a language without tools (Rust, plain
     // text) must not reject recognized JSON/XML text.
     let request = RouteRequest::new(snapshot, command).with_hint(engine.language());
-    let result = route(&request).and_then(|outcome| {
+    let result = route_with(&request, formatter_enabled).and_then(|outcome| {
         let message = if let RouteOutcome::Applied { route, .. } = &outcome {
             let language = route.language;
             let change = match outcome.into_edit(engine.version())? {
@@ -368,7 +373,7 @@ mod tests {
         let end = original.find('}').unwrap() + 1;
         engine.select(start..end).unwrap();
 
-        execute_in_tab(&engine, Command::PrettyPrint, &status);
+        execute_in_tab(&engine, Command::PrettyPrint, &status, |_| true);
         assert_eq!(engine.text(), "prefix {\n  \"a\": 1\n} suffix");
         let message = status.last().unwrap();
         assert_eq!(message.kind, StatusKind::Info);
@@ -381,7 +386,7 @@ mod tests {
         engine.load("not json or xml");
         assert!(engine.set_language(Some(Language::Rust)));
         let before = engine.version();
-        execute_in_tab(&engine, Command::Validate, &status);
+        execute_in_tab(&engine, Command::Validate, &status, |_| true);
         assert_eq!(engine.version(), before);
         assert_eq!(status.last().unwrap().kind, StatusKind::Error);
     }

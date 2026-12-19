@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::api::{
-    builtin, Capability, DocumentSnapshot, ExtensionError, InvokeOptions, InvokeOutcome, Timeout,
-    VersionedCommand,
+    builtin, Capability, CapabilitySet, DocumentSnapshot, ExtensionError, InvokeOptions,
+    InvokeOutcome, Timeout, VersionedCommand,
 };
 
 use super::*;
@@ -378,6 +378,124 @@ fn t099_example_extension_enable_invoke_disable_restart() {
     )
     .expect("ping works after restart");
     assert_all_builtins_available();
+}
+
+#[test]
+fn t103_per_extension_grants_are_explicit_and_isolated() {
+    let temp = TempDir::new("grants");
+    let root = temp.path().join("extensions");
+    fs::create_dir_all(&root).unwrap();
+    copy_example(&root);
+    let manifest = probe_manifest(
+        "probe.grant",
+        json!([{
+            "name": "probe.read",
+            "version": 1,
+            "title": "Read",
+            "requires": ["document.read"],
+            "mutates_document": false,
+        }]),
+        json!(["document.read"]),
+    );
+    let script = r#"import json
+import sys
+
+
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    kind = message.get("type")
+    if kind == "handshake":
+        granted = message.get("handshake", {}).get("granted", [])
+        send({"type": "ready", "handshake": {"protocol": {"major": 1, "minor": 0}, "capabilities": granted}})
+    elif kind == "invoke":
+        request = message.get("request", {})
+        request_id = request.get("id")
+        name = request.get("command", {}).get("name")
+        if name == "probe.read":
+            send({"type": "result", "id": request_id, "outcome": {"kind": "completed", "message": "read ok"}})
+        else:
+            send({"type": "failed", "id": request_id, "error": {"code": "unknown_command", "command": str(name)}})
+    elif kind == "shutdown":
+        break
+"#;
+    write_extension_dir(&root, "grant", manifest, script, json!({}));
+
+    let mut host = PluginHost::new(PluginHostConfig::new().with_extensions_dir(&root));
+    assert!(!host.extension(EXAMPLE_EXTENSION_ID).unwrap().enabled);
+    assert!(!host.extension("probe.grant").unwrap().enabled);
+
+    let read_caps: CapabilitySet = [Capability::DocumentRead].into_iter().collect();
+    host.enable_with_capabilities(EXAMPLE_EXTENSION_ID, read_caps.clone())
+        .expect("example starts with explicit read grant");
+    assert!(host
+        .extension_grants(EXAMPLE_EXTENSION_ID)
+        .unwrap()
+        .contains(Capability::DocumentRead));
+
+    // Enabling another extension without grants must not inherit the first
+    // extension's document.read grant.
+    host.enable_with_capabilities("probe.grant", CapabilitySet::new())
+        .expect("probe starts without grants");
+    let snapshot = DocumentSnapshot {
+        document: 1,
+        revision: 1,
+        text: "hello".into(),
+        language: None,
+        selection: None,
+        read_only: false,
+    };
+    let denied = host
+        .invoke_command(
+            "probe.grant",
+            "probe.read",
+            Some(&snapshot),
+            json!({}),
+            InvokeOptions::new(),
+        )
+        .expect_err("ungranted document.read must be denied");
+    assert!(matches!(
+        denied,
+        ExtensionError::CapabilityDenied {
+            capability: Capability::DocumentRead,
+            ..
+        }
+    ));
+    assert!(host.extension_grants("probe.grant").unwrap().is_empty());
+
+    // Explicitly granting document.read to probe.grant restarts only that
+    // extension with the requested capability.
+    host.enable_with_capabilities("probe.grant", read_caps)
+        .expect("probe restarts with read grant");
+    let allowed = host
+        .invoke_command(
+            "probe.grant",
+            "probe.read",
+            Some(&snapshot),
+            json!({}),
+            InvokeOptions::new(),
+        )
+        .expect("granted command succeeds");
+    assert!(matches!(
+        allowed,
+        InvokeOutcome::Completed {
+            message: Some(message)
+        } if message == "read ok"
+    ));
+    assert!(host.is_running(EXAMPLE_EXTENSION_ID));
+
+    // Disabling revokes explicit grants and leaves the healthy extension alone.
+    host.disable("probe.grant").unwrap();
+    assert!(host.extension_grants("probe.grant").is_none());
+    assert!(host.is_running(EXAMPLE_EXTENSION_ID));
+    host.disable(EXAMPLE_EXTENSION_ID).unwrap();
 }
 
 #[test]

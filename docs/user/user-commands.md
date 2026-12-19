@@ -21,7 +21,7 @@ max_output_bytes = 1048576
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `id` | yes | Stable non-empty command id (max 128 chars), unique in the file |
+| `id` | yes | Stable non-empty command id (max 128 UTF-8 bytes), unique in the file |
 | `label` | no | Display label; falls back to `id` |
 | `program` | yes | Executable path or name resolved through the process API |
 | `args` | no | Array of literal argument strings (default empty) |
@@ -37,6 +37,9 @@ Every argument is passed **directly to the process API as one argv element**.
 No shell is involved: quoting, shell expansion, pipes, redirection and glob
 expansion are never interpreted by RustPad. A path containing spaces or Turkish
 characters stays inside its single argument.
+
+In Preferences, enter one argument per line. Select **Use a JSON array** to
+edit exact arguments that include line breaks or empty strings.
 
 Argument templates support two placeholders:
 

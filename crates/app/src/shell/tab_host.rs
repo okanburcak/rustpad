@@ -28,6 +28,7 @@ use rustpad_session::state::{LanguageChoice, TabKey, ViewState};
 use rustpad_storage::files::{is_read_only, read_exact, FileState};
 use rustpad_storage::watch::{FileVersion, FileWatcher};
 use rustpad_storage::{Encoding as LegacyEncoding, FileFormat, LineEnding};
+use sourceview5::prelude::ViewExt;
 
 use crate::encoding::{is_auto_detected_encoding, DocumentEncoding, Encoding, EncodingStatus};
 use crate::ports::{DocumentId, EditorEngine, FileStore, Language, SourceEngine, StorageError};
@@ -1299,8 +1300,24 @@ impl Tab {
         self.page.remove(&self.primary_scrolled);
         self.page.append(workspace.widget());
         let editable = !self.is_read_only();
+        let source = self.engine.view();
         for pane in workspace.panes() {
-            pane.view().set_editable(editable);
+            let view = pane.view();
+            view.set_editable(editable);
+            view.set_show_line_numbers(source.shows_line_numbers());
+            view.set_wrap_mode(source.wrap_mode());
+            view.set_tab_width(source.tab_width());
+            view.set_insert_spaces_instead_of_tabs(source.is_insert_spaces_instead_of_tabs());
+            view.set_auto_indent(source.is_auto_indent());
+            view.set_smart_home_end(source.smart_home_end());
+            view.set_highlight_current_line(source.is_highlight_current_line());
+            rustpad_editor::markers::set_whitespace_visible(
+                view,
+                rustpad_editor::markers::whitespace_visible(source),
+            );
+            if source.has_css_class("rustpad-editor-font") {
+                view.add_css_class("rustpad-editor-font");
+            }
         }
         let secondary_view = workspace.secondary().map(|pane| pane.view().clone());
         let ratio = Rc::new(Cell::new(DEFAULT_SPLIT_RATIO_PERMILLE));
@@ -1552,9 +1569,15 @@ impl Tab {
 
     pub fn encode_for_save(&self) -> Result<Vec<u8>, String> {
         let text = self.engine.text();
+        self.encode_text_for_save(&text)
+    }
+
+    /// Encode and validate `text` with the codec this tab would save with.
+    /// Nothing is written and the document is unchanged on error.
+    pub fn encode_text_for_save(&self, text: &str) -> Result<Vec<u8>, String> {
         self.encoding
             .borrow()
-            .encode_for_save(&text)
+            .encode_for_save(text)
             .map_err(|error| error.to_string())
     }
 
@@ -1576,6 +1599,12 @@ impl Tab {
     /// Commit metadata only after the native disk still matches the completed
     /// write. Keep local text dirty if another process replaced those bytes
     /// before confirmation so the caller can keep its recovery record.
+    ///
+    /// When the saved text was normalized on the way to disk (for example
+    /// trailing horizontal whitespace was trimmed), apply that difference to
+    /// the live buffer as exactly one undoable edit only after the write was
+    /// confirmed. Failed or conflicting saves never reach this point, so their
+    /// buffer text and undo history stay intact.
     pub fn commit_saved(
         &self,
         path: &Path,
@@ -1589,6 +1618,30 @@ impl Tab {
         let version = watcher.rebase_to_matching_bytes(bytes);
         if confirm_on_disk && version.is_none() {
             return false;
+        }
+        let current = self.engine.text();
+        if current != text {
+            let buffer = self.engine.buffer();
+            let caret = buffer.iter_at_mark(&buffer.get_insert());
+            let anchor = buffer.iter_at_mark(&buffer.selection_bound());
+            let caret = (caret.line(), caret.line_offset());
+            let anchor = (anchor.line(), anchor.line_offset());
+            let expected = self.engine.version();
+            let edit = crate::encoding::minimal_edit(&current, text);
+            if self.engine.replace(expected, &edit).is_err() {
+                return false;
+            }
+            let restore = |(line, column): (i32, i32)| {
+                let Some(start) = buffer.iter_at_line(line) else {
+                    return buffer.end_iter();
+                };
+                let mut end = start;
+                if !end.ends_line() {
+                    end.forward_to_line_end();
+                }
+                buffer.iter_at_offset((start.offset() + column).min(end.offset()))
+            };
+            buffer.select_range(&restore(caret), &restore(anchor));
         }
         self.file
             .borrow_mut()
@@ -1856,6 +1909,7 @@ pub struct TabHost {
     notebook: gtk::Notebook,
     tabs: RefCell<Vec<Rc<Tab>>>,
     untitled: Cell<u32>,
+    untitled_language: RefCell<LanguageChoice>,
     next_key: Cell<u64>,
     listener: RefCell<Option<Listener>>,
     close_listener: RefCell<Option<CloseListener>>,
@@ -1877,6 +1931,7 @@ impl TabHost {
             notebook,
             tabs: RefCell::default(),
             untitled: Cell::new(0),
+            untitled_language: RefCell::default(),
             next_key: Cell::new(0),
             listener: RefCell::default(),
             close_listener: RefCell::default(),
@@ -2019,15 +2074,36 @@ impl TabHost {
         }
     }
 
+    pub(crate) fn set_untitled_language(&self, language: &str) {
+        let choice = match language {
+            "plain" => LanguageChoice::Plain,
+            id => LanguageChoice::from_override(Language::from_source_id(id).map(Some)),
+        };
+        *self.untitled_language.borrow_mut() = choice;
+    }
+
+    pub(crate) fn apply_untitled_language(&self, tab: &Tab) {
+        tab.apply_language_choice(&self.untitled_language.borrow(), None);
+    }
+
     /// Add a blank, editable, untitled document and make it current.
     pub fn add_untitled(self: &Rc<Self>) -> Rc<Tab> {
         let n = self.untitled.get() + 1;
         self.untitled.set(n);
-        self.add_untitled_with_name(format!("Untitled {n}"))
+        let language = self.untitled_language.borrow().clone();
+        self.add_untitled_tab(format!("Untitled {n}"), &language)
     }
 
     /// Append an untitled tab with an explicit name (used by session restore).
     pub fn add_untitled_with_name(self: &Rc<Self>, untitled_name: String) -> Rc<Tab> {
+        self.add_untitled_tab(untitled_name, &LanguageChoice::Auto)
+    }
+
+    fn add_untitled_tab(
+        self: &Rc<Self>,
+        untitled_name: String,
+        language: &LanguageChoice,
+    ) -> Rc<Tab> {
         if let Some(number) = untitled_name
             .strip_prefix("Untitled ")
             .and_then(|name| name.parse::<u32>().ok())
@@ -2075,6 +2151,7 @@ impl TabHost {
             large_file_mode: Cell::new(false),
             large_view: RefCell::default(),
         });
+        tab.apply_language_choice(language, None);
         // GtkTextView attaches PRIMARY in its realize handler; detach again
         // right after when the tab is not current.
         let weak_tab = Rc::downgrade(&tab);

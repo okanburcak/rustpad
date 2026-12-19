@@ -11,6 +11,9 @@ Automated matrix:
 xvfb-run -a -s "-screen 0 1280x800x24" \
   cargo test --locked -p rustpad-app --test t102_regression_matrix -- \
   --test-threads=1
+xvfb-run -a -s "-screen 0 1280x800x24" \
+  cargo test --locked -p rustpad-app --test release_v10 -- \
+  --test-threads=1
 ```
 
 The manual pass has three required environments: **A. fresh profile**,
@@ -350,8 +353,7 @@ SHA-256 and the repository `InRelease` verification output.
      sudo tee /etc/apt/sources.list.d/rustpad.sources >/dev/null <<'EOF'
      Types: deb
      URIs: file:/tmp/rustpad-repo
-     Suites: stable
-     Components: main
+     Suites: ./
      Signed-By: /usr/share/keyrings/rustpad-archive-keyring.gpg
      EOF
      sudo apt-get update

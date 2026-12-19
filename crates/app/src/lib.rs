@@ -11,6 +11,7 @@ pub mod wiring;
 pub mod appearance;
 pub mod conflicts;
 pub mod encoding;
+pub mod extensions;
 pub mod find_dialog;
 pub mod recents;
 pub mod replace_preview;
@@ -44,6 +45,12 @@ mod release_v05 {
 mod release_v06 {
     use crate as rustpad_app;
     include!("../../../tests/releases/v06/mod.rs");
+}
+
+#[cfg(test)]
+mod release_v10 {
+    use crate as rustpad_app;
+    include!("../../../tests/releases/v10/mod.rs");
 }
 pub mod jobs;
 pub mod jobs_ui;

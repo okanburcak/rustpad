@@ -71,15 +71,15 @@ existing shortcuts.
 | Remove Duplicate Lines / Remove Empty Lines | Tools menu | Keep the first occurrence / drop empty and whitespace-only lines |
 | Encode / Decode Base64 | `Ctrl+Alt+E` / `Ctrl+Alt+Shift+E` | Canonical padded Base64; rejects invalid syntax, binary and non-UTF-8 output |
 | URL Encode / Decode | `Ctrl+Alt+U` / `Ctrl+Alt+Y`, `Ctrl+Alt+Shift+U` / `Ctrl+Alt+Shift+Y` | Strict RFC 3986 component and form modes |
-| Epoch to Timestamp / Timestamp to Epoch | `Ctrl+Alt+T` / `Ctrl+Alt+Shift+T` | UTC conversion; ambiguity reports both units and opens Timestamp Options |
+| Epoch to Timestamp / Timestamp to Epoch | `Ctrl+Alt+Shift+C` / `Ctrl+Alt+Shift+T` | UTC conversion; ambiguity reports both units and opens Timestamp Options |
 | Insert UUID / Copy UUID | `Ctrl+Alt+G` / `Ctrl+Alt+Shift+G` | UUID v4; insert is one Undo, copy never edits |
 | Checksum Editor SHA-256 / CRC-32 | `Ctrl+Alt+K` / `Ctrl+Alt+Shift+K` | Hash exact UTF-8 bytes of the selection or document |
 | Checksum Raw File SHA-256 / CRC-32 | `Ctrl+Alt+J` / `Ctrl+Alt+Shift+J` | Stream the current file's raw bytes read-only |
 | Inspect JWT (`jwt-inspect`) | `Ctrl+Alt+I` | Local, read-only, explicitly **Unverified** inspection |
 | JSON Tree (`json-tree`) | `Ctrl+Alt+P` | Read-only tree preview with duplicate-key numbering |
-| Compare Tabs (`diff-tabs`) | `Ctrl+Alt+D` | Read-only line comparison of current and next tab |
+| Compare Tabs (`diff-tabs`) | `Ctrl+Alt+Shift+N` | Read-only line comparison of current and next tab |
 | Compare with External Change | `Ctrl+Alt+Shift+D` | Compare against a retained external version |
-| Filter Log (`filter-log`) | `Ctrl+Alt+L` | Temporary numbered filtered-log preview |
+| Filter Log (`filter-log`) | `Ctrl+Alt+Shift+L` | Temporary numbered filtered-log preview |
 
 Parameterized choices live under **Tools > Tool Options** and **Tools >
 Timestamp Options…**; see [Formatting and tools](formatting.md).
@@ -90,8 +90,10 @@ Add overrides under `[keyboard.shortcuts]` in `settings.toml`, or use the
 Preferences window to preview and apply a custom keymap. Missing actions keep
 the base registry shortcut; `""` disables a shortcut. The base shortcuts remain
 usable on a fresh or partially migrated profile. Conflicts, invalid
-accelerators and desktop-reserved chords are rejected with an explanation and
-application shortcuts never replace native text-view keys such as `Ctrl+Z`.
+accelerators and desktop-reserved chords are rejected with an explanation.
+To give a built-in editor chord such as `Ctrl+Z` to another action, first
+clear or rebind its current action. An unassigned `Return` still inserts
+a newline after you move or clear the Smart Newline shortcut.
 
 ## Selection controls
 

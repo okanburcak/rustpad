@@ -969,7 +969,7 @@ fn t078_live_tools_menu_and_permissions() {
             ("<Control><Alt>v", "validate"),
             ("<Control><Alt>s", "sql-format"),
             ("<Control><Alt>p", "json-tree"),
-            ("<Control><Alt>l", "filter-log"),
+            ("<Control><Alt><Shift>l", "filter-log"),
         ] {
             assert_eq!(registry.resolve(keys).unwrap().action, action, "{keys}");
         }

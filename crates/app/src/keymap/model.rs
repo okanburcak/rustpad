@@ -45,7 +45,7 @@ impl DesktopReservation {
             DesktopReservation::LockScreen => "Ctrl+Alt+L locks the screen on Ubuntu",
             DesktopReservation::ShowDesktop => "Ctrl+Alt+D shows the desktop on Ubuntu",
             DesktopReservation::WorkspaceSwitch => {
-                "Ctrl+Alt+Arrow/Page keys switch desktop workspaces"
+                "Ctrl+Alt+Left/Right/Page Up/Page Down switches desktop workspaces"
             }
             DesktopReservation::TtySwitch => "Ctrl+Alt+F1–F12 switches virtual terminals",
             DesktopReservation::PrintScreen => "Print is the desktop screenshot key",
@@ -680,8 +680,34 @@ fn normalized_key(normalized: &str) -> &str {
 }
 
 fn function_key_number(key: &str) -> Option<u32> {
-    key.strip_prefix('f')?.parse().ok()
+    let digits = key.strip_prefix('f')?;
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
+
+// Display labels that differ from GDK's key names. Share the spellings with
+// the shortcut parser so a displayed binding can be entered again.
+const HUMAN_KEY_NAMES: &[(&str, &str)] = &[
+    ("[", "bracketleft"),
+    ("]", "bracketright"),
+    ("/", "slash"),
+    ("\\", "backslash"),
+    (".", "period"),
+    (",", "comma"),
+    ("-", "minus"),
+    ("+", "plus"),
+    ("=", "equal"),
+    (";", "semicolon"),
+    ("'", "apostrophe"),
+    ("`", "grave"),
+    ("Space", "space"),
+    ("Page Up", "page_up"),
+    ("Page Down", "page_down"),
+    ("KP Page Up", "kp_page_up"),
+    ("KP Page Down", "kp_page_down"),
+];
 
 /// Parse either GTK accelerator syntax (`<Control><Shift>s`) or the
 /// human-readable form shown in menus (`Ctrl+Shift+S`). Returns the canonical
@@ -724,23 +750,12 @@ pub fn parse_accelerator(input: &str) -> Option<String> {
     if key.is_empty() {
         return None;
     }
-    let mapped_key = match key.to_ascii_lowercase().as_str() {
-        "]" => "bracketright".to_owned(),
-        "[" => "bracketleft".to_owned(),
-        "/" => "slash".to_owned(),
-        "." => "period".to_owned(),
-        "," => "comma".to_owned(),
-        "-" => "minus".to_owned(),
-        "+" => "plus".to_owned(),
-        "=" => "equal".to_owned(),
-        ";" => "semicolon".to_owned(),
-        "'" => "apostrophe".to_owned(),
-        "`" => "grave".to_owned(),
-        "\\" => "backslash".to_owned(),
-        " " => "space".to_owned(),
-        other => other.to_owned(),
-    };
-    if !valid_key_name(&mapped_key) {
+    let canonical_key = key.to_ascii_lowercase();
+    let mapped_key = HUMAN_KEY_NAMES
+        .iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(key))
+        .map_or(canonical_key.as_str(), |&(_, name)| name);
+    if !valid_key_name(mapped_key) {
         return None;
     }
 
@@ -768,66 +783,97 @@ pub fn parse_accelerator(input: &str) -> Option<String> {
     if sup {
         raw.push_str("<Super>");
     }
-    raw.push_str(&mapped_key);
+    raw.push_str(mapped_key);
     normalize_accel(&raw)
 }
 
 fn valid_key_name(key: &str) -> bool {
-    if key.is_empty() {
-        return false;
+    gdk_key_name(key).is_some()
+}
+
+pub(crate) fn gtk_accelerator(accel: &str) -> Option<String> {
+    let normalized = normalize_accel(accel)?;
+    let split = normalized.rfind('>').map_or(0, |index| index + 1);
+    let (modifiers, key) = normalized.split_at(split);
+    Some(format!("{modifiers}{}", gdk_key_name(key)?))
+}
+
+/// Human-readable key label for tooltips, the Shortcuts panel and status messages.
+pub(crate) fn human_key_name(key: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+
+    HUMAN_KEY_NAMES
+        .iter()
+        .find(|(_, name)| *name == key)
+        .map(|&(label, _)| Cow::Borrowed(label))
+        .or_else(|| gdk_key_name(key))
+}
+
+/// Spelling for GDK's case-sensitive key parser. Use the same names to
+/// validate persisted and newly entered shortcuts.
+pub(crate) fn gdk_key_name(key: &str) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+
+    const NAMED_KEYS: &[&str] = &[
+        "Return",
+        "Tab",
+        "space",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "Home",
+        "End",
+        "Page_Up",
+        "Page_Down",
+        "Delete",
+        "BackSpace",
+        "Escape",
+        "Insert",
+        "Print",
+        "Menu",
+        "bracketleft",
+        "bracketright",
+        "slash",
+        "backslash",
+        "period",
+        "comma",
+        "minus",
+        "plus",
+        "equal",
+        "semicolon",
+        "apostrophe",
+        "grave",
+        "KP_Enter",
+        "KP_Delete",
+        "KP_Home",
+        "KP_End",
+        "KP_Page_Up",
+        "KP_Page_Down",
+        "KP_Up",
+        "KP_Down",
+        "KP_Left",
+        "KP_Right",
+        "Pause",
+        "Scroll_Lock",
+        "Caps_Lock",
+        "Num_Lock",
+    ];
+
+    if let Some(ch) = key.chars().next() {
+        if key.len() == ch.len_utf8() && !ch.is_control() {
+            return Some(Cow::Borrowed(key));
+        }
     }
-    if key.chars().count() == 1 {
-        let ch = key.chars().next().unwrap();
-        return !ch.is_control();
+    if key == "enter" {
+        return Some(Cow::Borrowed("Return"));
     }
-    if function_key_number(key).is_some() {
-        return true;
+    if let Some(number) = function_key_number(key).filter(|n| (1..=35).contains(n)) {
+        return Some(Cow::Owned(format!("F{number}")));
     }
-    matches!(
-        key,
-        "return"
-            | "enter"
-            | "tab"
-            | "space"
-            | "up"
-            | "down"
-            | "left"
-            | "right"
-            | "home"
-            | "end"
-            | "page_up"
-            | "page_down"
-            | "delete"
-            | "backspace"
-            | "escape"
-            | "insert"
-            | "print"
-            | "menu"
-            | "bracketleft"
-            | "bracketright"
-            | "slash"
-            | "backslash"
-            | "period"
-            | "comma"
-            | "minus"
-            | "plus"
-            | "equal"
-            | "semicolon"
-            | "apostrophe"
-            | "grave"
-            | "kp_enter"
-            | "kp_delete"
-            | "kp_home"
-            | "kp_end"
-            | "kp_page_up"
-            | "kp_page_down"
-            | "kp_up"
-            | "kp_down"
-            | "kp_left"
-            | "kp_right"
-            | "pause"
-            | "scroll_lock"
-            | "caps_lock"
-            | "num_lock"
-    )
+    NAMED_KEYS
+        .iter()
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case(key))
+        .map(Cow::Borrowed)
 }

@@ -18,7 +18,7 @@ use gtk::gio;
 use gtk::glib;
 
 use rustpad_search::Cancellation;
-use rustpad_settings::config::UserCommand as SettingsUserCommand;
+use rustpad_settings::config::{UserCommand as SettingsUserCommand, MAX_USER_COMMANDS};
 use rustpad_tools::user_commands::{
     DocumentContext, RunLimits, RunResult, UserCommand as ToolUserCommand,
 };
@@ -212,13 +212,13 @@ impl PreferencesWiring {
 
     /// Add or replace one configured command in the draft.  This never starts
     /// a process; the menu entry is rebuilt for the explicit action.
-    pub fn upsert_user_command(&self, command: SettingsUserCommand) -> Result<(), String> {
-        if command.id.trim().is_empty() {
-            return Err("a command id cannot be empty".to_owned());
+    pub fn upsert_user_command(&self, mut command: SettingsUserCommand) -> Result<(), String> {
+        command.id = command.id.trim().to_owned();
+        command.label = command.label.trim().to_owned();
+        if command.label.is_empty() {
+            command.label.clone_from(&command.id);
         }
-        if command.program.trim().is_empty() {
-            return Err("a command program cannot be empty".to_owned());
-        }
+        command.validate()?;
         {
             let mut session = self.session.borrow_mut();
             let commands = &mut session.draft_mut().tools.user_commands;
@@ -228,6 +228,11 @@ impl PreferencesWiring {
             {
                 *existing = command;
             } else {
+                if commands.len() >= MAX_USER_COMMANDS {
+                    return Err(format!(
+                        "RustPad supports up to {MAX_USER_COMMANDS} user commands"
+                    ));
+                }
                 commands.push(command);
             }
         }

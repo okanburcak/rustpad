@@ -259,6 +259,11 @@ impl ExtensionSlot {
 pub struct PluginHost {
     config: PluginHostConfig,
     slots: BTreeMap<String, ExtensionSlot>,
+    /// Explicit user grants per extension. A missing entry falls back to the
+    /// host-wide grants from [`PluginHostConfig`] (empty by default). Keeping
+    /// grants per extension prevents one opted-in extension's capabilities
+    /// from being handed to another when it is enabled later.
+    extension_grants: BTreeMap<String, CapabilitySet>,
     scan_errors: Vec<String>,
 }
 
@@ -276,6 +281,7 @@ impl PluginHost {
         let mut host = Self {
             config,
             slots: BTreeMap::new(),
+            extension_grants: BTreeMap::new(),
             scan_errors: Vec::new(),
         };
         host.discover();
@@ -476,8 +482,46 @@ impl PluginHost {
         self.start_slot(id)
     }
 
+    /// Opt in to an extension with an explicit capability grant set and start
+    /// a fresh process for it. If the grant set changes while the extension is
+    /// running, the process is restarted so the handshake matches the new
+    /// grants. The default configuration still grants nothing.
+    pub fn enable_with_capabilities(
+        &mut self,
+        id: &str,
+        capabilities: CapabilitySet,
+    ) -> Result<(), ExtensionError> {
+        if !self.slots.contains_key(id) {
+            return Err(ExtensionError::ExtensionFailure {
+                message: format!("extension `{id}` is not installed"),
+            });
+        }
+        let changed = self.extension_grants.get(id) != Some(&capabilities);
+        self.extension_grants.insert(id.to_owned(), capabilities);
+        let restart = {
+            let slot = self.slots.get_mut(id).expect("checked above");
+            let restart = changed && slot.host.is_some();
+            if restart {
+                stop_slot(slot);
+            }
+            slot.enabled = true;
+            restart
+        };
+        let running = self.slots.get(id).is_some_and(|slot| slot.host.is_some());
+        if running && !restart {
+            return Ok(());
+        }
+        self.start_slot(id)
+    }
+
+    /// Explicit grants recorded for `id`, if any.
+    pub fn extension_grants(&self, id: &str) -> Option<&CapabilitySet> {
+        self.extension_grants.get(id)
+    }
+
     /// Disable an extension and terminate its process. Idempotent for known
-    /// extensions; built-in RustPad functions are unaffected.
+    /// extensions; built-in RustPad functions are unaffected. Explicit grants
+    /// are revoked so a later plain enable cannot regain them accidentally.
     pub fn disable(&mut self, id: &str) -> Result<(), ExtensionError> {
         let Some(slot) = self.slots.get_mut(id) else {
             return Err(ExtensionError::ExtensionFailure {
@@ -486,6 +530,7 @@ impl PluginHost {
         };
         slot.enabled = false;
         stop_slot(slot);
+        self.extension_grants.remove(id);
         Ok(())
     }
 
@@ -513,6 +558,7 @@ impl PluginHost {
     fn start_slot(&mut self, id: &str) -> Result<(), ExtensionError> {
         let host_config = self.config.host_config().clone();
         let default_timeout = host_config.default_timeout();
+        let extension_grants = self.extension_grants.get(id).cloned();
         let Some(slot) = self.slots.get_mut(id) else {
             return Err(ExtensionError::ExtensionFailure {
                 message: format!("extension `{id}` is not installed"),
@@ -573,11 +619,13 @@ impl PluginHost {
             return Err(error);
         };
 
+        let granted =
+            extension_grants.unwrap_or_else(|| host_config.granted_capabilities().clone());
         let mut per_extension = ExtensionHostConfig::new()
             .opt_in(manifest.id.clone())
             .with_default_timeout(host_config.default_timeout())
             .with_max_timeout(host_config.max_timeout());
-        for capability in host_config.granted_capabilities().iter() {
+        for capability in granted.iter() {
             per_extension.allow(capability);
         }
 
@@ -1012,8 +1060,22 @@ impl SharedPluginHost {
         self.lock_host().enable(id)
     }
 
+    /// Opt in with an explicit per-extension capability grant set.
+    pub fn enable_with_capabilities(
+        &self,
+        id: &str,
+        capabilities: CapabilitySet,
+    ) -> Result<(), ExtensionError> {
+        self.lock_host().enable_with_capabilities(id, capabilities)
+    }
+
     pub fn disable(&self, id: &str) -> Result<(), ExtensionError> {
         self.lock_host().disable(id)
+    }
+
+    /// Stop every running extension process without discarding discovery.
+    pub fn shutdown_all(&self) {
+        self.lock_host().shutdown_all();
     }
 
     pub fn restart(&self, id: &str) -> Result<(), ExtensionError> {

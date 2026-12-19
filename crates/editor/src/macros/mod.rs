@@ -324,6 +324,17 @@ impl fmt::Display for MacroError {
 
 impl std::error::Error for MacroError {}
 
+/// Validate a replay repetition count against the shared bounds.
+pub fn validate_repetitions(repetitions: usize) -> Result<(), MacroError> {
+    if repetitions == 0 || repetitions > MAX_REPETITIONS {
+        return Err(MacroError::InvalidRepetitions {
+            requested: repetitions,
+            max: MAX_REPETITIONS,
+        });
+    }
+    Ok(())
+}
+
 /// Validate a macro name for display, storage and error messages.
 pub fn validate_macro_name(name: &str) -> Result<(), MacroError> {
     if name.trim().is_empty() {
@@ -472,12 +483,7 @@ impl Macro {
         control: &dyn ReplayControl,
         options: ReplayOptions,
     ) -> Result<ReplayOutcome, MacroError> {
-        if options.repetitions == 0 || options.repetitions > MAX_REPETITIONS {
-            return Err(MacroError::InvalidRepetitions {
-                requested: options.repetitions,
-                max: MAX_REPETITIONS,
-            });
-        }
+        validate_repetitions(options.repetitions)?;
         if self.commands.is_empty() {
             return Err(MacroError::EmptyMacro);
         }

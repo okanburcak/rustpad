@@ -78,6 +78,9 @@ Useful focused commands:
 cargo fmt --all -- --check
 cargo clippy --locked --workspace -- -D warnings
 cargo test --locked -p rustpad-app --test release_v06 -- --test-threads=1
+cargo test --locked -p rustpad-app --test release_v10 -- --test-threads=1
+cargo test --locked -p rustpad-app --test t100_package -- --test-threads=1
+cargo test --locked -p rustpad-app --test t101_guides -- --test-threads=1
 ./target/release/rustpad --self-test
 ```
 

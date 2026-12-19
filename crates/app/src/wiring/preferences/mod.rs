@@ -21,6 +21,7 @@
 //!   editor placeholder.
 
 mod commands;
+mod custom_theme;
 mod dialog;
 mod macros;
 
@@ -48,13 +49,14 @@ use crate::keymap::{
     apply_to_shell as apply_keymap_to_shell, install as install_keymap_ui, Keymap, KeymapChange,
     KeymapError, KeymapStore, KeymapUi, StoreError,
 };
-use crate::ports::StatusKind;
+use crate::ports::{EditorEngine, StatusKind};
 use crate::preferences::PreferencesSession;
 use crate::shell::Shell;
 
 pub use crate::keymap::{ActionEntry, KeymapNotice};
 pub use crate::preferences::{ToolbarEditor, ToolbarEntry, ToolbarModel};
 pub use commands::{run_limits, tool_command, UserCommandReport};
+pub use custom_theme::CustomThemePanel;
 
 pub use dialog::PreferencesDialog;
 
@@ -76,12 +78,12 @@ thread_local! {
     static INSTALLED: RefCell<Vec<(usize, Rc<PreferencesWiring>)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn shell_key(shell: &Rc<Shell>) -> usize {
-    Rc::as_ptr(shell) as usize
+fn shell_key(shell: &Shell) -> usize {
+    std::ptr::from_ref(shell) as usize
 }
 
 /// The preferences wiring installed on `shell`, if any.
-pub fn installed(shell: &Rc<Shell>) -> Option<Rc<PreferencesWiring>> {
+pub fn installed(shell: &Shell) -> Option<Rc<PreferencesWiring>> {
     let key = shell_key(shell);
     INSTALLED.with(|installed| {
         let installed = installed.borrow();
@@ -103,6 +105,14 @@ fn remember(shell: &Rc<Shell>, wiring: &Rc<PreferencesWiring>) {
         let mut installed = installed.borrow_mut();
         installed.retain(|(candidate, _)| *candidate != key);
         installed.push((key, wiring.clone()));
+    });
+    // GTK unmaps the editor before its last GObject reference drops.
+    // Close Preferences while the editor's transient parent is still valid.
+    let weak = Rc::downgrade(wiring);
+    shell.window().connect_unmap(move |_| {
+        if let Some(dialog) = weak.upgrade().and_then(|wiring| wiring.dialog()) {
+            dialog.cancel_and_close();
+        }
     });
     shell.window().connect_destroy(move |_| {
         INSTALLED.with(|installed| {
@@ -136,6 +146,7 @@ pub struct PreferencesWiring {
     toolbar: RefCell<ToolbarModel>,
     dialog: RefCell<Option<Rc<PreferencesDialog>>>,
     font_provider: RefCell<Option<gtk::CssProvider>>,
+    custom_theme: RefCell<custom_theme::CustomThemeRuntime>,
     macros: Rc<RefCell<macros::MacroRuntime>>,
     commands: Rc<RefCell<commands::CommandRuntime>>,
 }
@@ -171,6 +182,15 @@ impl PreferencesWiring {
 
     pub fn committed_settings(&self) -> Settings {
         self.session.borrow().committed().clone()
+    }
+
+    pub(crate) fn committed_save_flags(&self) -> (bool, bool) {
+        let session = self.session.borrow();
+        let editor = &session.committed().editor;
+        (
+            editor.trim_trailing_whitespace_on_save,
+            editor.ensure_final_newline,
+        )
     }
 
     pub fn committed_toolbar_actions(&self) -> Vec<String> {
@@ -280,6 +300,9 @@ impl PreferencesWiring {
         } else {
             apply_scheme_to_tabs(&shell, mode);
         }
+        // An active custom theme re-installs its CSS/style scheme after the
+        // built-in mode switch; no-op when only built-in themes are active.
+        self.custom_theme_reapply();
     }
 
     /// Update editor view settings in the draft and preview them live.
@@ -294,10 +317,13 @@ impl PreferencesWiring {
 
     /// Update the editor font in the draft and preview it live.
     pub fn set_font(&self, family: impl Into<String>, size: u32) {
+        let family = family.into();
         {
             let mut session = self.session.borrow_mut();
             let appearance = &mut session.draft_mut().appearance;
-            appearance.font_family = family.into();
+            appearance.font_family = rustpad_settings::config::normalize_font_family(&family)
+                .unwrap_or(rustpad_settings::config::DEFAULT_FONT_FAMILY)
+                .to_owned();
             appearance.font_size = size;
         }
         let settings = self.session.borrow().draft().clone();
@@ -312,6 +338,17 @@ impl PreferencesWiring {
             .tools
             .set_formatter_enabled(kind, enabled);
         self.notify_dialog();
+    }
+
+    pub(crate) fn formatter_enabled(&self, language: rustpad_contracts::Language) -> bool {
+        use rustpad_contracts::Language;
+        let session = self.session.borrow();
+        let tools = &session.committed().tools;
+        match language {
+            Language::Json => tools.formatter_enabled(FormatterKind::Json),
+            Language::Xml => tools.formatter_enabled(FormatterKind::Xml),
+            Language::Rust => false,
+        }
     }
 
     /// Enable/disable toolbar visibility in the draft and preview it live.
@@ -498,6 +535,9 @@ impl PreferencesWiring {
         });
         let settings = self.session.borrow().draft().clone();
         if let Some(shell) = self.shell() {
+            shell
+                .tabs()
+                .set_untitled_language(&settings.editor.default_language);
             let model = ToolbarModel::from_settings(&settings, shell.registry());
             *self.toolbar.borrow_mut() = model;
             self.rebuild_toolbar();
@@ -547,9 +587,27 @@ impl PreferencesWiring {
     /// Reset all preference drafts to documented defaults without writing to
     /// disk.  The user still has to Apply to persist the reset.
     pub fn reset_defaults(&self) {
+        let preserved_toolbar = self
+            .toolbar
+            .borrow()
+            .entries()
+            .iter()
+            .filter(|entry| !entry.known)
+            .map(|entry| entry.action.clone())
+            .collect::<Vec<_>>();
+        let preserved_shortcuts = self.keymap_ui.preserved_entries();
         {
             let mut session = self.session.borrow_mut();
+            let version = session.draft().version;
             session.reset_to_defaults();
+            let draft = session.draft_mut();
+            draft.version = version;
+            for action in preserved_toolbar {
+                if !draft.appearance.toolbar_actions.contains(&action) {
+                    draft.appearance.toolbar_actions.push(action);
+                }
+            }
+            draft.keyboard.shortcuts.extend(preserved_shortcuts);
         }
         let settings = self.session.borrow().draft().clone();
         let _ = self.keymap_ui.reload();
@@ -581,7 +639,11 @@ impl PreferencesWiring {
             apply_settings_to_tab(&tab, settings);
         }
         apply_font_provider(&shell, &self.font_provider, settings);
-        if let Some(action) = shell.actions().lookup_action("syntax-highlighting") {
+        if let Some(action) = shell
+            .actions()
+            .lookup_action("syntax-highlighting")
+            .filter(|action| action.state_type().as_deref() == Some(glib::VariantTy::BOOLEAN))
+        {
             action.change_state(&settings.editor.syntax_highlighting.to_variant());
         }
     }
@@ -636,6 +698,14 @@ pub fn install_with_loaded(shell: &Rc<Shell>, loaded: LoadedSettings) -> Rc<Pref
         tools_menu.append_submenu(Some("_User Commands"), &menu);
         menu
     });
+    let custom_theme_path = session
+        .borrow()
+        .path()
+        .map(|path| path.with_file_name("theme.toml"));
+    let custom_theme = RefCell::new(custom_theme::CustomThemeRuntime::new(
+        shell,
+        custom_theme_path,
+    ));
     let wiring = Rc::new(PreferencesWiring {
         shell: Rc::downgrade(shell),
         session,
@@ -643,6 +713,7 @@ pub fn install_with_loaded(shell: &Rc<Shell>, loaded: LoadedSettings) -> Rc<Pref
         toolbar: RefCell::new(model),
         dialog: RefCell::new(None),
         font_provider: RefCell::new(None),
+        custom_theme,
         macros: Rc::new(RefCell::new(macros::MacroRuntime::load(macro_path))),
         commands: Rc::new(RefCell::new(commands::CommandRuntime::new(command_menu))),
     });
@@ -654,12 +725,15 @@ pub fn install_with_loaded(shell: &Rc<Shell>, loaded: LoadedSettings) -> Rc<Pref
         let weak_shell = Rc::downgrade(shell);
         let weak_wiring = Rc::downgrade(&wiring);
         shell.registry().set_dispatch_gate(Rc::new(move |action| {
-            if let Some(wiring) = weak_wiring.upgrade() {
-                wiring.record_macro_action(action);
-            }
-            weak_shell
+            let allowed = weak_shell
                 .upgrade()
-                .is_none_or(|shell| shell.guard_large_view_action(action))
+                .is_none_or(|shell| shell.guard_large_view_action(action));
+            if allowed {
+                if let Some(wiring) = weak_wiring.upgrade() {
+                    wiring.record_macro_action(action);
+                }
+            }
+            allowed
         }));
     }
 
@@ -689,11 +763,21 @@ pub fn install_with_loaded(shell: &Rc<Shell>, loaded: LoadedSettings) -> Rc<Pref
                     if let Some(controller) = shell.theme_controller() {
                         apply_scheme_to_one_tab(&tab, controller.effective());
                     }
+                    wiring.register_custom_theme_tab(&tab);
                 }
             });
     }
 
     let settings = wiring.session.borrow().draft().clone();
+    shell
+        .tabs()
+        .set_untitled_language(&settings.editor.default_language);
+    if let Some(tab) = shell.current().filter(|tab| {
+        shell.tabs().tabs().len() == 1 && tab.is_pristine() && tab.language_override().is_none()
+    }) {
+        shell.tabs().apply_untitled_language(&tab);
+        crate::wiring::core::update_language_state(shell, tab.engine().language());
+    }
     wiring.rebuild_toolbar();
     wiring.apply_theme_preview(settings.appearance.theme);
     wiring.apply_view_settings(&settings);
@@ -741,17 +825,23 @@ pub fn open_preferences(shell: &Rc<Shell>) -> Option<Rc<PreferencesDialog>> {
 }
 
 fn ensure_theme_controller(shell: &Rc<Shell>) {
-    if shell.theme_controller().is_some() {
-        return;
-    }
-    let controller = ThemeController::new(&WidgetExt::display(shell.window()));
+    let controller = if let Some(controller) = shell.theme_controller() {
+        controller
+    } else {
+        let controller = ThemeController::new(&WidgetExt::display(shell.window()));
+        shell.set_theme_controller(controller.clone());
+        controller
+    };
     let weak = Rc::downgrade(shell);
     controller.set_listener(Rc::new(move |effective| {
         if let Some(shell) = weak.upgrade() {
             apply_scheme_to_tabs(&shell, effective);
+            // Re-install an active custom theme after any built-in mode change.
+            if let Some(wiring) = installed(&shell) {
+                wiring.custom_theme_reapply();
+            }
         }
     }));
-    shell.set_theme_controller(controller);
 }
 
 fn theme_mode_from_settings(theme: SettingsTheme) -> ThemeMode {
@@ -792,33 +882,31 @@ fn apply_settings_to_tab(tab: &crate::shell::Tab, settings: &Settings) {
     let editor = &settings.editor;
     let engine = tab.engine();
     let buffer = engine.buffer();
-    let view = engine.view();
     buffer.set_highlight_syntax(editor.syntax_highlighting);
+    rustpad_editor::markers::set_bracket_matching(buffer, editor.bracket_matching);
+    apply_settings_to_view(engine.view(), editor);
+    if let Some(workspace) = tab.split_workspace() {
+        for pane in workspace.panes() {
+            apply_settings_to_view(pane.view(), editor);
+        }
+    }
+}
+
+fn apply_settings_to_view(view: &sourceview5::View, editor: &EditorSettings) {
+    let smart_home_end = if editor.smart_home {
+        sourceview5::SmartHomeEndType::Before
+    } else {
+        sourceview5::SmartHomeEndType::Disabled
+    };
     view.set_show_line_numbers(editor.show_line_numbers);
     rustpad_editor::display::set_wrap(view, editor.word_wrap);
     view.set_tab_width(editor.tab_size.min(u16::MAX as usize) as u32);
     view.set_insert_spaces_instead_of_tabs(editor.insert_spaces);
     view.set_auto_indent(editor.auto_indent);
+    view.set_smart_home_end(smart_home_end);
     view.set_highlight_current_line(editor.highlight_current_line);
-    rustpad_editor::markers::set_bracket_matching(buffer, editor.bracket_matching);
     rustpad_editor::markers::set_whitespace_visible(view, editor.show_whitespace);
     view.add_css_class("rustpad-editor-font");
-    if let Some(workspace) = tab.split_workspace() {
-        for pane in workspace.panes() {
-            let pane_view = pane.view();
-            pane.buffer()
-                .set_highlight_syntax(editor.syntax_highlighting);
-            pane_view.set_show_line_numbers(editor.show_line_numbers);
-            rustpad_editor::display::set_wrap(pane_view, editor.word_wrap);
-            pane_view.set_tab_width(editor.tab_size.min(u16::MAX as usize) as u32);
-            pane_view.set_insert_spaces_instead_of_tabs(editor.insert_spaces);
-            pane_view.set_auto_indent(editor.auto_indent);
-            pane_view.set_highlight_current_line(editor.highlight_current_line);
-            rustpad_editor::markers::set_bracket_matching(pane.buffer(), editor.bracket_matching);
-            rustpad_editor::markers::set_whitespace_visible(pane_view, editor.show_whitespace);
-            pane_view.add_css_class("rustpad-editor-font");
-        }
-    }
 }
 
 fn css_escape(value: &str) -> String {
@@ -921,6 +1009,9 @@ fn wiring_for_action(shell: &Rc<Shell>) -> Option<Rc<PreferencesWiring>> {
 
 fn install_actions(shell: &Rc<Shell>, wiring: &Rc<PreferencesWiring>) {
     let weak_wiring = Rc::downgrade(wiring);
+    // The registry supplies the shortcut and menu. Replace its placeholder
+    // with the window-wide dialog action.
+    shell.actions().remove_action(PREFERENCES_ACTION);
     add_direct_action(shell, PREFERENCES_ACTION, move |shell| {
         if let Some(wiring) = weak_wiring.upgrade() {
             let _ = shell;
@@ -983,33 +1074,22 @@ fn install_actions(shell: &Rc<Shell>, wiring: &Rc<PreferencesWiring>) {
         }
     });
 
-    let weak_wiring = Rc::downgrade(wiring);
-    add_direct_action(shell, MACRO_RECORD_ACTION, move |shell| {
-        if let Some(wiring) = weak_wiring.upgrade() {
-            match wiring.toggle_macro_recording() {
-                Ok(Some(_macro)) => {
-                    if let Err(error) = wiring.save_macro_library_now() {
-                        shell.show_status(StatusKind::Error, format!("Macro library: {error}"));
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    shell.show_status(StatusKind::Error, format!("Macro: {error}"));
-                }
-            }
-        }
-    });
-    let weak_wiring = Rc::downgrade(wiring);
-    add_direct_action(shell, "macro-toggle-recording", move |shell| {
-        if let Some(wiring) = weak_wiring.upgrade() {
-            let _ = wiring.toggle_macro_recording().map(|saved| {
-                if saved.is_some() {
-                    let _ = wiring.save_macro_library_now();
-                }
+    for action in [MACRO_RECORD_ACTION, "macro-toggle-recording"] {
+        let weak_wiring = Rc::downgrade(wiring);
+        add_direct_action(shell, action, move |shell| {
+            let Some(wiring) = weak_wiring.upgrade() else {
+                return;
+            };
+            let result = wiring.toggle_macro_recording().and_then(|recorded| {
+                recorded
+                    .as_ref()
+                    .map_or(Ok(()), |macro_| wiring.save_recorded_macro_now(macro_))
             });
-            let _ = shell;
-        }
-    });
+            if let Err(error) = result {
+                shell.show_status(StatusKind::Error, format!("Macro: {error}"));
+            }
+        });
+    }
     let weak_wiring = Rc::downgrade(wiring);
     add_direct_action(shell, MACRO_REPLAY_ACTION, move |shell| {
         let Some(wiring) = weak_wiring.upgrade() else {
@@ -1078,20 +1158,6 @@ fn install_actions(shell: &Rc<Shell>, wiring: &Rc<PreferencesWiring>) {
 }
 
 fn install_menus(shell: &Rc<Shell>, wiring: &Rc<PreferencesWiring>) {
-    if let Some(edit_menu) = find_slot_menu(shell, crate::shell::MenuSlot::Edit) {
-        let section = gio::Menu::new();
-        let item = gio::MenuItem::new(Some("_Preferences…"), Some("win.preferences"));
-        item.set_attribute_value("accel", Some(&"<Control>comma".to_string().to_variant()));
-        section.append_item(&item);
-        edit_menu.append_section(None, &section);
-    }
-    if let Some(trigger) = gtk::ShortcutTrigger::parse_string("<Control>comma") {
-        shell.shortcuts().add_shortcut(gtk::Shortcut::new(
-            Some(trigger),
-            Some(gtk::NamedAction::new("win.preferences")),
-        ));
-    }
-
     if let Some(tools_menu) = find_slot_menu(shell, crate::shell::MenuSlot::Tools) {
         let macros = gio::Menu::new();
         macros.append(Some("_Record / Stop Macro"), Some("win.macro-record"));

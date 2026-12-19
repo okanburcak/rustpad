@@ -288,16 +288,18 @@ fn populate_language_menu(shell: &Shell) {
 }
 
 // ---------------------------------------------------------------------------
-// View preferences – syntax highlighting toggle (Ctrl+Alt+H).
+// View preferences – syntax highlighting toggle (default metadata in registry).
 // ---------------------------------------------------------------------------
 
 fn wire_view_preferences(shell: &Rc<Shell>) {
     let action_name = "syntax-highlighting";
-    if shell.actions().lookup_action(action_name).is_some() {
+    if shell.actions().action_state(action_name).is_some() {
         return;
     }
 
-    // Register the toggle action, defaulting to enabled.
+    // Register the toggle action, defaulting to enabled. The command registry
+    // owns the menu entry and default shortcut; replacing the shell's generic
+    // placeholder keeps this action stateful.
     let action = gio::SimpleAction::new_stateful(action_name, None, &true.to_variant());
     let weak = Rc::downgrade(shell);
     action.connect_activate(move |action, _| {
@@ -319,38 +321,11 @@ fn wire_view_preferences(shell: &Rc<Shell>) {
         );
         shell.focus_editor();
     });
-    shell.actions().add_action(&action);
-
-    // Inject a menu item into the View menu's first section.
-    let item = gio::MenuItem::new(
-        Some("_Syntax Highlighting"),
-        Some("win.syntax-highlighting"),
-    );
-    let menu_model = shell.menu_model();
-    for i in 0..menu_model.n_items() {
-        if let Some(submenu) = menu_model.item_link(i, "submenu") {
-            let label_attr = menu_model.item_attribute_value(i, "label", None);
-            let is_view = label_attr
-                .and_then(|v| v.str().map(|s| s.to_string()))
-                .is_some_and(|lbl| lbl == "_View" || lbl == "View");
-            if is_view {
-                if let Ok(view_menu) = submenu.downcast::<gio::Menu>() {
-                    let section = gio::Menu::new();
-                    section.append_item(&item);
-                    view_menu.prepend_section(None, &section);
-                }
-                break;
-            }
-        }
+    let actions = shell.actions();
+    if actions.lookup_action(action_name).is_some() {
+        actions.remove_action(action_name);
     }
-
-    // Ctrl+Alt+H shortcut.
-    if let Some(trigger) = gtk::ShortcutTrigger::parse_string("<Control><Alt>h") {
-        shell.shortcuts().add_shortcut(gtk::Shortcut::new(
-            Some(trigger),
-            Some(gtk::NamedAction::new("win.syntax-highlighting")),
-        ));
-    }
+    actions.add_action(&action);
 }
 
 // ---------------------------------------------------------------------------

@@ -226,7 +226,31 @@ mod tests {
                     .iter()
                     .find(|(a, _)| *a == spec.detailed_action())
                     .unwrap_or_else(|| panic!("menu {}", spec.action));
-                assert_eq!(entry.1.as_deref(), spec.binding.accelerator());
+                match (entry.1.as_deref(), spec.binding.accelerator()) {
+                    (Some(shown), Some(binding)) => {
+                        let menu_trigger = gtk::ShortcutTrigger::parse_string(shown)
+                            .unwrap_or_else(|| {
+                                panic!("Invalid GTK menu accelerator for {}: {shown}", spec.action)
+                            });
+                        let binding_trigger = super::window::shortcut_trigger(binding)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "Invalid registry accelerator for {}: {binding}",
+                                    spec.action
+                                )
+                            });
+                        assert_eq!(
+                            menu_trigger.to_str(),
+                            binding_trigger.to_str(),
+                            "{}",
+                            spec.action
+                        );
+                    }
+                    (None, None) => {}
+                    (shown, binding) => {
+                        panic!("{}: menu {shown:?}, registry {binding:?}", spec.action)
+                    }
+                }
                 assert_eq!(
                     items
                         .iter()

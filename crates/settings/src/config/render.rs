@@ -5,7 +5,7 @@
 //! unknown top-level keys, unknown keys inside known sections, unknown tables
 //! and comments survive a compatible save.
 
-use toml_edit::{value, Array, ArrayOfTables, DocumentMut, Item, Table, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use super::model::*;
 
@@ -133,7 +133,7 @@ pub fn apply_settings(mut document: DocumentMut, settings: &Settings) -> Documen
 
         // [editor]
         {
-            let editor = table_mut(root, "editor");
+            let editor = child_table(root, "editor");
             let s = &settings.editor;
             set_bool(editor, "syntax_highlighting", s.syntax_highlighting);
             set_bool(editor, "show_line_numbers", s.show_line_numbers);
@@ -156,7 +156,7 @@ pub fn apply_settings(mut document: DocumentMut, settings: &Settings) -> Documen
 
         // [appearance]
         {
-            let appearance = table_mut(root, "appearance");
+            let appearance = child_table(root, "appearance");
             let s = &settings.appearance;
             set_str(appearance, "theme", s.theme.as_str());
             set_str(appearance, "font_family", &s.font_family);
@@ -167,7 +167,10 @@ pub fn apply_settings(mut document: DocumentMut, settings: &Settings) -> Documen
 
         // [tools] (commands are patched after the scalar keys)
         {
-            let tools = table_mut(root, "tools");
+            if !settings.tools.user_commands.is_empty() {
+                promote_tools_table(root);
+            }
+            let tools = child_table(root, "tools");
             let s = &settings.tools;
             set_bool(tools, "json_formatter", s.json_formatter);
             set_bool(tools, "xml_formatter", s.xml_formatter);
@@ -176,9 +179,9 @@ pub fn apply_settings(mut document: DocumentMut, settings: &Settings) -> Documen
 
         // [keyboard.shortcuts]
         {
-            let keyboard = table_mut(root, "keyboard");
-            let shortcuts = table_mut(keyboard, "shortcuts");
-            let existing: Vec<String> = shortcuts.iter().map(|(key, _)| key.to_owned()).collect();
+            let keyboard = child_table(root, "keyboard");
+            let shortcuts = child_table(keyboard, "shortcuts");
+            let existing: Vec<_> = shortcuts.iter().map(|(key, _)| key.to_owned()).collect();
             for key in existing {
                 if !settings.keyboard.shortcuts.contains_key(&key) {
                     shortcuts.remove(&key);
@@ -191,7 +194,7 @@ pub fn apply_settings(mut document: DocumentMut, settings: &Settings) -> Documen
 
         // [performance]
         {
-            let performance = table_mut(root, "performance");
+            let performance = child_table(root, "performance");
             let s = &settings.performance;
             set_u64(
                 performance,
@@ -214,74 +217,91 @@ pub fn apply_settings(mut document: DocumentMut, settings: &Settings) -> Documen
     document
 }
 
-fn table_mut<'a>(parent: &'a mut Table, key: &str) -> &'a mut Table {
-    let needs_table = !matches!(parent.get(key), Some(Item::Table(_)));
-    if needs_table {
+/// Keep standard and inline tables in their original representation when editing.
+fn child_table<'a>(parent: &'a mut dyn TableLike, key: &str) -> &'a mut dyn TableLike {
+    if !parent.get(key).is_some_and(Item::is_table_like) {
         parent.insert(key, Item::Table(Table::new()));
     }
-    match parent.get_mut(key) {
-        Some(Item::Table(table)) => table,
-        _ => unreachable!("table was inserted immediately above"),
+    parent
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .expect("the settings section is a table")
+}
+
+// A user-command array of tables needs a standard tools table. Convert
+// only that section and carry its existing entries and comments with it.
+fn promote_tools_table(root: &mut Table) {
+    let Some(inline) = root.get("tools").and_then(Item::as_inline_table) else {
+        return;
+    };
+    let mut expanded = inline.clone().into_table();
+    *expanded.decor_mut() = inline.decor().clone();
+    if let Some(prefix) = root.key("tools").and_then(|key| key.leaf_decor().prefix()) {
+        expanded.decor_mut().set_prefix(prefix.clone());
+    }
+    root.insert("tools", Item::Table(expanded));
+}
+
+fn write_value(table: &mut dyn TableLike, key: &str, value: Value) {
+    if let Some(Item::Value(existing)) = table.get_mut(key) {
+        replace_value_preserving_decor(existing, value);
+    } else {
+        table.insert(key, Item::Value(value));
     }
 }
 
-fn set_bool(table: &mut Table, key: &str, new_value: bool) {
+fn replace_value_preserving_decor(existing: &mut Value, new_value: Value) {
+    let decor = existing.decor().clone();
+    *existing = new_value;
+    *existing.decor_mut() = decor;
+}
+
+fn set_bool(table: &mut dyn TableLike, key: &str, new_value: bool) {
     if table.get(key).and_then(Item::as_bool) == Some(new_value) {
         return;
     }
-    table.insert(key, value(new_value));
+    write_value(table, key, Value::from(new_value));
 }
 
-fn set_str(table: &mut Table, key: &str, new_value: &str) {
+fn set_str(table: &mut dyn TableLike, key: &str, new_value: &str) {
     if table.get(key).and_then(Item::as_str) == Some(new_value) {
         return;
     }
-    // Reuse the existing key's decor when it is already a string so comments
-    // attached to the line are not lost when only the value changes.
-    if let Some(Item::Value(Value::String(existing))) = table.get_mut(key) {
-        let decor = existing.decor().clone();
-        *existing = toml_edit::Formatted::new(new_value.to_owned());
-        *existing.decor_mut() = decor;
-        return;
-    }
-    table.insert(key, value(new_value));
+    write_value(table, key, Value::from(new_value));
 }
 
-fn set_int(table: &mut Table, key: &str, new_value: i64) {
+fn set_int(table: &mut dyn TableLike, key: &str, new_value: i64) {
     if table.get(key).and_then(Item::as_integer) == Some(new_value) {
         return;
     }
-    table.insert(key, value(new_value));
+    write_value(table, key, Value::from(new_value));
 }
 
-fn set_u32(table: &mut Table, key: &str, new_value: u32) {
+fn set_u32(table: &mut dyn TableLike, key: &str, new_value: u32) {
     set_int(table, key, i64::from(new_value));
 }
 
-fn set_u64(table: &mut Table, key: &str, new_value: u64) {
+fn set_u64(table: &mut dyn TableLike, key: &str, new_value: u64) {
     set_int(table, key, new_value.min(i64::MAX as u64) as i64);
 }
 
-fn set_usize(table: &mut Table, key: &str, new_value: usize) {
+fn set_usize(table: &mut dyn TableLike, key: &str, new_value: usize) {
     set_int(table, key, new_value.min(i64::MAX as usize) as i64);
 }
 
-fn set_string_array(table: &mut Table, key: &str, values: &[String]) {
-    if item_array_matches(table.get(key), values) {
+fn set_string_array(table: &mut dyn TableLike, key: &str, values: &[String]) {
+    if item_array_matches(table.get(key).and_then(Item::as_array), values) {
         return;
     }
     let mut array = Array::new();
     for item in values {
         array.push(Value::from(item.as_str()));
     }
-    table.insert(key, Item::Value(Value::Array(array)));
+    write_value(table, key, Value::Array(array));
 }
 
-fn item_array_matches(item: Option<&Item>, values: &[String]) -> bool {
-    let Some(item) = item else {
-        return false;
-    };
-    let Some(array) = item.as_array() else {
+fn item_array_matches(array: Option<&Array>, values: &[String]) -> bool {
+    let Some(array) = array else {
         return false;
     };
     if array.len() != values.len() {
@@ -294,21 +314,16 @@ fn item_array_matches(item: Option<&Item>, values: &[String]) -> bool {
 }
 
 fn item_section_array_matches(item: &Item, values: &[String]) -> bool {
-    let Some(array) = item.as_array() else {
-        return false;
-    };
-    if array.len() != values.len() {
-        return false;
-    }
-    array
-        .iter()
-        .zip(values.iter())
-        .all(|(stored, wanted)| stored.as_str() == Some(wanted.as_str()))
+    item_array_matches(item.as_array(), values)
 }
 
-fn set_user_commands(tools: &mut Table, commands: &[UserCommand], defaults: &PerformanceSettings) {
-    if let Some(existing) = tools.get("commands") {
-        if commands_match(existing, commands, defaults) {
+fn set_user_commands(
+    tools: &mut dyn TableLike,
+    commands: &[UserCommand],
+    defaults: &PerformanceSettings,
+) {
+    if tools.contains_key("commands") {
+        if commands_match(tools, commands, defaults) {
             return;
         }
     } else if commands.is_empty() {
@@ -361,16 +376,20 @@ fn place_command_tables(table: &mut Table, position: usize) {
     }
 }
 
-fn commands_match(item: &Item, commands: &[UserCommand], defaults: &PerformanceSettings) -> bool {
-    match item {
-        Item::ArrayOfTables(array) => {
+fn commands_match(
+    tools: &dyn TableLike,
+    commands: &[UserCommand],
+    defaults: &PerformanceSettings,
+) -> bool {
+    match tools.get("commands") {
+        Some(Item::ArrayOfTables(array)) => {
             array.len() == commands.len()
                 && array
                     .iter()
                     .zip(commands.iter())
                     .all(|(table, command)| command_table_matches(table, command, defaults))
         }
-        Item::Value(Value::Array(array)) => commands.is_empty() && array.is_empty(),
+        Some(Item::Value(Value::Array(array))) => commands.is_empty() && array.is_empty(),
         _ => false,
     }
 }

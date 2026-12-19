@@ -159,6 +159,9 @@ fn install_smart_newline_key(view: &sourceview5::View, shell: &Rc<Shell>) {
         let Some(shell) = weak_shell.upgrade() else {
             return gtk::glib::Propagation::Proceed;
         };
+        if !crate::keymap::ui::uses_default_smart_newline(shell.window()) {
+            return gtk::glib::Propagation::Proceed;
+        }
         let Some(tab) = shell.current() else {
             return gtk::glib::Propagation::Proceed;
         };

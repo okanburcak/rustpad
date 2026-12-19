@@ -4,8 +4,8 @@
 
 <h1 align="center">RustPad</h1>
 
-<p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views and built-in developer tools.</strong></p>
-<p align="center">v0.6.0 · Rust · GTK 4 · GtkSourceView 5</p>
+<p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views, customization and built-in developer tools.</strong></p>
+<p align="center">v1.0.0 · Rust · GTK 4 · GtkSourceView 5 · Ubuntu 24.04 LTS amd64</p>
 <p align="center">
   <a href="#what-you-can-do">Features</a> ·
   <a href="#build-and-install-on-ubuntu">Build and install</a> ·
@@ -18,6 +18,51 @@
 <p align="center">
   <img src="docs/images/rustpad-v0.1.png" width="960" alt="RustPad with settings.json and workspace.xml open in tabs, showing syntax-highlighted JSON with line numbers">
 </p>
+
+## What changed in v1.0.0
+
+RustPad v1.0 is the first Ubuntu release of the complete desktop editor. It
+keeps every v0.1–v0.6 editing, recovery, encoding, search, formatting,
+log-following, split-view and developer-tool feature and adds:
+
+- **Versioned preferences.** `$XDG_CONFIG_HOME/rustpad/settings.toml` (or
+  `~/.config/rustpad/settings.toml`) stores schema version 1 TOML. Loading is
+  read-only: an invalid file stays byte-identical on disk until you
+  deliberately save a repair, while compatible unknown fields and comments
+  survive a deliberate save. The Preferences window previews theme, font,
+  editor view, shortcut and toolbar changes live and cancels them reversibly.
+  You can set the language for new tabs, choose which built-in formatters run,
+  and opt into trimming trailing whitespace or adding a missing final newline
+  when saving.
+  Base shortcuts and the default toolbar stay usable on a fresh or partially
+  migrated profile. See [Preferences](docs/user/preferences.md).
+- **Custom shortcuts and toolbar.** Rebind, clear or reset actions with
+  conflict and Ubuntu/GNOME desktop-reservation checks, and hide, reorder or
+  reset toolbar buttons without removing menu or shortcut access. See
+  [Keyboard shortcuts](docs/user/shortcuts.md).
+- **Macros.** Record, name, save and replay supported built-in editor commands.
+  One replay run is one Undo step; replay checks the active document, refuses
+  read-only documents and the large-file viewer placeholder, and observes
+  cancellation. See [Macros](docs/user/macros.md).
+- **Configured user commands.** `[[tools.commands]]` entries launch only from
+  the explicit Tools > User Commands action, pass every argument directly as
+  one argv element without a shell, expand `{file}`/`{dir}` inside one
+  argument, and bound output, runtime and cancellation. See
+  [User commands](docs/user/user-commands.md).
+- **Optional extension host.** Protocol 1.0 extensions are off by default and
+  grant no capabilities until explicitly enabled. Capability checks, versioned
+  commands, document revision checks and worker-thread timeouts/cancellation
+  keep failures away from the GTK thread while all default functions remain
+  intrinsic. See [Extensions](docs/user/extensions.md).
+- **Ubuntu packaging and signed APT publishing.** Build a reproducible
+  `rustpad_1.0.0_amd64.deb` with `/usr/bin/rustpad`, the desktop launcher,
+  scalable icon, runtime dependencies and build identity; publish with
+  `apt-ftparchive` and GnuPG into a flat repository with relative package
+  paths and a scoped `Signed-By` key. Removing or purging the package preserves
+  user preferences, sessions, drafts and documents. See
+  [Installation on Ubuntu](docs/user/installation.md),
+  [Packaging](docs/contributing/packaging.md) and the
+  [v1.0.0 release evidence](docs/releases/v10.md).
 
 ## What changed in v0.6.0
 
@@ -219,17 +264,40 @@ selection), and text tools keep replacement text selected on X11.
 
 ## Build and install on Ubuntu
 
-### Install the prebuilt executable
+### Install the Ubuntu package (v1.0.0)
 
-On Ubuntu 24.04 LTS (amd64), download `rustpad_0.6.0_amd64` and `SHA256SUMS` into the same directory. [RustPad v0.6.0 downloads](https://github.com/okanburcak/rustpad/releases/tag/v0.6.0)
+The release package is verified on Ubuntu 24.04 LTS (amd64). Download
+`rustpad_1.0.0_amd64.deb` and `SHA256SUMS` into the same directory from the
+[RustPad v1.0.0 release](https://github.com/okanburcak/rustpad/releases/tag/v1.0.0):
 
 ```bash
 sudo apt update
-sudo apt install libgtk-4-1 libgtksourceview-5-0
-sha256sum -c SHA256SUMS && sudo install -Dm755 rustpad_0.6.0_amd64 /usr/local/bin/rustpad
+sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./rustpad_1.0.0_amd64.deb
 ```
 
-Run `rustpad` to open the editor, or pass one or more file paths as arguments. The desktop entry and icon are available in the source archive.
+APT installs `/usr/bin/rustpad`, the `io.github.rustpad.RustPad` application
+menu entry, its scalable icon and the runtime dependencies (`libgtk-4-1` and
+`libgtksourceview-5-0`). Launch **RustPad** from the Ubuntu application menu or
+open files from a terminal; paths with spaces and Turkish characters work:
+
+```bash
+rustpad "İstanbul notes.txt" settings.json
+```
+
+APT upgrades replace the program, launcher and icon while preserving
+preferences, sessions, drafts and documents. Removal and purge also keep your
+user data.
+
+```bash
+sudo apt remove rustpad    # removes the program and launcher
+sudo apt purge rustpad     # also removes package metadata; user data stays
+```
+
+Publishing a signed APT repository is optional. For package installation
+and signed repository setup, see [docs/user/installation.md](docs/user/installation.md),
+[docs/contributing/packaging.md](docs/contributing/packaging.md) and
+[docs/development-apt.md](docs/development-apt.md). The desktop entry and icon
+are also available in `resources/desktop/` for manual installs.
 
 ### Build from source
 
@@ -260,9 +328,15 @@ not installed yet.
 3. Clone and build the release binary:
 
    ```bash
-   git clone --branch v0.6.0 https://github.com/okanburcak/rustpad.git
+   git clone --branch v1.0.0 https://github.com/okanburcak/rustpad.git
    cd rustpad
    cargo build --locked --release --bin rustpad
+   ```
+
+   To build the Ubuntu package from that verified executable:
+
+   ```bash
+   scripts/package-deb/build.sh --binary target/release/rustpad --version 1.0.0 --output-dir dist
    ```
 
 4. Optional: install the executable on your `PATH`. The desktop entry uses
@@ -375,16 +449,16 @@ their existing shortcuts. Additional tools are grouped below them.
 | Remove Empty Lines (`remove-blank-lines`) | Tools menu | Remove empty and whitespace-only lines |
 | Encode / Decode Base64 (`base64-encode`, `base64-decode`) | `Ctrl+Alt+E` / `Ctrl+Alt+Shift+E` | Canonical padded Base64; rejects invalid syntax, binary and non-UTF-8 output |
 | URL Encode / Decode (`url-encode-component`, `url-encode-form`, `url-decode-component`, `url-decode-form`) | `Ctrl+Alt+U` / `Ctrl+Alt+Y` and `Ctrl+Alt+Shift+U` / `Ctrl+Alt+Shift+Y` | Strict RFC 3986 component and form modes; literal plus/space stay distinct |
-| Epoch to Timestamp / Timestamp to Epoch (`timestamp-epoch-to-timestamp`, `timestamp-timestamp-to-epoch`) | `Ctrl+Alt+T` / `Ctrl+Alt+Shift+T` | UTC conversion; ambiguity reports both units and opens the visible timestamp options, never guessing |
+| Epoch to Timestamp / Timestamp to Epoch (`timestamp-epoch-to-timestamp`, `timestamp-timestamp-to-epoch`) | `Ctrl+Alt+Shift+C` / `Ctrl+Alt+Shift+T` | UTC conversion; ambiguity reports both units and opens the visible timestamp options, never guessing |
 | Timestamp Options (`timestamp-options`) | Tools menu | Visible direction, explicit seconds/milliseconds unit, UTC or fixed `±HH:MM` offset controls; invalid offsets and `AmbiguousUnit` never edit |
 | Insert UUID / Copy UUID (`uuid-insert`, `uuid-copy`) | `Ctrl+Alt+G` / `Ctrl+Alt+Shift+G` | Crate system-random UUID v4; insert is one Undo, copy never edits |
 | Checksum Editor SHA-256 / CRC-32 (`checksum-editor-sha256`, `checksum-editor-crc32`) | `Ctrl+Alt+K` / `Ctrl+Alt+Shift+K` | Hash exact UTF-8 bytes of the selection or document; label says **Editor text (UTF-8 bytes)** |
 | Checksum Raw File SHA-256 / CRC-32 (`checksum-file-sha256`, `checksum-file-crc32`) | `Ctrl+Alt+J` / `Ctrl+Alt+Shift+J` | Stream the current file's bytes read-only off the GTK thread; label says **Raw file bytes**; stale document/path completions are discarded |
 | Inspect JWT (`jwt-inspect`) | `Ctrl+Alt+I` | Local, read-only, explicitly **Unverified** header/payload inspection; signature not checked; closing the preview clears its buffer |
 | JSON Tree (`json-tree`) | `Ctrl+Alt+P` | Read-only tree preview; duplicate keys are numbered, expandable nested nodes have real toggle controls, and clicking a row selects that exact source occurrence |
-| Compare Tabs (`diff-tabs`) | `Ctrl+Alt+D` | Read-only side-by-side line comparison of the current tab and the next open tab with Previous/Next change controls and source line links |
+| Compare Tabs (`diff-tabs`) | `Ctrl+Alt+Shift+N` | Read-only side-by-side line comparison of the current tab and the next open tab with Previous/Next change controls and source line links |
 | Compare with External Change (`compare-external`) | `Ctrl+Alt+Shift+D` | Read-only line diff against the retained external version of a pending conflict; only live document sources are linked and stale revisions are rejected |
-| Filter Log (`filter-log`) | `Ctrl+Alt+L` | Temporary numbered preview with include/exclude literal or PCRE2 patterns and highlighted match tags; also under **Tools > Follow Log** while following |
+| Filter Log (`filter-log`) | `Ctrl+Alt+Shift+L` | Temporary numbered preview with include/exclude literal or PCRE2 patterns and highlighted match tags; also under **Tools > Follow Log** while following |
 
 The **Tools > Tool Options** submenu exposes parameterized commands for URL
 encoding/decoding modes (`win.url-encode::component`, `::form`, etc.), checksum
@@ -471,12 +545,26 @@ Encoding, and recovery reads without losing unsaved text or changing the
 original bytes; UTF-16 files whose raw bytes contain zero bytes still open
 because the check runs on decoded text.
 
+RustPad v1.0.0 keeps those v0.1–v0.6 release suites and adds the T103 live
+v1.0 suite in [tests/releases/v10/mod.rs](tests/releases/v10/mod.rs): live
+preferences preview/cancel/apply/restart, theme/shortcut/toolbar previews,
+macro replay and configured user commands, extension enable/invoke/disable
+with capability and revision checks, and the normal deferred startup path.
+The release regression matrix in
+[tests/release_matrix/mod.rs](tests/release_matrix/mod.rs) and the manual
+[release-regression checklist](docs/qa/release-regression-checklist.md) cover a
+fresh profile, an existing profile and a clean Ubuntu desktop install/upgrade/
+removal. Release evidence, build identity, package checksum recording and
+known limits are in [docs/releases/v10.md](docs/releases/v10.md).
+
 The [Ubuntu benchmark comparison](docs/performance/performance-comparison.md)
 records cold and warm timings, memory use, which candidate launches use the
 asynchronous editable path or the read-only viewer, and which targets the
 release met. The [verification notes](docs/performance/v0.6-verification.md)
 describe the fixtures, the `benchmarks/runner/compare.py` formatter and how to
-repeat the measurements.
+repeat the measurements. Startup, memory and large-file rendering follow-ups
+remain roadmap work in [docs/performance/roadmap.md](docs/performance/roadmap.md);
+RustPad v1.0.0 does not claim faster measured targets than v0.6.
 
 RustPad v0.5.1 keeps the v0.1–v0.4 release suites and adds the T078 live
 developer-tools tests in [tests/releases/v05/mod.rs](tests/releases/v05/mod.rs),

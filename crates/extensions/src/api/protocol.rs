@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::api::builtin::{is_reserved_command_name, is_valid_command_name, is_valid_extension_id};
 use crate::api::capability::{Capability, CapabilitySet};
-use crate::api::document::{DocumentSnapshot, EditProposal};
+use crate::api::document::{DocumentSnapshot, EditProposal, TextRange};
 use crate::api::error::ExtensionError;
 use crate::api::version::ProtocolVersion;
 
@@ -315,6 +315,9 @@ pub struct InvokeRequest {
     /// Present only when the host granted `document.read`.
     #[serde(default)]
     pub document: Option<DocumentSnapshot>,
+    /// Selection range for commands that can see the selection without the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<TextRange>,
     #[serde(default)]
     pub arguments: Value,
 }

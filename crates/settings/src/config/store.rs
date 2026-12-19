@@ -143,14 +143,27 @@ fn fresh_document() -> DocumentMut {
 }
 
 /// Build the repaired/migrated document for `loaded`.
-fn rebuild_document(loaded: &LoadedSettings) -> Result<DocumentMut, SettingsError> {
+fn rebuild_document(loaded: &LoadedSettings) -> Result<(DocumentMut, Settings), SettingsError> {
     let base_text = match &loaded.document {
         Some(document) => document.to_string(),
         None => documented_default_toml().to_owned(),
     };
     let base =
         parse_document(&base_text).map_err(|error| SettingsError::Encode(error.to_string()))?;
-    Ok(apply_settings(base, &loaded.settings))
+    Ok(prepare_document_for_save(base, &loaded.settings))
+}
+
+fn prepare_document_for_save(base: DocumentMut, settings: &Settings) -> (DocumentMut, Settings) {
+    let proposed = apply_settings(base, settings);
+    // The same parser repairs settings read from disk and drafts saved through
+    // the public API. Continue from the decorated TOML representation.
+    let repaired = parse_text(&proposed.to_string()).settings;
+    let document = if &repaired == settings {
+        proposed
+    } else {
+        apply_settings(proposed, &repaired)
+    };
+    (document, repaired)
 }
 
 /// Write `bytes` atomically by creating a temporary file beside `path` and
@@ -245,7 +258,7 @@ impl Settings {
             Err(error) if error.kind() == io::ErrorKind::NotFound => fresh_document(),
             Err(error) => return Err(error.into()),
         };
-        let document = apply_settings(base, self);
+        let (document, _) = prepare_document_for_save(base, self);
         let text = document.to_string();
         write_atomic(path, text.as_bytes())
     }
@@ -263,10 +276,11 @@ impl LoadedSettings {
     /// Deliberately save the current in-memory configuration to `path`,
     /// preserving unknown fields from the parsed original document.
     pub fn save_to(&mut self, path: &Path) -> Result<(), SettingsError> {
-        let rebuilt = rebuild_document(self)?;
+        let (rebuilt, settings) = rebuild_document(self)?;
         let text = rebuilt.to_string();
         write_atomic(path, text.as_bytes())?;
         self.document = Some(rebuilt);
+        self.settings = settings;
         self.path = Some(path.to_path_buf());
         self.status = LoadStatus::Loaded;
         self.diagnostics.clear();
