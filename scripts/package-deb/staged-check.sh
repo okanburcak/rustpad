@@ -148,6 +148,7 @@ apt_candidate() {
     local root="$1"
     local status=/var/lib/dpkg/status
     [[ -r "$status" ]] || status=/dev/null
+    # Read the entire policy output so apt-cache can finish under pipefail.
     apt-cache \
         -o "Dir::Etc::sourcelist=/dev/null" \
         -o "Dir::Etc::sourceparts=$root/etc/sources.list.d/" \
@@ -157,7 +158,7 @@ apt_candidate() {
         -o "Dir::State::status=$status" \
         -o "Dir::Cache=$root/cache" \
         -o "Dir::Log=$root/log" \
-        policy rustpad | awk '/^[[:space:]]*Candidate:/ { print $2; exit }'
+        policy rustpad | awk '/^[[:space:]]*Candidate:/ && !printed { print $2; printed = 1 }'
 }
 
 # 1. First staged index (v0.5.1).
