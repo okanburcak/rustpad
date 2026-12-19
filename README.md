@@ -5,7 +5,7 @@
 <h1 align="center">RustPad</h1>
 
 <p align="center"><strong>A native Ubuntu text editor with recovery, encodings, split views, customization and built-in developer tools.</strong></p>
-<p align="center">v1.0.0 · Rust · GTK 4 · GtkSourceView 5 · Ubuntu 24.04 LTS amd64</p>
+<p align="center">v1.0.1 · Rust · GTK 4 · GtkSourceView 5 · Ubuntu 24.04 LTS amd64</p>
 <p align="center">
   <a href="#what-you-can-do">Features</a> ·
   <a href="#build-and-install-on-ubuntu">Build and install</a> ·
@@ -19,7 +19,11 @@
   <img src="docs/images/rustpad-v0.1.png" width="960" alt="RustPad with settings.json and workspace.xml open in tabs, showing syntax-highlighted JSON with line numbers">
 </p>
 
-## What changed in v1.0.0
+## What changed in v1.0.1
+
+The large-file viewer keeps the selected match when another widget takes X11 PRIMARY ownership. The latest search result is reported after its GTK frame is drawn. Navigation errors appear in the search bar.
+
+## What changed in v1.0
 
 RustPad v1.0 is the first Ubuntu release of the complete desktop editor. It
 keeps every v0.1–v0.6 editing, recovery, encoding, search, formatting,
@@ -55,14 +59,14 @@ log-following, split-view and developer-tool feature and adds:
   keep failures away from the GTK thread while all default functions remain
   intrinsic. See [Extensions](docs/user/extensions.md).
 - **Ubuntu packaging and signed APT publishing.** Build a reproducible
-  `rustpad_1.0.0_amd64.deb` with `/usr/bin/rustpad`, the desktop launcher,
+  `rustpad_1.0.1_amd64.deb` with `/usr/bin/rustpad`, the desktop launcher,
   scalable icon, runtime dependencies and build identity; publish with
   `apt-ftparchive` and GnuPG into a flat repository with relative package
   paths and a scoped `Signed-By` key. Removing or purging the package preserves
   user preferences, sessions, drafts and documents. See
   [Installation on Ubuntu](docs/user/installation.md),
   [Packaging](docs/contributing/packaging.md) and the
-  [v1.0.0 release evidence](docs/releases/v10.md).
+  [v1.0.1 release evidence](docs/releases/v10.md).
 
 ## What changed in v0.6.0
 
@@ -264,15 +268,15 @@ selection), and text tools keep replacement text selected on X11.
 
 ## Build and install on Ubuntu
 
-### Install the Ubuntu package (v1.0.0)
+### Install the Ubuntu package (v1.0.1)
 
 The release package is verified on Ubuntu 24.04 LTS (amd64). Download
-`rustpad_1.0.0_amd64.deb` and `SHA256SUMS` into the same directory from the
-[RustPad v1.0.0 release](https://github.com/okanburcak/rustpad/releases/tag/v1.0.0):
+`rustpad_1.0.1_amd64.deb` and `SHA256SUMS` into the same directory from the
+[RustPad v1.0.1 release](https://github.com/okanburcak/rustpad/releases/tag/v1.0.1):
 
 ```bash
 sudo apt update
-sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./rustpad_1.0.0_amd64.deb
+sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./rustpad_1.0.1_amd64.deb
 ```
 
 APT installs `/usr/bin/rustpad`, the `io.github.rustpad.RustPad` application
@@ -328,7 +332,7 @@ not installed yet.
 3. Clone and build the release binary:
 
    ```bash
-   git clone --branch v1.0.0 https://github.com/okanburcak/rustpad.git
+   git clone --branch v1.0.1 https://github.com/okanburcak/rustpad.git
    cd rustpad
    cargo build --locked --release --bin rustpad
    ```
@@ -336,7 +340,7 @@ not installed yet.
    To build the Ubuntu package from that verified executable:
 
    ```bash
-   scripts/package-deb/build.sh --binary target/release/rustpad --version 1.0.0 --output-dir dist
+   scripts/package-deb/build.sh --binary target/release/rustpad --version 1.0.1 --output-dir dist
    ```
 
 4. Optional: install the executable on your `PATH`. The desktop entry uses
@@ -545,7 +549,7 @@ Encoding, and recovery reads without losing unsaved text or changing the
 original bytes; UTF-16 files whose raw bytes contain zero bytes still open
 because the check runs on decoded text.
 
-RustPad v1.0.0 keeps those v0.1–v0.6 release suites and adds the T103 live
+RustPad v1.0.1 keeps those v0.1–v0.6 release suites and adds the T103 live
 v1.0 suite in [tests/releases/v10/mod.rs](tests/releases/v10/mod.rs): live
 preferences preview/cancel/apply/restart, theme/shortcut/toolbar previews,
 macro replay and configured user commands, extension enable/invoke/disable
@@ -564,7 +568,7 @@ release met. The [verification notes](docs/performance/v0.6-verification.md)
 describe the fixtures, the `benchmarks/runner/compare.py` formatter and how to
 repeat the measurements. Startup, memory and large-file rendering follow-ups
 remain roadmap work in [docs/performance/roadmap.md](docs/performance/roadmap.md);
-RustPad v1.0.0 does not claim faster measured targets than v0.6.
+RustPad v1.0.1 does not claim faster measured targets than v0.6.
 
 RustPad v0.5.1 keeps the v0.1–v0.4 release suites and adds the T078 live
 developer-tools tests in [tests/releases/v05/mod.rs](tests/releases/v05/mod.rs),

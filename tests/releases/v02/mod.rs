@@ -720,13 +720,13 @@ fn t036_editing_suite() {
 /// Final Ubuntu evidence — logs acceptance conditions.
 #[test]
 fn t036_ubuntu_evidence() {
-    // Verify the current release version is set to 1.0.0 in the workspace manifest.
+    // Verify the current release version is set to 1.0.1 in the workspace manifest.
     let manifest =
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml"))
             .unwrap_or_default();
     assert!(
-        manifest.contains("version = \"1.0.0\""),
-        "workspace version must be 1.0.0"
+        manifest.contains("version = \"1.0.1\""),
+        "workspace version must be 1.0.1"
     );
 
     // Verify the search fixtures exist.
@@ -741,5 +741,5 @@ fn t036_ubuntu_evidence() {
 
     // Confirm that the test suite is reachable and the coordinator integration
     // test can find this method.
-    eprintln!("rustpad: T036 Ubuntu evidence: v1.0.0 release candidate, search fixtures present.");
+    eprintln!("rustpad: T036 Ubuntu evidence: v1.0.1 release candidate, search fixtures present.");
 }

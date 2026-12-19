@@ -1,6 +1,6 @@
 # RustPad contributor guide
 
-This guide covers building, testing, packaging and documenting RustPad 1.0.0 on
+This guide covers building, testing, packaging and documenting RustPad 1.0.1 on
 Ubuntu. It complements the [user guide](../user/README.md) and the engineering
 records in [docs/engine.md](../engine.md) and the other files under `docs/`.
 

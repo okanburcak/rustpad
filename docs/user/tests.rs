@@ -343,7 +343,7 @@ fn t101_guides_cover_required_topics_links_and_commands() {
             &[
                 "Ubuntu",
                 "Build from source",
-                "sudo apt install ./rustpad_1.0.0_amd64.deb",
+                "sudo apt install ./rustpad_1.0.1_amd64.deb",
                 "gtk-launch io.github.rustpad.RustPad",
                 "sudo apt purge rustpad",
                 "User data is preserved on removal and purge",
@@ -479,7 +479,7 @@ fn t101_guides_cover_required_topics_links_and_commands() {
     // the required public-publishing/data-preservation rules.
     let packaging = read_repo("docs/contributing/packaging.md");
     for needle in [
-        "scripts/package-deb/build.sh --binary target/release/rustpad --version 1.0.0 --output-dir dist",
+        "scripts/package-deb/build.sh --binary target/release/rustpad --version 1.0.1 --output-dir dist",
         "scripts/package-deb/publish-apt.sh --packages-dir dist --output-dir apt-repo --key-fingerprint",
         "rustpad_VERSION_amd64.deb",
         "Signed-By",

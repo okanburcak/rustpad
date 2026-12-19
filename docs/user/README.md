@@ -1,7 +1,7 @@
 # RustPad 1.0 user guide
 
 RustPad is a native Ubuntu text editor built with GTK 4 and GtkSourceView 5.
-Version 1.0.0 keeps the v0.6 editing, search, formatting, recovery, encoding,
+Version 1.0.1 keeps the v0.6 editing, search, formatting, recovery, encoding,
 log-following, split-view and developer-tool behavior and adds versioned
 preferences, customizable shortcuts and toolbar, macros, configured user
 commands, an optional extension host and Ubuntu packages.

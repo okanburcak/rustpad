@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 60
     env:
       RUSTPAD_SKIP_SLOW: ${{ github.event_name == 'pull_request' && '1' || '' }}
+      # The Xvfb session has no desktop accessibility bus.
+      GTK_A11Y: none
     steps:
       - uses: actions/checkout@v4
 

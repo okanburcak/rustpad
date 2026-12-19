@@ -22,10 +22,10 @@ cargo build --locked --release --bin rustpad
 Then package the supplied executable byte for byte:
 
 ```bash
-scripts/package-deb/build.sh --binary target/release/rustpad --version 1.0.0 --output-dir dist
+scripts/package-deb/build.sh --binary target/release/rustpad --version 1.0.1 --output-dir dist
 ```
 
-Expected output is `dist/rustpad_1.0.0_amd64.deb` (general form
+Expected output is `dist/rustpad_1.0.1_amd64.deb` (general form
 `rustpad_VERSION_amd64.deb`). The package name is `rustpad`, the desktop
 launcher is installed as `io.github.rustpad.RustPad.desktop` with the scalable
 `io.github.rustpad.RustPad.svg` icon, runtime dependencies include GTK 4 and

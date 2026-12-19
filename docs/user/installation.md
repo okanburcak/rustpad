@@ -1,18 +1,18 @@
 # Installation on Ubuntu
 
-RustPad 1.0.0 targets **Ubuntu 24.04 LTS (amd64)** with GTK 4.8 or newer and
+RustPad 1.0.1 targets **Ubuntu 24.04 LTS (amd64)** with GTK 4.8 or newer and
 GtkSourceView 5.6 APIs. The runtime packages are `libgtk-4-1` and
 `libgtksourceview-5-0`; the build needs `pkg-config`, `libgtk-4-dev` and
 `libgtksourceview-5-dev`.
 
 ## Install the Ubuntu package
 
-Download `rustpad_1.0.0_amd64.deb` and `SHA256SUMS` from the
-[v1.0.0 GitHub Release](https://github.com/okanburcak/rustpad/releases/tag/v1.0.0)
+Download `rustpad_1.0.1_amd64.deb` and `SHA256SUMS` from the
+[v1.0.1 GitHub Release](https://github.com/okanburcak/rustpad/releases/tag/v1.0.1)
 into the same directory. Check the download and install it with APT:
 
 ```bash
-sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./rustpad_1.0.0_amd64.deb
+sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./rustpad_1.0.1_amd64.deb
 ```
 
 APT installs the required runtime libraries, `/usr/bin/rustpad`, the application
@@ -75,7 +75,7 @@ These steps work on Ubuntu 24.04 LTS even when `cargo` is not installed yet.
    ```bash
    git clone https://github.com/okanburcak/rustpad.git
    cd rustpad
-   git checkout v1.0.0
+   git checkout v1.0.1
    cargo build --locked --release --bin rustpad
    ```
 

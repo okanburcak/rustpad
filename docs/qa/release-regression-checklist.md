@@ -2,7 +2,7 @@
 
 This checklist accompanies the automated release matrix in
 `tests/release_matrix/mod.rs` (`crates/app/tests/t102_regression_matrix.rs`).
-Run it before publishing a v1.0.0 candidate. Record the candidate commit,
+Run it before publishing a v1.0.1 candidate. Record the candidate commit,
 package SHA-256 and Ubuntu version next to the checked boxes.
 
 Automated matrix:
@@ -210,7 +210,7 @@ export GSETTINGS_BACKEND=memory
 ## B. Existing profile
 
 Use an existing profile produced by a previous RustPad release (for example
-v0.6.0/v0.5.x, or a profile prepared as follows) before upgrading to v1.0.0.
+v0.6.0/v0.5.x, or a profile prepared as follows) before upgrading to v1.0.1.
 
 ```bash
 export QA=/tmp/rustpad-qa-existing-$(id -u)
@@ -324,7 +324,7 @@ printf 'eski içerik İstanbul\n' > "$QA/docs/eski notlar.txt"
 6. **Upgrade install over the existing profile (Ubuntu package).**
    - If the previous package is installed, keep the profile and user files,
      then upgrade through APT (see section C for the signed repository
-     command): expected `dpkg -s rustpad` reports 1.0.0, the new binary opens
+     command): expected `dpkg -s rustpad` reports 1.0.1, the new binary opens
      the preserved profile, drafts/recents/workspace/user files are intact,
      and the old package's files are replaced cleanly with no duplicate menu
      entries or leftover temporary `.deb` files.
@@ -363,7 +363,7 @@ SHA-256 and the repository `InRelease` verification output.
 
      Expected: `apt-get update` verifies `InRelease` with no `NO_PUBKEY` or
      untrusted-key warning; `apt-cache policy rustpad` shows candidate
-     `1.0.0` from the RustPad repository; `dpkg -s rustpad` shows status
+     `1.0.1` from the RustPad repository; `dpkg -s rustpad` shows status
      `install ok installed` and dependencies (`libgtk-4-1`,
      `libgtksourceview-5-0`); an untrusted/omitted key must fail verification
      (negative check).
@@ -454,7 +454,7 @@ SHA-256 and the repository `InRelease` verification output.
      dpkg-query -W -f='${Version}\n' rustpad
      ```
 
-     Expected: version reports the new candidate (1.0.0), the existing tab
+     Expected: version reports the new candidate (1.0.1), the existing tab
      workspace and dirty draft recover on launch, the saved note and marker
      file are byte-unchanged, menu/icon entries update without duplicates and
      no settings/session file is deleted or reset.

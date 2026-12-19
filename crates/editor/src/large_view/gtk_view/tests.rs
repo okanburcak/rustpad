@@ -384,7 +384,7 @@ fn t091_viewer_keys_do_not_hijack_a_focused_entry() {
 /// ownership changes, so an unfocused viewer collapse must not discard the
 /// model selection used by Find Next/Previous and Copy.
 #[test]
-fn t091_viewer_selection_survives_unfocused_primary_clipboard_changes() {
+fn t091_viewer_selection_survives_primary_clipboard_changes() {
     gtk_thread::run(|| {
         let scratch = Scratch::new("selection-primary");
         let path = scratch.path("selection.log");
@@ -415,7 +415,7 @@ fn t091_viewer_selection_survives_unfocused_primary_clipboard_changes() {
             }),
             "the search field owns focus"
         );
-        assert!(viewer.inner.primary_released.get());
+        assert!(viewer.inner.primary_content.borrow().is_none());
 
         let range = 6u64..12u64;
         viewer.select_bytes(range.clone()).unwrap();
@@ -442,15 +442,25 @@ fn t091_viewer_selection_survives_unfocused_primary_clipboard_changes() {
         assert_eq!(viewer.selection(), Some(range.clone()));
         assert_eq!(viewer.copy_selection().unwrap().unwrap(), "NEEDLE");
 
-        // A collapse while the viewer itself has focus is a user action and
-        // still clears the selection.
+        // A remote PRIMARY owner can arrive after focus returns and a new
+        // result is painted. Losing PRIMARY must not clear that result.
         viewer.focus();
         while context.iteration(false) {}
         assert!(viewer.text_view().is_focus());
-        assert!(!viewer.inner.primary_released.get());
+        let clipboard = viewer.text_view().primary_clipboard();
+        let published = viewer.inner.primary_content.borrow().clone().unwrap();
+        assert_eq!(clipboard.content().as_ref(), Some(&published));
+        clipboard.set_text("another clipboard owner");
+        while context.iteration(false) {}
+        assert_ne!(clipboard.content().as_ref(), Some(&published));
+        assert_eq!(viewer.selection(), Some(range.clone()));
+        assert_eq!(viewer.copy_selection().unwrap().as_deref(), Some("NEEDLE"));
+
+        // Moving the caret in the focused viewer still clears its selection.
         let buffer = viewer.text_view().buffer();
         buffer.place_cursor(&buffer.start_iter());
         assert_eq!(viewer.selection(), None);
+        assert!(clipboard.content().is_some());
         window.destroy();
     });
 }
@@ -640,7 +650,7 @@ fn t091_native_ctrl_a_routes_viewer_and_search_entry_keeps_editing() {
         viewer.focus();
         while context.iteration(false) {}
         assert!(!viewer.inner.focus_is_editable());
-        assert!(!viewer.inner.primary_released.get());
+        assert!(viewer.text_view().is_focus());
         let full = 0..file_len;
         assert!(matches!(
             viewer
@@ -653,7 +663,11 @@ fn t091_native_ctrl_a_routes_viewer_and_search_entry_keeps_editing() {
             viewer.displayed_buffer_char_count() < text.chars().count(),
             "Ctrl+A must keep the GTK buffer viewport-bounded"
         );
-        assert!(!viewer.inner.primary_released.get());
+        assert_eq!(
+            viewer.text_view().primary_clipboard().content(),
+            *viewer.inner.primary_content.borrow()
+        );
+        assert!(viewer.inner.primary_content.borrow().is_some());
         let buffer = viewer.text_view().buffer();
         let (sel_start, sel_end) = buffer.selection_bounds().expect("visible selection");
         assert_eq!(
@@ -698,10 +712,14 @@ fn t091_native_ctrl_a_routes_viewer_and_search_entry_keeps_editing() {
         assert_eq!(entry.text().as_str(), "needle in entry");
         // The viewer no longer owns PRIMARY while the search entry is focused;
         // its model selection survives and is restored on refocus.
-        assert!(viewer.inner.primary_released.get());
+        assert!(viewer.inner.primary_content.borrow().is_none());
         viewer.focus();
         while context.iteration(false) {}
-        assert!(!viewer.inner.primary_released.get());
+        assert_eq!(
+            viewer.text_view().primary_clipboard().content(),
+            *viewer.inner.primary_content.borrow()
+        );
+        assert!(viewer.inner.primary_content.borrow().is_some());
         assert_eq!(viewer.selection(), Some(0..file_len));
         window.destroy();
     });
@@ -819,8 +837,18 @@ fn t091_gtk_reopen_treats_index_incomplete_as_progress() {
             .with_index_step_bytes(step)
             .with_render_index_budget_bytes(256);
         let viewer = LargeFileViewer::open_with_config(&path, config).unwrap();
+        let window = gtk::Window::new();
+        window.set_child(Some(viewer.container()));
+        window.present();
+        viewer.focus();
+        let context = glib::MainContext::default();
+        while context.iteration(false) {}
         viewer.index_all().unwrap();
         assert_eq!(viewer.displayed_text(), "old line one\nold line two\n");
+        viewer.select_bytes(0..3).unwrap();
+        let clipboard = viewer.text_view().primary_clipboard();
+        let old_selection = viewer.inner.primary_content.borrow().clone().unwrap();
+        assert_eq!(clipboard.content().as_ref(), Some(&old_selection));
 
         // The replacement needs several bounded indexing steps before its
         // first viewport can render.
@@ -835,6 +863,9 @@ fn t091_gtk_reopen_treats_index_incomplete_as_progress() {
         viewer
             .reopen()
             .expect("incomplete indexing is normal reopen progress");
+        assert!(viewer.selection().is_none());
+        assert!(viewer.inner.primary_content.borrow().is_none());
+        assert_ne!(clipboard.content().as_ref(), Some(&old_selection));
         assert!(viewer.is_indexing(), "indexing continues in the background");
         assert!(!viewer.index_progress().complete);
         assert!(
@@ -842,7 +873,6 @@ fn t091_gtk_reopen_treats_index_incomplete_as_progress() {
             "status after reload: {}",
             viewer.status_text()
         );
-        let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while viewer.rendered_first_line() != Some(0)
             || !viewer.displayed_text().starts_with("new-0000-")
@@ -875,6 +905,7 @@ fn t091_gtk_reopen_treats_index_incomplete_as_progress() {
         fs::write(&path, "fixed\n").unwrap();
         viewer.reopen().expect("recreated file reopens");
         assert_eq!(viewer.displayed_text(), "fixed\n");
+        window.destroy();
     });
 }
 

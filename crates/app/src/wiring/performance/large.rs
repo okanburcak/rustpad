@@ -187,6 +187,7 @@ struct LargeInner {
     results: RefCell<Option<SearchResults>>,
     state: RefCell<LargeSearchState>,
     next_run: Cell<u64>,
+    search_paint: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
     /// Shared-progress activity representing background viewer indexing,
     /// so the one Cancel button is enabled and stops it.
     index_activity: Cell<Option<u64>>,
@@ -196,6 +197,9 @@ struct LargeInner {
 
 impl Drop for LargeInner {
     fn drop(&mut self) {
+        if let Some((clock, handler)) = self.search_paint.get_mut().take() {
+            clock.disconnect(handler);
+        }
         if let (Some(jobs), Some(activity)) =
             (self.jobs.get_mut().as_ref(), self.index_activity.take())
         {
@@ -298,6 +302,7 @@ impl LargeFileTab {
             results: RefCell::default(),
             state: RefCell::new(LargeSearchState::Idle),
             next_run: Cell::new(0),
+            search_paint: RefCell::default(),
             index_activity: Cell::new(None),
             index_percent: Cell::new(-1),
         });
@@ -614,10 +619,16 @@ impl LargeFileTab {
         }
     }
 
-    fn publish_search_status(&self, selected: Option<Range<u64>>) {
+    fn publish_search_status(&self, selected: Option<(Range<u64>, u64)>) {
         let Some(path) = search_status_out_path() else {
             return;
         };
+        // A newer state or selected match takes over publication on the next
+        // frame. In particular, completing a scan and starting its pending
+        // jump can happen before either result is painted.
+        if let Some((clock, handler)) = self.inner.search_paint.borrow_mut().take() {
+            clock.disconnect(handler);
+        }
         let expected = self.search_state();
         let key = search_state_key(&expected);
         if matches!(
@@ -635,42 +646,39 @@ impl LargeFileTab {
         // Publish terminal states only after a frame with the result has been
         // painted. A main-loop idle callback can run before the next frame.
         let weak = Rc::downgrade(&self.inner);
-        let handler = Rc::new(RefCell::new(None));
-        let signal = handler.clone();
         let id = clock.connect_after_paint(move |clock| {
-            let state_key = Self::from_weak(&weak).and_then(|view| {
-                if *view.inner.state.borrow() != expected {
-                    return None;
-                }
-                let Some(selection) = &selected else {
-                    return Some(key);
-                };
+            let Some(view) = Self::from_weak(&weak) else {
+                return;
+            };
+            let state_key = if *view.inner.state.borrow() != expected {
+                None
+            } else if let Some((selection, line)) = &selected {
                 let viewer = &view.inner.viewer;
-                if viewer.selection().as_ref() != Some(selection) {
-                    return None;
-                }
-                if viewer.has_pending_scroll() {
+                if viewer.selection().as_ref() != Some(selection) || viewer.first_line() != *line {
+                    None
+                } else if viewer.has_pending_scroll() {
                     // Indexing will schedule another repaint when the selected
-                    // line enters the rendered viewport.
-                    return Some("pending");
-                }
-                if viewer.text_view().buffer().has_selection() {
+                    // line enters the rendered viewport, unless it was cancelled.
+                    if viewer.is_indexing() {
+                        return;
+                    }
+                    None
+                } else if viewer.text_view().buffer().has_selection() {
                     Some("selected")
                 } else {
-                    Some("failed")
+                    None
                 }
-            });
-            if state_key == Some("pending") {
-                return;
-            }
-            if let Some(id) = signal.borrow_mut().take() {
+            } else {
+                Some(key)
+            };
+            if let Some((_, id)) = view.inner.search_paint.borrow_mut().take() {
                 clock.disconnect(id);
             }
             if let Some(state_key) = state_key {
                 write_search_status(&path, state_key);
             }
         });
-        *handler.borrow_mut() = Some(id);
+        *self.inner.search_paint.borrow_mut() = Some((clock, id));
         label.queue_draw();
     }
 
@@ -981,7 +989,9 @@ impl LargeFileTab {
                     label,
                 );
                 if let Some(forward) = run.jump_forward.filter(|_| retained > 0) {
-                    let _ = self.navigate(forward);
+                    if let Err(message) = self.navigate(forward) {
+                        self.set_state(LargeSearchState::Failed(message.clone()), message);
+                    }
                 }
             }
             Err(error) if error.is_cancelled() => {
@@ -1128,7 +1138,7 @@ impl LargeFileTab {
         ));
         // Report the selected match after its repaint, including navigation
         // within an already completed scan.
-        self.publish_search_status(Some(hit.range.clone()));
+        self.publish_search_status(Some((hit.range.clone(), hit.line_index())));
         Ok(Some(hit))
     }
 

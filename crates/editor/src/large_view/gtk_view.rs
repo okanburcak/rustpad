@@ -65,7 +65,7 @@ struct ViewerInner {
     scrollbar: gtk::Scrollbar,
     status: gtk::Label,
     updating: Cell<bool>,
-    primary_released: Rc<Cell<bool>>,
+    primary_content: Rc<RefCell<Option<gtk::gdk::ContentProvider>>>,
     index_timer: RefCell<Option<glib::SourceId>>,
     /// Set by an explicit Cancel: background indexing does not restart on
     /// map/refresh until the user navigates or calls `resume_indexing`.
@@ -351,7 +351,7 @@ impl LargeFileViewer {
             scrollbar,
             status,
             updating: Cell::new(false),
-            primary_released: Rc::new(Cell::new(false)),
+            primary_content: Rc::default(),
             index_timer: RefCell::default(),
             index_paused: Cell::new(false),
             index_observer: RefCell::default(),
@@ -382,19 +382,27 @@ impl LargeFileViewer {
 
         let buffer = inner.text_view.buffer();
         let weak = Rc::downgrade(&inner);
-        buffer.connect_mark_set(move |buffer, _, _| {
+        buffer.connect_mark_set(move |buffer, _, mark| {
             if let Some(inner) = weak.upgrade() {
-                inner.sync_selection_from_buffer(buffer);
+                if mark == &buffer.get_insert() || mark == &buffer.selection_bound() {
+                    inner.sync_selection_from_buffer(buffer);
+                }
             }
         });
-        // GtkTextView attaches its buffer to PRIMARY during realize. Follow
-        // the window's logical focus so the search field can own PRIMARY
-        // without clearing the model selection in the viewer.
+        // The text view automatically attaches its buffer to PRIMARY on
+        // realize. Publish a snapshot of the visible selection instead, so
+        // another widget taking PRIMARY cannot move the viewer's text marks.
         let focus_handler = Rc::new(RefCell::new(None));
         let focus_handler_for_realize = focus_handler.clone();
+        let detached = Rc::new(Cell::new(false));
+        let detached_on_realize = detached.clone();
         let weak = Rc::downgrade(&inner);
         inner.text_view.connect_local("realize", true, move |_| {
             if let Some(inner) = weak.upgrade() {
+                let view = &inner.text_view;
+                view.buffer()
+                    .remove_selection_clipboard(&view.primary_clipboard());
+                detached_on_realize.set(true);
                 if let Some(window) = inner.text_view.root().and_downcast::<gtk::Window>() {
                     let weak = Rc::downgrade(&inner);
                     let handler = window.connect_notify_local(Some("focus-widget"), move |_, _| {
@@ -408,18 +416,23 @@ impl LargeFileViewer {
             }
             None
         });
-        let primary_released = inner.primary_released.clone();
+        let primary_content = inner.primary_content.clone();
         inner.text_view.connect_unrealize(move |view| {
             if let Some((window, handler)) = focus_handler.borrow_mut().take() {
                 if let Some(window) = window.upgrade() {
                     window.disconnect(handler);
                 }
             }
-            // GtkTextView removes its realize-time attachment in the default
-            // handler. Balance it even if the viewer model dropped first.
-            if primary_released.replace(false) {
-                view.buffer()
-                    .add_selection_clipboard(&view.primary_clipboard());
+            let clipboard = view.primary_clipboard();
+            let provider = primary_content.borrow_mut().take();
+            if let Some(provider) = provider {
+                if clipboard.content().as_ref() == Some(&provider) {
+                    let _ = clipboard.set_content(None::<&gtk::gdk::ContentProvider>);
+                }
+            }
+            // Balance the attachment GTK removes when unrealizing the view.
+            if detached.replace(false) {
+                view.buffer().add_selection_clipboard(&clipboard);
             }
         });
 
@@ -582,12 +595,7 @@ impl LargeFileViewer {
                 // The reopened file needs bounded indexing before its first
                 // viewport is ready; clear the previous file's viewport so it
                 // is never shown as if it belonged to the reloaded file.
-                self.inner.updating.set(true);
-                self.inner.text_view.buffer().set_text("");
-                self.inner.number_view.buffer().set_text("");
-                *self.inner.display.borrow_mut() = DisplayMap::default();
-                *self.inner.last_render.borrow_mut() = None;
-                self.inner.updating.set(false);
+                self.inner.clear_rendered_viewport();
                 self.inner.last_error.borrow_mut().take();
                 self.inner.update_status();
                 self.inner.start_index_timer();
@@ -1067,18 +1075,23 @@ impl ViewerInner {
         self.update_status();
     }
 
+    fn clear_rendered_viewport(&self) {
+        self.updating.set(true);
+        self.text_view.buffer().set_text("");
+        self.number_view.buffer().set_text("");
+        *self.display.borrow_mut() = DisplayMap::default();
+        *self.last_render.borrow_mut() = None;
+        self.updating.set(false);
+        self.update_primary_selection();
+    }
+
     fn select_buffer_for_file_selection(&self, selection: Option<Range<u64>>) {
         let buffer = self.text_view.buffer();
-        let Some(range) = selection else {
+        let Some((start_char, end_char)) =
+            selection.and_then(|range| self.display.borrow().file_range_to_chars(&range))
+        else {
             buffer.place_cursor(&buffer.start_iter());
-            return;
-        };
-        let map = {
-            let display = self.display.borrow();
-            display.file_range_to_chars(&range)
-        };
-        let Some((start_char, end_char)) = map else {
-            buffer.place_cursor(&buffer.start_iter());
+            self.update_primary_selection();
             return;
         };
         let start_offset = i32::try_from(start_char).unwrap_or(i32::MAX);
@@ -1090,6 +1103,7 @@ impl ViewerInner {
         } else {
             buffer.select_range(&start, &end);
         }
+        self.update_primary_selection();
     }
 
     fn apply_model_selection(&self) {
@@ -1107,15 +1121,20 @@ impl ViewerInner {
         let buffer = view.buffer();
         let clipboard = view.primary_clipboard();
         if view.is_focus() {
-            if self.primary_released.replace(false) {
-                buffer.add_selection_clipboard(&clipboard);
+            if let Some((start, end)) = buffer.selection_bounds() {
+                let text = buffer.text(&start, &end, true);
+                let provider = gtk::gdk::ContentProvider::for_value(&text.to_value());
+                if clipboard.set_content(Some(&provider)).is_ok() {
+                    *self.primary_content.borrow_mut() = Some(provider);
+                }
+                return;
             }
-        } else if !self.primary_released.replace(true) {
-            let selection = self.document.borrow().selection();
-            let was_updating = self.updating.replace(true);
-            buffer.remove_selection_clipboard(&clipboard);
-            self.select_buffer_for_file_selection(selection);
-            self.updating.set(was_updating);
+        }
+        let provider = self.primary_content.borrow_mut().take();
+        if let Some(provider) = provider {
+            if clipboard.content().as_ref() == Some(&provider) {
+                let _ = clipboard.set_content(None::<&gtk::gdk::ContentProvider>);
+            }
         }
     }
 
@@ -1138,6 +1157,7 @@ impl ViewerInner {
                 return;
             }
             self.document.borrow_mut().clear_selection();
+            self.update_primary_selection();
             self.update_status();
             return;
         };
@@ -1157,7 +1177,10 @@ impl ViewerInner {
             self.document.borrow_mut().select(start..end)
         };
         match result {
-            Ok(()) => self.update_status(),
+            Ok(()) => {
+                self.update_primary_selection();
+                self.update_status();
+            }
             Err(error) => self.record_error(&error),
         }
     }
@@ -1221,12 +1244,7 @@ impl ViewerInner {
     fn record_error(&self, error: &LargeViewError) {
         if error.is_stale() {
             self.document.borrow_mut().clear_selection();
-            self.updating.set(true);
-            self.text_view.buffer().set_text("");
-            self.number_view.buffer().set_text("");
-            *self.display.borrow_mut() = DisplayMap::default();
-            *self.last_render.borrow_mut() = None;
-            self.updating.set(false);
+            self.clear_rendered_viewport();
         }
         *self.last_error.borrow_mut() = Some(error.to_string());
         self.update_status();
